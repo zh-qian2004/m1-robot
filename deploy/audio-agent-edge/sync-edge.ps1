@@ -43,7 +43,9 @@ try {
         Copy-Tree $directory
     }
     $m1 = Join-Path $CloudRepo 'examples/m1-robot'
-    foreach ($file in Get-ChildItem -LiteralPath $m1 -File -Filter '*.mjs') {
+    foreach ($file in Get-ChildItem -LiteralPath $m1 -File | Where-Object {
+        $_.Extension -in @('.mjs', '.py')
+    }) {
         Copy-File $file.FullName "examples/m1-robot/$($file.Name)"
     }
     Copy-File (Join-Path $m1 'm1-robot.config.json') 'examples/m1-robot/m1-robot.config.json'

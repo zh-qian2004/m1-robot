@@ -16,9 +16,16 @@
 - 同步了当前 Qwen Agent 的 M1 工具接口，修复旧 bundle 覆盖新主程序后缺少 `observeGatewayEvent()` 的发布兼容问题。
 - 修复 `sync-edge.ps1` 在 Windows PowerShell 5.1 下使用新版 SHA-256、UTC 日期和无 BOM JSON API导致无法发布的问题。
 - 修复运动预检读取完整 Dashboard 状态超过 24 KB 后被截断、进而永远得到 `charging_state_unknown` 的问题；新增内部 `locomotionState()`，普通状态工具仍保留原大小限制。
-- 本地定向测试 `3 passed`；部署版本 `edge-20261128-164440-fa27703-e94a03e0`，端侧 Gateway 与 Qwen 后台均为 `ready`。
+- 本地定向测试 `3 passed`；最终部署版本 `edge-20261128-165331-fa27703-8add1ed3`，端侧 Gateway 与 Qwen 后台均为 `ready`。
 - 部署冒烟确认 `m1_approach_caller` 已注册。机器人当前在充电桩上，调用明确返回 `robot_charging`，没有发送运动。
 - 下一步唯一现场事项写入 [`FIELD_TODO.md`](../../../FIELD_TODO.md)：移出充电桩、装上轮式底座、站在正前方说一次“过来”，反馈是否移动。
+
+### 唤醒服务发布依赖恢复
+
+- 首次 MVP 发布后用户报告无法唤醒；日志直接定位为 `Cannot find module 'sherpa-onnx'`，并非麦克风、Gateway 或模型离线。
+- 根因是端侧精简 bundle 的 `package.json`/锁文件遗漏了唤醒运行依赖；补回固定版本 `sherpa-onnx 1.13.8`。
+- 发布同步从只复制 `*.mjs` 改为同时复制 M1 的 `*.py`，修复 `display-text-worker.py` 同步遗漏。
+- 新版本安装 182 个运行包后成功激活；Agent 日志确认 `text_display ready`、`wake_word waiting`，未再出现当前版本的模块缺失错误。
 
 ### 厂家运动包络与障碍余量只读审计
 
