@@ -79,6 +79,27 @@ test('approach-caller performs one bounded forward move and reports MVP scope', 
   assert.equal(result.output.precise_arrival_confirmed, false)
 })
 
+test('approach-caller refuses to claim success when the wheel base is not detected', async () => {
+  const dashboard = dashboardFixture()
+  dashboard.currentState = async () => ({
+    battery: { is_charging: false, on_charger_raw: 0, power: 80 },
+    business: { is_on_car: 0 },
+  })
+  const tools = new M1RobotTools({ dashboard })
+  await tools.initialize()
+
+  const result = await tools.handle({
+    name: 'm1_approach_caller',
+    arguments: { reason: '用户叫机器人过来' },
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.error.code, 'robot_not_mounted')
+  assert.equal(result.error.detail.executed, false)
+  assert.equal(result.error.detail.blocked_by, 'wheel_base_not_ready')
+  assert.equal(dashboard.calls.length, 0)
+})
+
 test('locomotion preflight can read a state response larger than the normal tool limit', async () => {
   const largeState = {
     battery: { is_charging: true, on_charger_raw: 2 },

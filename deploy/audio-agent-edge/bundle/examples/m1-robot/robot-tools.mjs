@@ -694,6 +694,7 @@ export class M1RobotTools {
   }
 
   async #approachCaller(args) {
+    await this.#assertApproachCallerReady()
     const result = await this.#move({
       direction: 'forward',
       duration_ms: MVP_APPROACH_DURATION_MS,
@@ -705,6 +706,41 @@ export class M1RobotTools {
       scope: 'single_caller_directly_ahead',
       localization_used: false,
       precise_arrival_confirmed: false,
+    }
+  }
+
+  async #assertApproachCallerReady() {
+    const state = typeof this.dashboard.locomotionState === 'function'
+      ? await this.dashboard.locomotionState()
+      : await this.dashboard.currentState()
+    const mount = vehicleMountInterlock(state)
+    if (!mount.known) {
+      throw new DashboardError(
+        'motion_mode_unavailable',
+        '无法确认机器人是否已正确安装在轮式底座上，未执行靠近动作。',
+        {
+          detail: {
+            executed: false,
+            blocked_by: 'mount_state_unknown',
+            user_message: '我现在无法确认轮式底座状态，所以没有移动。',
+            mount,
+          },
+        },
+      )
+    }
+    if (!mount.onVehicle) {
+      throw new DashboardError(
+        'robot_not_mounted',
+        '机器人当前未检测到轮式底座，未执行靠近动作。请确认底座已开机且机器人已压紧、锁定到位。',
+        {
+          detail: {
+            executed: false,
+            blocked_by: 'wheel_base_not_ready',
+            user_message: '我没有检测到轮式底座，所以没有移动。请检查底座电源以及卡脚和触点是否到位。',
+            mount,
+          },
+        },
+      )
     }
   }
 
