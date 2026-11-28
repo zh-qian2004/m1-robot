@@ -1,5 +1,7 @@
 # 几何路线只读审计
 
+> **2026-11-29 路线修订：** 本文仍保留为自研兜底路线的审计记录，但不再代表 V2 默认运动方案。厂家 FullPlan 已确认包含局部规划、障碍检查、路径跟踪、近人减速和停止；厂家 Navigation 已确认接受 `map` 坐标目标。当前优先适配 FullPlan，其次适配 Navigation，只有两条厂家路线均被明确证伪时才继续本几何脉冲路线。详见 [`artifacts/vendor-motion-reuse-audit-20261129/report.md`](../../artifacts/vendor-motion-reuse-audit-20261129/report.md)。
+
 日期：2026-11-28  
 实现：`dashboard/src/approach_route.py`  
 接口：`GET/POST /api/approach/route-audit`

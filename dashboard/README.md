@@ -444,6 +444,18 @@ python dashboard/scripts/manage-approach-evidence.py plan --output artifacts/app
 已经完成“自动识别本轮说话人”的验收。当前 Agent 接近接口仍执行融合与身份范围检查，
 不会通过删除标定门控自动进入这个试验；受限试验需要单独的用户启动入口和明确验收范围。
 
+2026-11-29 起，前半球单人 V2 的运动执行优先复用该 FullPlan：仓库只补呼叫事件、声源引导
+转头以及厂家 polar 与仓库视觉/LiDAR 目标的一致性监测。若 FullPlan 在人物居中后仍无法取得
+或保持目标，再复用厂家 `/start_to_navigation` 地图导航；两者都被实证为不可用后，才考虑
+仓库自有脉冲控制。只读核对厂家 Action、生命周期、topic 关系和实际加载参数可运行：
+
+```bash
+python dashboard/scripts/audit-vendor-motion-stack.py --timeout 3
+```
+
+脚本不发布消息、不发送 Action Goal、不切换生命周期也不修改参数。审计结论见
+`artifacts/vendor-motion-reuse-audit-20261129/report.md`。
+
 ## 三麦声源定位与标定
 
 Audio Service 页的“三麦声源定位”面板显示六通道共享采集中的三路麦克风
