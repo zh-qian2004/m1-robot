@@ -348,7 +348,8 @@ LiDAR 前景距离，再启动厂商 `/start_to_audio_track` 的 `command=1,task
 | --- | --- |
 | `GET /api/approach/preflight` | 只读检查小车、传感器、关联标定与原生会话条件 |
 | `POST /api/approach/resolve` | 只读地把一次稳定 `call_event_id` 关联到视觉人员候选，不请求运动 |
-| `GET /api/approach/route-audit` | 审计自有几何路线的全部安全门并生成只读 dry-run；永远不下发命令 |
+| `GET /api/approach/route-audit` | 诊断最近一次关联快照；因没有显式 `call_event_id`，不能形成 ready 路线 |
+| `POST /api/approach/route-audit` | 对请求中的本轮 `utterance` 重新关联，要求呼叫事件、讲话绑定与目标锁一致，再审计只读 dry-run；永远不下发命令 |
 | `POST /api/approach/start` | 传入 `utterance`、`stop_distance_m`（1.2～2.0米，默认1.2米）、幂等请求ID后发起本机任务 |
 | `GET /api/approach/status?operation_id=...` | 查询 `acquiring/warming/starting/approaching/stopping/arrived/blocked/failed` 等真实状态 |
 | `POST /api/approach/cancel` | 按本任务ID取消，仍等待真实停稳反馈 |

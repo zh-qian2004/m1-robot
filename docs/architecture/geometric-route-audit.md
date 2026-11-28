@@ -2,7 +2,7 @@
 
 日期：2026-11-28  
 实现：`dashboard/src/approach_route.py`  
-接口：`GET /api/approach/route-audit`
+接口：`GET/POST /api/approach/route-audit`
 
 ## 目的
 
@@ -12,6 +12,7 @@
 
 审计读取当前呼叫者关联、候选 profile 和同一时点传感器快照，并逐项验证：
 
+- POST 请求显式携带本轮 `utterance`，生成稳定 `call_event_id`，且讲话绑定与目标锁的 `utterance_id` 必须一致；
 - profile 已验证且允许用于几何路线；
 - `move_forward`、`strafe_left`、`strafe_right`、`motion_stop` 的机器人坐标轴语义已验证；
 - 车体包络、行程观测、障碍余量和独立停止反馈已验证；
@@ -20,6 +21,8 @@
 - LiDAR 扫描新鲜，并能从同一扫描证明横移与前进路线走廊净空。
 
 任一条件不满足都会形成明确 blocker，不进行猜测或降级授权。
+
+GET 只用于观察最近一次关联快照。它没有调用方显式给出的呼叫事件，因此固定产生 `call_event_id_required`，不能成为 ready 路线。POST 才是后续无运动端到端 dry-run 的入口；它仍然不授权运动。
 
 ## 输出与安全语义
 
@@ -36,5 +39,5 @@
 
 实机接口返回 `dry_run_ready=false`、`movement_authorized=false`。阻塞项包括路线/命令轴/车体包络/行程观测/障碍余量/独立停止未验证，呼叫者几何目标不可用，装车与充电状态不满足或不可确认，以及路线走廊净空不可用。
 
-审计期间控制器为 `idle`，双轮速度为 0，FullPlan 未启动。这个结果证明 fail-closed 门控生效，不证明机器人已经能够安全靠近用户。
+23:57 部署显式呼叫绑定版本后，GET 因 `call_event_id_required` 阻断；POST 对不完整诊断事件生成稳定 `call_event_id` 后，因 `call_event_binding_unverified` 和感知标定缺口继续拒绝。Dashboard PID 为 `31110`，审计期间控制器为 `idle`，双轮速度为 0，FullPlan 未启动。这个结果证明 fail-closed 门控生效，不证明机器人已经能够安全靠近用户。
 

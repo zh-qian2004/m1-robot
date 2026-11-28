@@ -35,7 +35,7 @@ Set-Location D:\projects\m1-robot
 .\.test-venv\Scripts\python.exe -m pytest dashboard\tests
 ```
 
-2026-11-28 最新完整 Dashboard 回归：`338 passed, 8 skipped, 31 subtests passed`。
+2026-11-28 最新完整 Dashboard 回归：`341 passed, 8 skipped, 31 subtests passed`。
 
 ## 文档入口
 

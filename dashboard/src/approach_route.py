@@ -58,7 +58,8 @@ def _component_blockers(profile):
     return blockers
 
 
-def audit_geometric_route(association, sensors, route_profile, *, stop_distance_m=1.2):
+def audit_geometric_route(association, sensors, route_profile, *, stop_distance_m=1.2,
+                          call_event_id=None):
     """Return an auditable plan candidate without moving or reserving hardware."""
     association = association if isinstance(association, dict) else {}
     sensors = sensors if isinstance(sensors, dict) else {}
@@ -68,13 +69,25 @@ def audit_geometric_route(association, sensors, route_profile, *, stop_distance_
         blockers.append("stop_distance_invalid")
 
     target = association.get("target") if isinstance(association.get("target"), dict) else {}
+    lock_context = association.get("lock_context") if isinstance(association.get("lock_context"), dict) else {}
+    utterance_binding = (association.get("utterance_binding")
+                         if isinstance(association.get("utterance_binding"), dict) else {})
+    bound_utterance_id = utterance_binding.get("utterance_id")
+    if not isinstance(call_event_id, str) or not call_event_id.strip():
+        blockers.append("call_event_id_required")
+        call_binding_valid = False
+    else:
+        call_binding_valid = (isinstance(bound_utterance_id, str) and bool(bound_utterance_id.strip())
+                              and lock_context.get("utterance_id") == bound_utterance_id)
+        if not call_binding_valid:
+            blockers.append("call_event_binding_unverified")
     position = target.get("position_base_m") if isinstance(target.get("position_base_m"), dict) else {}
     x, y = position.get("x"), position.get("y")
     uncertainty, age = target.get("uncertainty_m"), target.get("age_ms")
     target_valid = (association.get("available") is True
                     and association.get("target_lock_verified") is True
-                    and isinstance(association.get("lock_context"), dict)
-                    and bool(association["lock_context"].get("association_evidence_id"))
+                    and call_binding_valid
+                    and bool(lock_context.get("association_evidence_id"))
                     and target.get("frame") == "base_link"
                     and all(_finite(value) for value in (x, y, uncertainty, age))
                     and uncertainty >= 0 and age >= 0)
@@ -137,7 +150,8 @@ def audit_geometric_route(association, sensors, route_profile, *, stop_distance_
             "bearing_deg": bearing,
             "uncertainty_m": uncertainty,
             "age_ms": age,
-            "association_evidence_id": association["lock_context"].get("association_evidence_id"),
+            "association_evidence_id": lock_context.get("association_evidence_id"),
+            "bound_utterance_id": bound_utterance_id,
         }
         intent = {
             "desired_stop_distance_m": stop_distance_m if _finite(stop_distance_m) else None,
@@ -173,6 +187,7 @@ def audit_geometric_route(association, sensors, route_profile, *, stop_distance_
 
     return {
         "schema": SCHEMA,
+        "call_event_id": call_event_id if isinstance(call_event_id, str) else None,
         "route_mode": "repository_geometric_target_closed_loop_candidate",
         "dry_run_only": True,
         "dry_run_ready": dry_run_ready,

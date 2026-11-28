@@ -37,7 +37,10 @@ class ApproachApiTest(unittest.TestCase):
         self.perception.resolve_call.return_value = {
             'schema': 'm1-call-event/v1', 'call_event_id': 'call-test',
             'status': 'needs_target', 'movement_requested': False, 'movement_started': False,
+            'reason': 'target_unavailable', 'blocking_reasons': ['target_unavailable'],
+            'association': {'available': False, 'reason': 'target_unavailable'},
         }
+        self.perception.profile = {}
         for key, value in {'APPROACH': self.approach, 'APPROACH_ROS': self.ros, 'APPROACH_SESSION': self.native,
                            'APPROACH_PERCEPTION': self.perception,
                            'MOTION': self.motion, 'HEAD_TRACKING': self.head}.items():
@@ -70,6 +73,28 @@ class ApproachApiTest(unittest.TestCase):
         response = asyncio.run(main.approach_start(self.payload, self.request))
         self.assertEqual(response.status_code, 202)
         self.assertEqual(self.approach.start.call_args.args[0], {'turn_id': 'turn-1'})
+
+    def test_call_bound_route_audit_resolves_exact_utterance_without_motion(self):
+        payload = main.ApproachRouteAuditRequest(utterance={'turn_id': 'turn-1'})
+        value = asyncio.run(main.approach_route_audit_for_call(payload))
+        self.assertEqual(value['call_event_id'], 'call-test')
+        self.assertEqual(value['call_resolution']['status'], 'needs_target')
+        self.assertFalse(value['dry_run_ready'])
+        self.assertFalse(value['movement_requested'])
+        self.assertFalse(value['movement_started'])
+        self.assertFalse(value['movement_authorized'])
+        self.perception.resolve_call.assert_called_once_with({'turn_id': 'turn-1'})
+        self.motion.command.assert_not_called()
+        self.approach.start.assert_not_called()
+
+    def test_call_bound_route_audit_rejects_while_approach_active(self):
+        self.approach.snapshot.return_value = {'state': 'approaching', 'active': True}
+        payload = main.ApproachRouteAuditRequest(utterance={'turn_id': 'turn-1'})
+        response = asyncio.run(main.approach_route_audit_for_call(payload))
+        self.assertEqual(response.status_code, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body['blocking_reasons'], ['approach_busy'])
+        self.perception.resolve_call.assert_not_called()
 
     def test_pending_old_acceptance_blocks_manual_motion(self):
         self.native.snapshot.return_value['acceptance_outstanding'] = True

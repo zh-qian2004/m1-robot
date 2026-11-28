@@ -25,7 +25,9 @@ def profile():
 
 def association(x=2., y=.4):
     return {"available": True, "target_lock_verified": True,
-            "lock_context": {"association_evidence_id": "association-test"},
+            "lock_context": {"association_evidence_id": "association-test",
+                             "utterance_id": "session-a:turn-a"},
+            "utterance_binding": {"utterance_id": "session-a:turn-a"},
             "target": {"frame": "base_link", "track_id": 4, "tracking_epoch": "epoch-a",
                        "position_base_m": {"x": x, "y": y}, "uncertainty_m": .08,
                        "age_ms": 100.}}
@@ -42,8 +44,16 @@ def sensors():
 
 
 class GeometricRouteAuditTests(unittest.TestCase):
+    def audit(self, current_association=None, current_sensors=None, current_profile=None, **kwargs):
+        return audit_geometric_route(
+            association() if current_association is None else current_association,
+            sensors() if current_sensors is None else current_sensors,
+            profile() if current_profile is None else current_profile,
+            call_event_id="call-test", **kwargs,
+        )
+
     def test_missing_physical_evidence_fails_closed_without_commands(self):
-        value = audit_geometric_route(association(), sensors(), {})
+        value = self.audit(current_profile={})
         self.assertFalse(value["dry_run_ready"])
         self.assertFalse(value["movement_authorized"])
         self.assertEqual(value["candidate_phases"], [])
@@ -52,7 +62,7 @@ class GeometricRouteAuditTests(unittest.TestCase):
             self.assertIn(reason, value["blocking_reasons"])
 
     def test_verified_inputs_produce_lateral_then_forward_dry_run_only(self):
-        value = audit_geometric_route(association(), sensors(), profile())
+        value = self.audit()
         self.assertTrue(value["dry_run_ready"], value)
         self.assertFalse(value["movement_authorized"])
         self.assertEqual([item["command_id"] for item in value["candidate_phases"]],
@@ -60,30 +70,40 @@ class GeometricRouteAuditTests(unittest.TestCase):
         self.assertTrue(value["execution_contract"]["open_loop_duration_commands_forbidden"])
 
     def test_right_target_selects_right_axis_and_close_target_holds(self):
-        value = audit_geometric_route(association(y=-.4), sensors(), profile())
+        value = self.audit(current_association=association(y=-.4))
         self.assertEqual(value["candidate_phases"][0]["command_id"], "strafe_right")
-        close = audit_geometric_route(association(x=1.1, y=0.), sensors(), profile())
+        close = self.audit(current_association=association(x=1.1, y=0.))
         self.assertTrue(close["dry_run_ready"])
         self.assertEqual(close["candidate_phases"][0]["kind"], "hold_position")
 
     def test_charging_or_missing_bound_caller_blocks_route(self):
         unsafe = sensors(); unsafe["business"]["is_charging"] = 1
-        value = audit_geometric_route(association(), unsafe, profile())
+        value = self.audit(current_sensors=unsafe)
         self.assertIn("charging_or_charger_state_unverified", value["blocking_reasons"])
         unbound = association(); unbound["target_lock_verified"] = False
-        value = audit_geometric_route(unbound, sensors(), profile())
+        value = self.audit(current_association=unbound)
         self.assertIn("geometric_caller_target_unavailable", value["blocking_reasons"])
 
     def test_fresh_scan_without_same_scan_corridor_proof_still_blocks(self):
         current = sensors(); current.pop("route_corridor_clearance")
-        value = audit_geometric_route(association(), current, profile())
+        value = self.audit(current_sensors=current)
         self.assertIn("route_corridor_clearance_unavailable", value["blocking_reasons"])
         self.assertFalse(value["dry_run_ready"])
 
     def test_target_behind_is_not_converted_to_unverified_rotation(self):
-        value = audit_geometric_route(association(x=-1.), sensors(), profile())
+        value = self.audit(current_association=association(x=-1.))
         self.assertIn("target_behind_unplannable_without_verified_rotation", value["blocking_reasons"])
         self.assertEqual(value["candidate_phases"], [])
+
+    def test_explicit_call_event_and_matching_utterance_binding_are_required(self):
+        value = audit_geometric_route(association(), sensors(), profile())
+        self.assertIn("call_event_id_required", value["blocking_reasons"])
+        self.assertFalse(value["dry_run_ready"])
+        mismatched = association()
+        mismatched["lock_context"]["utterance_id"] = "session-a:other-turn"
+        value = self.audit(current_association=mismatched)
+        self.assertIn("call_event_binding_unverified", value["blocking_reasons"])
+        self.assertIn("geometric_caller_target_unavailable", value["blocking_reasons"])
 
 
 if __name__ == "__main__":

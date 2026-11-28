@@ -55,6 +55,15 @@
 - 只在所有门通过时生成“先横移、后前进”的 dry-run 阶段；接口永远不下发命令，`movement_authorized` 永远为 `false`。
 - 实机返回 `dry_run_ready=false`，准确列出尚未验证的安全门，并保持机器人静止。
 
+### 8. 将路线审计强绑定到本次呼叫
+
+- 修复路线审计可读取“最近一次关联快照”但未证明属于本次呼叫的安全缺口。
+- 新增 `POST /api/approach/route-audit`：对请求中的 `utterance` 重新关联，并要求 `call_event_id`、讲话绑定和目标锁一致。
+- 原 GET 仅保留诊断用途，固定要求显式呼叫事件，不能成为 ready 路线。
+- 完整 Dashboard 回归更新为 `341 passed, 8 skipped, 31 subtests passed in 22.16s`。
+- 23:57 部署至机器人，远端 SHA-256：`main.py=ae6cb3f5...a5130b77`、`approach_route.py=95391cc5...f0c6e736`；备份位于 `/userdata/developer/dashboard/backups/20261128T235704-call-bound-route/`。
+- 新 Dashboard PID `31110`。GET 和不完整 POST 实机 smoke 均失败关闭，控制器 `idle`、双轮速度为 0。
+
 ## 代码、部署与测试
 
 - 新增几何路线审计测试 6 项。

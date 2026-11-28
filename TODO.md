@@ -1,6 +1,6 @@
 # M1 主动靠近用户：工程 TODO
 
-更新于：2026-11-28 23:49（Asia/Shanghai）
+更新于：2026-11-28 23:59（Asia/Shanghai）
 
 ## Target 与完成定义
 
@@ -64,7 +64,7 @@
 - 单人场景应给出唯一人员候选；多人、无新鲜方向、无新鲜视觉或证据冲突时必须返回 `needs_target`，不得猜最近的人。
 - 先只输出“选中了谁、为什么、证据多新”，不移动机器人。
 
-当前进度：已实现并部署稳定 `call_event_id` 与只读 `POST /api/approach/resolve`；负向实机 smoke 返回 `needs_target`，且 `movement_requested=false`、`movement_started=false`。已纠正视觉序号域误绑定：只有厂商日志明确记录的内部计数/相机序号锚点才传递采集时间，其余帧失败关闭；服务重连后的旧结果回放也已消除。Vision Service 现保存最近 100 个精确锚点的延迟统计；本轮只读审计为 `79.0–206.4 ms`、中位数 `92.6 ms`，但尚未冻结为跨重启独立安全上界。当前因非锚点帧尚无已验收的接收延迟上界且 profile 缺失，正向唯一目标尚未通过。
+当前进度：已实现并部署稳定 `call_event_id`、只读 `POST /api/approach/resolve` 和显式呼叫绑定的 `POST /api/approach/route-audit`；后者要求 `call_event_id`、讲话绑定和目标锁属于同一轮。旧 GET 只保留最近快照诊断，因没有显式 `call_event_id` 永远不能成为 ready 路线。负向实机 smoke 返回 `needs_target`/`call_event_binding_unverified`，且 `movement_requested=false`、`movement_started=false`。已纠正视觉序号域误绑定：只有厂商日志明确记录的内部计数/相机序号锚点才传递采集时间，其余帧失败关闭；服务重连后的旧结果回放也已消除。Vision Service 现保存最近 100 个精确锚点的延迟统计；本轮只读审计为 `79.0–206.4 ms`、中位数 `92.6 ms`，但尚未冻结为跨重启独立安全上界。当前因非锚点帧尚无已验收的接收延迟上界且 profile 缺失，正向唯一目标尚未通过。
 
 新增安全门：`ApproachPerception.status()` 明确输出 `deployable`、`motion_allowed` 和二者合取的 `motion_authorized`；`ApproachController.start()` 在任何原生感知准备或 FullPlan 请求之前拒绝 `motion_authorized!=true`。相关方法测试为 `78 passed`（另含 13 个 subtests），实机只读 smoke 保持 `movement_requested=false`、`movement_started=false`。
 
@@ -167,7 +167,7 @@
 - Dashboard 已有 `/api/approach/preflight`、`/sensors`、`/calibration/sample`、`/start`、`/status`、`/cancel`。
 - 已实现音频 `timing_only`、讲话事件采集序列、声源 `recent_observation` 去重消费、视觉人员跟踪、融合骨架、FullPlan/HeadOnly 资源让渡和安全门。
 - 已有联合采样器、离线标定分析器、声源采样器以及原始 WAV/摆位记录。
-- 本轮 Dashboard 全量单元测试为 `338 passed, 8 skipped, 31 subtests passed`；approach API、融合、ROS 适配、几何路线审计与声学融合测试均无失败。部分依赖实机/环境的用例被跳过；单元测试不代替端到端验收。
+- 本轮 Dashboard 全量单元测试为 `341 passed, 8 skipped, 31 subtests passed`；approach API、融合、ROS 适配、显式呼叫绑定的几何路线审计与声学融合测试均无失败。部分依赖实机/环境的用例被跳过；单元测试不代替端到端验收。
 - 声学实验候选的固定回归为 232 passed、1 skipped、0 failed，但 `production_deployed=false`、`independent_acceptance_passed=false`。
 
 ## 当前分工

@@ -129,6 +129,11 @@ class ApproachResolveRequest(BaseModel):
     utterance: dict
 
 
+class ApproachRouteAuditRequest(BaseModel):
+    utterance: dict
+    stop_distance_m: float = Field(default=1.2, ge=1.2, le=2.0)
+
+
 class ApproachCancelRequest(BaseModel):
     operation_id: str | None = None
     reason: str = Field(default="operator cancelled approach", max_length=200)
@@ -494,7 +499,7 @@ async def approach_preflight():
 
 @app.get("/api/approach/route-audit")
 async def approach_route_audit(stop_distance_m: float = 1.2):
-    """Describe the repository-owned geometric route candidate; never move."""
+    """Inspect the latest association; without an explicit call it cannot be ready."""
     sensors = await asyncio.to_thread(
         APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False
     )
@@ -503,6 +508,39 @@ async def approach_route_audit(stop_distance_m: float = 1.2):
         APPROACH_PERCEPTION.profile.get("geometric_motion_route") or {},
         stop_distance_m=stop_distance_m,
     )
+
+
+@app.post("/api/approach/route-audit")
+async def approach_route_audit_for_call(payload: ApproachRouteAuditRequest):
+    """Resolve exactly one captured call and audit its route without moving."""
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={
+            "schema": "m1-geometric-route-audit/v1",
+            "dry_run_only": True,
+            "dry_run_ready": False,
+            "movement_requested": False,
+            "movement_started": False,
+            "movement_authorized": False,
+            "blocking_reasons": ["approach_busy"],
+        })
+    resolved = await asyncio.to_thread(APPROACH_PERCEPTION.resolve_call, payload.utterance)
+    sensors = await asyncio.to_thread(
+        APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False
+    )
+    association = resolved.get("association") if isinstance(resolved, dict) else None
+    result = audit_geometric_route(
+        association, sensors,
+        APPROACH_PERCEPTION.profile.get("geometric_motion_route") or {},
+        stop_distance_m=payload.stop_distance_m,
+        call_event_id=resolved.get("call_event_id") if isinstance(resolved, dict) else None,
+    )
+    result["call_resolution"] = {
+        "status": resolved.get("status") if isinstance(resolved, dict) else "needs_target",
+        "reason": resolved.get("reason") if isinstance(resolved, dict) else "call_resolution_unavailable",
+        "blocking_reasons": (copy.deepcopy(resolved.get("blocking_reasons") or [])
+                             if isinstance(resolved, dict) else ["call_resolution_unavailable"]),
+    }
+    return result
 
 
 @app.get("/api/approach/sensors")
