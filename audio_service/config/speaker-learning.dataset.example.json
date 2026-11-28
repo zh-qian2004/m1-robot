@@ -1,0 +1,14 @@
+{
+  "description": "Replace paths with distinct independently recorded WAVs: 16 kHz, mono, PCM16. Labels are ground truth for reporting, never supplied to recognition. All learn clips precede evaluate clips. __negative__ means no person should be accepted; null means unlabelled smoke test. A new empty test library is used by default.",
+  "seed_labels": {},
+  "clips": [
+    {"path": "wav/xiaoming-learn-1.wav", "label": "小明", "phase": "learn"},
+    {"path": "wav/xiaoming-learn-2.wav", "label": "小明", "phase": "learn"},
+    {"path": "wav/xiaoming-learn-3.wav", "label": "小明", "phase": "learn"},
+    {"path": "wav/xiaoming-learn-4.wav", "label": "小明", "phase": "learn"},
+    {"path": "wav/xiaoming-heldout.wav", "label": "小明", "phase": "evaluate"},
+    {"path": "wav/doubao-heldout.wav", "label": "豆包", "phase": "evaluate"},
+    {"path": "wav/noise.wav", "label": "__negative__", "phase": "evaluate"},
+    {"path": "wav/playback.wav", "label": "__negative__", "phase": "evaluate", "acoustic_state": "suppressed"}
+  ]
+}

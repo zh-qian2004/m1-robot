@@ -1,0 +1,60 @@
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.test-venv/
+
+# Local tools, staging and temporary work
+.cache/
+.screenshots/
+.supervisor-staging/
+.tmp/
+.tools/
+tmp/
+output/
+**/.sync-work/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets and machine-local runtime configuration
+.env
+.env.*
+*.env
+runtime.env
+**/runtime.env
+**/known_hosts
+
+# Runtime logs, locks and process state
+*.log
+*.pid
+*.lock
+run/
+**/run/
+logs/
+**/logs/
+
+# Captured audio/video and generated experiment sessions
+audio_service/data/localization-sessions/
+audio_service/data/pipeline-timing-sessions/
+audio_service/data/ros_home/
+audio_service/data/*.npz
+dashboard/data/approach-calibration-sessions/
+dashboard/data/ros_home/
+
+# Artifact evidence: publish human-readable reports, not raw captures/binaries
+artifacts/**
+!artifacts/**/
+!artifacts/**/*.md
+
+# Local deployment packages and extracted binaries
+dashboard-vision-overlay.tar
+*.tar.gz
+*.tgz
+*.zip
+

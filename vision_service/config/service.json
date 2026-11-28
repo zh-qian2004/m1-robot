@@ -1,0 +1,53 @@
+{
+  "service": {
+    "host": "127.0.0.1",
+    "port": 8092,
+    "version": "0.2.0",
+    "history_size": 100,
+    "result_stale_after_seconds": 1.5
+  },
+  "ros": {
+    "node_name": "vision_service",
+    "executor_threads": 2,
+    "camera_source_topic": "/camera/image_nv12",
+    "camera_header_history_size": 600,
+    "img_subscription_log_path": "/userdata/log/vision/img_sub.log",
+    "img_subscription_anchor_interval": 100,
+    "img_subscription_anchor_wait_seconds": 0.5
+  },
+  "processors": {
+    "object_detection": {
+      "enabled": true,
+      "auto_start": true,
+      "source": "vendor_multitask",
+      "result_topic": "/vision/multitask_result",
+      "enable_topic": "/vision/multitask_detect_flag",
+      "manage_source_enable": true,
+      "enable_publish_repeats": 3,
+      "enable_publish_interval_seconds": 0.1,
+      "probe_existing_stream_seconds": 0.75,
+      "confidence_threshold": 0.5,
+      "source_stale_after_seconds": 1.0,
+      "warmup_seconds": 3.0,
+      "model": "multitask_body_head_face_hand_kps_960x544.hbm",
+      "output_classes": ["person"]
+    },
+    "person_tracking": {
+      "enabled": true,
+      "auto_start": true,
+      "source": "object_detection",
+      "algorithm": "iou_center_motion",
+      "iou_threshold": 0.2,
+      "center_distance_threshold": 0.18,
+      "smoothing_alpha": 0.65,
+      "velocity_alpha": 0.5,
+      "min_confirmed_hits": 2,
+      "max_missed_frames": 10
+    }
+  },
+  "expression": {
+    "endpoint": "https://llm-bxl8z8toxw4sq5z5.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+    "credential_file": "/userdata/vision_service/config/decision.env",
+    "ca_file": "/userdata/vision_service/config/decision-ca.pem"
+  }
+}

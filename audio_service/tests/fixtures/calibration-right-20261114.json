@@ -1,0 +1,162 @@
+{
+  "source_capture_id": "e46dd1da4d3f4c67b547316e68ec1f03",
+  "source_description": "User-initiated real calibration; accepted metadata only, no PCM.",
+  "vectors": [
+    [
+      3.028,
+      1.7088,
+      -1.1197
+    ],
+    [
+      2.8154,
+      1.5075,
+      -1.1204
+    ],
+    [
+      2.8696,
+      1.5939,
+      -1.1252
+    ],
+    [
+      2.7745,
+      1.5344,
+      -1.1438
+    ],
+    [
+      2.8308,
+      1.654,
+      -1.101
+    ],
+    [
+      2.7539,
+      1.4438,
+      -1.0917
+    ],
+    [
+      2.7196,
+      1.473,
+      -1.0928
+    ],
+    [
+      2.6954,
+      1.4846,
+      -1.1166
+    ],
+    [
+      2.6734,
+      1.3462,
+      -1.1157
+    ],
+    [
+      2.7481,
+      1.4082,
+      -1.056
+    ],
+    [
+      2.7625,
+      1.4035,
+      -1.1206
+    ],
+    [
+      11.6801,
+      10.7578,
+      -1.0052
+    ],
+    [
+      -1.8729,
+      -3.0769,
+      -0.9868
+    ],
+    [
+      11.5153,
+      10.5888,
+      -1.0313
+    ]
+  ],
+  "supports": [
+    {
+      "sequence": 6588.0,
+      "window_chunks": 5,
+      "start_ms": 2750.563,
+      "end_ms": 3070.563
+    },
+    {
+      "sequence": 6589.0,
+      "window_chunks": 5,
+      "start_ms": 2815.011,
+      "end_ms": 3135.011
+    },
+    {
+      "sequence": 6590.0,
+      "window_chunks": 5,
+      "start_ms": 2879.386,
+      "end_ms": 3199.386
+    },
+    {
+      "sequence": 6591.0,
+      "window_chunks": 5,
+      "start_ms": 2943.303,
+      "end_ms": 3263.303
+    },
+    {
+      "sequence": 6592.0,
+      "window_chunks": 5,
+      "start_ms": 3007.109,
+      "end_ms": 3327.109
+    },
+    {
+      "sequence": 6593.0,
+      "window_chunks": 5,
+      "start_ms": 3071.344,
+      "end_ms": 3391.344
+    },
+    {
+      "sequence": 6594.0,
+      "window_chunks": 5,
+      "start_ms": 3134.565,
+      "end_ms": 3454.565
+    },
+    {
+      "sequence": 6595.0,
+      "window_chunks": 5,
+      "start_ms": 3199.055,
+      "end_ms": 3519.055
+    },
+    {
+      "sequence": 6596.0,
+      "window_chunks": 5,
+      "start_ms": 3263.219,
+      "end_ms": 3583.219
+    },
+    {
+      "sequence": 6602.0,
+      "window_chunks": 5,
+      "start_ms": 3646.674,
+      "end_ms": 3966.674
+    },
+    {
+      "sequence": 6621.0,
+      "window_chunks": 5,
+      "start_ms": 4862.606,
+      "end_ms": 5182.606
+    },
+    {
+      "sequence": 6635.0,
+      "window_chunks": 5,
+      "start_ms": 5758.92,
+      "end_ms": 6078.92
+    },
+    {
+      "sequence": 6653.0,
+      "window_chunks": 5,
+      "start_ms": 6910.542,
+      "end_ms": 7230.542
+    },
+    {
+      "sequence": 6660.0,
+      "window_chunks": 5,
+      "start_ms": 7358.478,
+      "end_ms": 7678.478
+    }
+  ]
+}

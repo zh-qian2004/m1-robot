@@ -1,0 +1,828 @@
+"""Observed person binding over a bounded, non-PCM history.
+
+Polling is read-only. A recent sound direction and an isolated track ID never
+stand in for the captured command's sound/visual association. Calibration is
+supplied explicitly; this module does not enable detectors or move hardware.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+from pathlib import Path
+import threading
+import time
+from collections import deque
+
+from person_fusion import PersonFusion
+
+
+SCHEMA = "m1-approach-perception-profile/v1"
+CALL_EVENT_SCHEMA = "m1-call-event/v1"
+def call_event_id(utterance):
+    """Return a stable audit id for one captured voice turn.
+
+    Only trusted capture identity fields participate.  Wall-clock receipt time
+    is deliberately excluded so replaying the same turn produces the same id.
+    Invalid/unbound input has no id instead of sharing a synthetic global id.
+    """
+    if not isinstance(utterance, dict) or not utterance.get("session_id") or not utterance.get("turn_id"):
+        return None
+    identity = {
+        "session_id": str(utterance["session_id"]),
+        "turn_id": str(utterance["turn_id"]),
+    }
+    for key in ("audio_instance_id", "speaker_turn_id"):
+        value = utterance.get(key)
+        if value is not None:
+            identity[key] = str(value)
+    for key in ("audio_start_sequence", "audio_end_sequence"):
+        value = utterance.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            identity[key] = value
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return "call-" + digest[:24]
+
+
+def bind_vision_capture_header(vision, sensors):
+    """Preserve only an already-proven vendor-to-camera sequence binding.
+
+    The detector's ``frame_seq`` is an ImgSubscription-local callback counter,
+    while the camera Header ``seq`` is the shared-memory notify sequence.  A
+    numeric equality between them is accidental and must never create capture
+    time.  ``vision_service`` can prove sparse exact pairs from the vendor
+    ImgSub log; this Dashboard layer only validates and preserves those pairs.
+    """
+    result = copy.deepcopy(vision)
+    frame = _frame(result)
+    binding = frame.get("source_capture_binding")
+    mapping = binding.get("camera_sequence_mapping") if isinstance(binding, dict) else None
+    valid = (isinstance(binding, dict)
+             and binding.get("verified_exact_sequence_match") is True
+             and binding.get("geometry_mapping_inferred") is False
+             and isinstance(mapping, dict)
+             and mapping.get("kind") == "vendor_img_sub_log_exact_anchor"
+             and _finite(frame.get("source_capture_mono"))
+             and frame.get("source_timestamp_kind") ==
+                 "vendor_img_sub_log_anchor_camera_header_ros_clock")
+    if not valid:
+        frame["source_capture_mono"] = None
+        frame["source_timestamp_kind"] = "receipt_only_capture_time_unavailable"
+        frame["source_time_uncertainty_ms"] = None
+        frame["source_capture_binding"] = None
+    return result
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _verified(value):
+    return isinstance(value, dict) and value.get("verified") is True and bool(value.get("evidence_id"))
+
+
+def _verified_audio_timing(value, source_key):
+    return (_verified(value) and value.get("upstream_latency_verified") is True
+            and isinstance(value.get(source_key), str) and bool(value[source_key])
+            and _finite(value.get("bias_ms")) and _finite(value.get("time_uncertainty_ms"))
+            and value["time_uncertainty_ms"] >= 0)
+
+
+def _frame(vision):
+    return vision.get("result", vision) if isinstance(vision, dict) else {}
+
+
+def _people(vision):
+    return [track for track in _frame(vision).get("tracks", []) if track.get("label") == "person"
+            and track.get("track_state") == "confirmed" and track.get("missed_frames") == 0]
+
+
+def _select(value, keys):
+    return {key: copy.deepcopy(value[key]) for key in keys if key in value}
+
+
+def _invert(matrix):
+    result = [[matrix[col][row] for col in range(3)]+[0.] for row in range(3)]
+    for row in range(3):
+        result[row][3] = -sum(result[row][col]*matrix[col][3] for col in range(3))
+    return result+[[0., 0., 0., 1.]]
+
+
+def _tf_matrix(value):
+    if not isinstance(value, dict) or value.get("available") is not True or value.get("exact_requested_time") is not True:
+        raise ValueError("runtime_transform_unavailable_at_capture")
+    t, q = value.get("translation"), value.get("rotation")
+    if (not isinstance(t, (list, tuple)) or len(t) != 3 or not isinstance(q, (list, tuple)) or len(q) != 4
+            or not all(_finite(v) for v in list(t)+list(q)) or abs(sum(v*v for v in q)-1) > .001):
+        raise ValueError("invalid_runtime_transform")
+    x,y,z,w = q
+    return [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), t[0]],
+            [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), t[1]],
+            [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), t[2]], [0.,0.,0.,1.]]
+
+
+class ApproachPerception:
+    def __init__(self, vision_client, sound_client, ros_transport, native_target_provider,
+                 profile_path=None, config=None, *, clock=time.monotonic):
+        self.vision, self.sound, self.ros = vision_client, sound_client, ros_transport
+        self.native_target_provider = native_target_provider
+        self.config, self.clock = dict(config or {}), clock
+        self.interval = max(.05, min(.5, float(self.config.get("poll_seconds", .1))))
+        self.history_seconds = max(2., min(30., float(self.config.get("history_seconds", 30.))))
+        self.max_utterance_seconds = float(self.config.get("max_utterance_seconds", 15.))
+        self.min_sound_observations = max(2, int(self.config.get("min_sound_observations", 2)))
+        self.lock = threading.RLock()
+        self.poll_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.closed = False
+        self.history = deque(maxlen=math.ceil(self.history_seconds/self.interval)+10)
+        self.profile_path = str(profile_path) if profile_path else None
+        self.profile, self.profile_error, self.profile_fingerprint = {}, None, None
+        self.last_poll_mono, self.poll_errors = None, {}
+        self.last_result = self._unavailable("not_started")
+        try:
+            if profile_path:
+                profile = json.loads(Path(profile_path).read_text(encoding="utf-8"),
+                                     parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite profile")))
+            else:
+                profile = self.config.get("profile", {})
+            if not isinstance(profile, dict):
+                raise ValueError("profile must be an object")
+            self.profile = copy.deepcopy(profile)
+            self.profile_fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True, allow_nan=False,
+                separators=(",", ":")).encode()).hexdigest()
+        except (OSError, ValueError, TypeError) as error:
+            self.profile_error = str(error)
+        fusion_config = dict(self.profile.get("fusion_config") or {})
+        if "range_association_profile" in self.profile:
+            fusion_config["range_association_profile"] = self.profile["range_association_profile"]
+        self.fusion = PersonFusion(fusion_config)
+
+    @staticmethod
+    def _unavailable(reason, **extra):
+        return {"available": False, "reason": reason, "blocking_reasons": [reason], "target": None,
+                "target_lock_verified": False, "native_target_lock_verified": False,
+                "native_target_evidence": None, "identity_verified": False, **extra}
+
+    def start(self):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return self.status()
+            self.stop_event.clear()
+            self.closed = False
+            self.thread = threading.Thread(target=self._loop, name="approach-perception-history", daemon=True)
+            self.thread.start()
+        return self.status()
+
+    def close(self):
+        self.closed = True
+        self.stop_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3.)
+        with self.lock:
+            self.history.clear()
+            self.last_result = self._unavailable("perception_closed")
+        return self.status()
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            self.poll_once()
+            self.stop_event.wait(self.interval)
+
+    def poll_once(self):
+        """Read-only sample of upstream snapshots, also usable without a thread."""
+        if self.closed:
+            return False
+        if not self.poll_lock.acquire(blocking=False):
+            return False
+        try:
+            record = {"collected_mono": self.clock()}
+            errors = {}
+            calls = {"vision": self.vision.latest_tracks, "sound": self.sound.snapshot,
+                     # Histories are only needed by the explicit calibration
+                     # sample route.  Copying up to 600 camera headers at the
+                     # 10 Hz perception rate can saturate the dashboard CPU
+                     # and delay the current sensor data that fusion needs.
+                     "sensors": lambda: self.ros.sensor_snapshot(include_histories=False),
+                     "native": self.native_target_provider}
+            raw_sensors = None
+            for name, call in calls.items():
+                try:
+                    value = call()
+                    if name == "vision" and isinstance(value, tuple):
+                        status, value = value
+                        if status != 200:
+                            raise ValueError("vision HTTP "+str(status))
+                    if not isinstance(value, dict):
+                        raise ValueError("upstream snapshot must be an object")
+                    if name == "sensors":
+                        raw_sensors = value
+                    record[name] = self._metadata_only(name, value)
+                except Exception as error:
+                    errors[name] = str(error)
+                    record[name] = {}
+            if raw_sensors is not None and record.get("vision"):
+                record["vision"] = bind_vision_capture_header(record["vision"], raw_sensors)
+            record["collected_mono"] = self.clock()
+            record["errors"] = errors
+            with self.lock:
+                if self.closed:
+                    return False
+                self.history.append(record)
+                cutoff = record["collected_mono"]-self.history_seconds
+                while self.history and self.history[0]["collected_mono"] < cutoff:
+                    self.history.popleft()
+                self.last_poll_mono, self.poll_errors = record["collected_mono"], errors
+            return not errors
+        finally:
+            self.poll_lock.release()
+
+    def _metadata_only(self, name, value):
+        """Keep known numeric/geometry contracts, never frames or PCM payloads."""
+        if name == "vision":
+            source = _frame(value)
+            frame = _select(source, ("tracking_epoch", "source_frame_sequence", "source_width", "source_height",
+                "source_capture_mono", "source_timestamp_kind", "source_time_uncertainty_ms",
+                "source_timestamp", "received_monotonic", "received_at", "type", "source", "model"))
+            frame["tracks"] = [_select(track, ("label", "track_id", "tracking_epoch", "track_state",
+                "missed_frames", "confidence", "bbox_normalized", "bbox")) for track in source.get("tracks", [])
+                if isinstance(track, dict)]
+            return {**_select(value, ("available", "stale", "error")), "result":frame}
+        if name == "sound":
+            result = _select(value, ("valid", "calibrated", "azimuth_deg", "elevation_deg", "label", "frame", "source",
+                "candidate_accepted", "candidate_label", "warmup", "dsp_processed", "reason", "quality_score",
+                "analysis_window", "noise_profile_id", "processing_version", "pid", "observation_id"))
+            result["calibration"] = _select(value.get("calibration") or {}, ("calibrated",))
+            recent = value.get("recent_observation")
+            if isinstance(recent, dict):
+                result["recent_observation"] = _select(recent, ("available", "observation_state", "is_current",
+                    "observation_id", "captured_mono", "label", "azimuth_deg", "elevation_deg", "frame", "source",
+                    "age_ms", "max_age_ms", "reason", "quality_score", "analysis_window", "analysis_window_ms",
+                    "noise_profile_id", "processing_version", "estimator_version", "sector_deg",
+                    "sector_resolution_deg", "score_peak_width_deg", "angular_uncertainty_deg",
+                    "uncertainty_calibrated", "uncertainty_kind", "fingerprint_margin"))
+            return result
+        if name == "sensors":
+            return {"scan":_select(value.get("scan") or {}, ("frame_id", "ranges", "angle_min", "angle_increment",
+                        "range_min", "range_max", "sequence", "captured_mono", "received_mono", "timestamp_valid",
+                        "timestamp_source", "header_stamp_seconds", "source_capture_mono", "stamp_mono",
+                        "timestamp_kind", "time_uncertainty_ms", "source_timestamp_kind", "source_time_uncertainty_ms")),
+                    "camera":_select(value.get("camera") or {}, ("frame_id", "width", "height", "k", "d", "K", "D", "distortion_model")),
+                    "head":_select(value.get("head") or {}, ("yaw_deg", "pitch_deg", "sequence", "received_mono")),
+                    "transforms":_select(value.get("transforms") or {}, ("base_from_camera", "base_from_scan"))}
+        mapping = self.profile.get("native_target_mapping") or {}
+        result = _select(value, ("valid", "age_ms", "source", "frame", "azimuth_deg", "distance_m", "reason"))
+        result["raw"] = _select(value.get("raw") or {}, (mapping.get("angle_field", "angle"),
+            mapping.get("distance_field", "distance"), "head_buffer", "has_face", "head_pose_valid"))
+        return result
+
+    def _profile_problems(self):
+        profile = self.profile
+        missing = []
+        if self.profile_error:
+            return ["perception_profile_invalid"]
+        if not profile:
+            return ["perception_profile_unavailable"]
+        if profile.get("schema") != SCHEMA or not profile.get("profile_id"):
+            missing.append("perception_profile_schema_unverified")
+        camera, transforms = profile.get("camera") or {}, profile.get("transforms") or {}
+        if camera.get("calibrated") is not True or not camera.get("calibration_id"):
+            missing.append("camera_calibration_unavailable")
+        if camera.get("distortion_model") not in ("none", "plumb_bob", "rational_polynomial"):
+            missing.append("unsupported_camera_distortion")
+        if camera.get("distortion_model") == "rational_polynomial":
+            coefficients = camera.get("D", camera.get("d"))
+            if not isinstance(coefficients, (list, tuple)) or len(coefficients) != 8 or not all(_finite(value) for value in coefficients):
+                missing.append("invalid_camera_distortion")
+        empirical = _verified(camera.get("horizontal_bearing_model"))
+        if not _verified(camera.get("image_mapping")) and not empirical:
+            missing.append("image_mapping_unverified")
+        if transforms.get("verified") is not True or not transforms.get("calibration_id"):
+            missing.append("extrinsics_unavailable")
+        if not transforms.get("T_base_from_mic"):
+            missing.append("microphone_transform_unavailable")
+        if not _verified(transforms.get("head_reference")):
+            missing.append("head_reference_unverified")
+        if not _verified((profile.get("fusion_config") or {}).get("range_association_profile", profile.get("range_association_profile"))):
+            missing.append("range_association_unverified")
+        timing = profile.get("timing") or {}
+        # These may be supplied by proven acquisition timestamps in a future
+        # upstream version; the current detector only provides receipt times.
+        if not _verified(timing.get("vision")) and not _verified(camera.get("timing_calibration")):
+            missing.append("vision_capture_timing_unverified")
+        if not _verified(timing.get("lidar")):
+            missing.append("lidar_capture_timing_unverified")
+        if not _verified_audio_timing(timing.get("sound"), "expected_timestamp_kind"):
+            missing.append("sound_upstream_latency_unverified")
+        if not _verified_audio_timing(timing.get("utterance"), "expected_timing_source"):
+            missing.append("utterance_upstream_latency_unverified")
+        native = profile.get("native_target_mapping") or {}
+        if not _verified(native):
+            missing.append("native_target_mapping_unverified")
+        if not _verified(native.get("timing")):
+            missing.append("native_target_capture_timing_unverified")
+        return missing
+
+    def status(self):
+        with self.lock:
+            count = len(self.history)
+            last = self.last_poll_mono
+            errors = dict(self.poll_errors)
+            first = self.history[0]["collected_mono"] if count else None
+        missing = self._profile_problems()
+        age = None if last is None else max(0., self.clock()-last)*1000
+        if age is None or age > max(700., self.interval*3000):
+            missing.append("perception_history_unavailable" if age is None else "perception_poll_stale")
+        if self.closed:
+            missing.append("perception_closed")
+        return {"running": bool(self.thread and self.thread.is_alive()), "ready": not missing, "closed": self.closed,
+                "profile_id": self.profile.get("profile_id"), "profile_path": self.profile_path,
+                "profile_error": self.profile_error, "blocking_reasons": missing,
+                "deployable": self.profile.get("deployable") is True,
+                "motion_allowed": self.profile.get("motion_allowed") is True,
+                "motion_authorized": (self.profile.get("deployable") is True
+                                      and self.profile.get("motion_allowed") is True),
+                "missing_calibration": [reason for reason in missing if not reason.startswith("perception_poll")
+                                        and reason != "perception_history_unavailable"],
+                "history_records": count, "history_seconds": 0. if first is None else max(0., last-first),
+                "last_poll_age_ms": age, "upstream_errors": errors, "retains_pcm": False,
+                "native_target_preparation": "Observe vendor follow target without body movement; verify its units, axes and target association before Full starts."}
+
+    def snapshot(self):
+        with self.lock:
+            result = copy.deepcopy(self.last_result)
+        target = result.get("target")
+        if isinstance(target, dict) and _finite(target.get("observation_mono")):
+            target["age_ms"] = max(0., self.clock()-target["observation_mono"])*1000
+            if target["age_ms"] > self.fusion.max_age*1000:
+                result = self._unavailable("target_stale")
+        result["status"] = self.status()
+        return result
+
+    def _remember(self, result):
+        with self.lock:
+            self.last_result = copy.deepcopy(result)
+        return result
+
+    def _records(self, recent_seconds=None):
+        with self.lock:
+            if recent_seconds is None:
+                selected = list(self.history)
+            else:
+                cutoff = self.clock()-recent_seconds
+                selected = []
+                for record in reversed(self.history):
+                    if record["collected_mono"] < cutoff:
+                        break
+                    selected.append(record)
+                # Preserve one old final snapshot to report its actual stale
+                # reason; never copy the full backlog on the tracking path.
+                if not selected and self.history:
+                    selected = [self.history[-1]]
+                else:
+                    selected.reverse()
+            return copy.deepcopy(selected)
+
+    def _timing(self, name):
+        return (self.profile.get("timing") or {}).get(name) or {}
+
+    def _audio_timing_parameters(self, name, actual_source):
+        timing = self._timing(name)
+        source_key = "expected_timing_source" if name == "utterance" else "expected_timestamp_kind"
+        if not _verified_audio_timing(timing, source_key):
+            raise ValueError(name+"_upstream_latency_unverified")
+        if actual_source != timing[source_key]:
+            raise ValueError(name+"_timestamp_source_mismatch")
+        return {"source":actual_source, "evidence_id":timing["evidence_id"],
+                "bias_ms":float(timing["bias_ms"]), "time_uncertainty_ms":float(timing["time_uncertainty_ms"]),
+                "upstream_latency_verified":True}
+
+    def _sound_window(self, payload):
+        window = payload.get("analysis_window") or {}
+        start, end = window.get("start_mono"), window.get("end_mono")
+        timing = self._audio_timing_parameters("sound", window.get("timestamp_kind"))
+        if not (_finite(start) and _finite(end) and 0 < end-start <= 1.):
+            raise ValueError("sound_analysis_window_invalid")
+        return {"start_mono":start-timing["bias_ms"]/1000, "end_mono":end-timing["bias_ms"]/1000,
+                "time_uncertainty_ms":timing["time_uncertainty_ms"], "timing":timing}
+
+    def _normal_time(self, item, name, received_key="received_mono"):
+        result = copy.deepcopy(item)
+        timing = self._timing(name)
+        stamp = next((result.get(key) for key in ("source_capture_mono", "captured_mono", "stamp_mono")
+                      if _finite(result.get(key))), None)
+        if _finite(stamp):
+            uncertainty = result.get("source_time_uncertainty_ms", result.get("time_uncertainty_ms"))
+            kind = result.get("source_timestamp_kind", result.get("timestamp_kind", result.get("timestamp_source")))
+            if timing.get("expected_timestamp_kind") is not None and kind != timing["expected_timestamp_kind"]:
+                raise ValueError(name+"_timestamp_source_mismatch")
+            if not _finite(uncertainty):
+                if not _verified(timing) or not _finite(timing.get("time_uncertainty_ms")):
+                    raise ValueError(name+"_capture_uncertainty_unverified")
+                uncertainty = timing["time_uncertainty_ms"]
+            bias = timing.get("bias_ms", 0.) if _verified(timing) else 0.
+            if not _finite(bias) or not isinstance(kind, str) or "receipt" in kind or "unavailable" in kind:
+                raise ValueError(name+"_capture_time_unavailable")
+            stamp -= bias/1000
+        else:
+            received = result.get(received_key)
+            if not (_verified(timing) and _finite(timing.get("latency_bound_ms"))
+                    and 0 <= timing["latency_bound_ms"] <= self.fusion.max_skew*2000 and _finite(received)):
+                raise ValueError(name+"_capture_time_unavailable")
+            uncertainty = timing["latency_bound_ms"]/2
+            stamp = received-uncertainty/1000
+            kind = "independently_bounded_receipt_interval"
+        if not _finite(uncertainty) or uncertainty < 0:
+            raise ValueError(name+"_capture_uncertainty_unverified")
+        result.update(source_capture_mono=stamp, source_time_uncertainty_ms=uncertainty,
+                      source_timestamp_kind=kind, stamp_mono=stamp, time_uncertainty_ms=uncertainty, timestamp_kind=kind)
+        return result
+
+    def _inputs(self, record, records):
+        vision = copy.deepcopy(record.get("vision") or {})
+        frame = self._normal_time(_frame(vision), "vision", "received_monotonic")
+        if "result" in vision:
+            vision["result"] = frame
+        else:
+            vision = frame
+        sensors = record.get("sensors") or {}
+        scan = self._normal_time(sensors.get("scan") or {}, "lidar")
+        history, seen = [], {scan.get("sequence", scan.get("stamp_mono"))}
+        for old in reversed(records):
+            if old["collected_mono"] > record["collected_mono"]:
+                continue
+            previous = (old.get("sensors") or {}).get("scan") or {}
+            key = previous.get("sequence", previous.get("captured_mono"))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                previous = self._normal_time(previous, "lidar")
+                if previous["stamp_mono"] < scan["stamp_mono"]:
+                    history.append(previous)
+            except ValueError:
+                pass
+            if len(history) >= 3:
+                break
+        scan["history"] = history
+        camera = copy.deepcopy(self.profile.get("camera") or {})
+        observed = sensors.get("camera") or {}
+        policy = (self.profile.get("fusion_config") or {}).get("range_association_profile",
+            self.profile.get("range_association_profile") or {})
+        if policy.get("mode") != "empirical_horizontal_bearing_lidar_2d":
+            for expected, actual in (("K", "k"), ("D", "d"), ("width", "width"), ("height", "height"),
+                                     ("frame_id", "frame_id"), ("distortion_model", "distortion_model")):
+                known = camera.get(expected, camera.get(actual))
+                current = observed.get(actual, observed.get(expected))
+                if known is None or current is None or known != current:
+                    raise ValueError("runtime_camera_calibration_mismatch")
+        transforms = copy.deepcopy(self.profile.get("transforms") or {})
+        if transforms.get("use_runtime_tf") is True:
+            tf = sensors.get("transforms") or {}
+            camera_tf, scan_tf = tf.get("base_from_camera") or {}, tf.get("base_from_scan") or {}
+            for item, source in ((camera_tf, camera["frame_id"]), (scan_tf, scan["frame_id"])):
+                if item.get("source_frame") != source or item.get("target_frame") != transforms.get("base_frame"):
+                    raise ValueError("runtime_transform_frame_mismatch")
+            transforms["T_camera_from_base"] = _invert(_tf_matrix(camera_tf))
+            transforms["T_base_from_lidar"] = _tf_matrix(scan_tf)
+        return vision, scan, camera, transforms
+
+    def _sound_observation(self, payload, utterance_id, corrected_window=None):
+        if (payload.get("valid") is not True or payload.get("calibrated", (payload.get("calibration") or {}).get("calibrated")) is not True
+                or payload.get("warmup") is True or payload.get("dsp_processed") is False
+                or not _finite(payload.get("azimuth_deg"))):
+            return None
+        try:
+            window = corrected_window or self._sound_window(payload)
+        except ValueError:
+            return None
+        start, end = window["start_mono"], window["end_mono"]
+        result = copy.deepcopy(payload)
+        result.update(utterance_id=utterance_id, calibrated=True, stamp_mono=(start+end)/2,
+            timestamp_kind="bounded_robot_monotonic_analysis_window",
+            time_uncertainty_ms=(end-start)*500+window["time_uncertainty_ms"],
+            analysis_start_mono=start, analysis_end_mono=end, clock_uncertainty_ms=window["time_uncertainty_ms"],
+            timing_evidence=window["timing"])
+        return result
+
+    def _recent_sound_payload(self, parent):
+        """Return a measured recent observation with its original capture window.
+
+        A recent observation is historical evidence, never a fresh poll.  It is
+        only usable when the worker supplied the original monotonic analysis
+        window and model identity; age alone is not precise enough to bind a
+        command utterance.
+        """
+        recent = parent.get("recent_observation")
+        if not isinstance(recent, dict) or recent.get("available") is not True:
+            return None
+        if recent.get("observation_state") not in (None, "recent") or recent.get("is_current") is True:
+            return None
+        age, limit = recent.get("age_ms"), recent.get("max_age_ms", 3000)
+        if not (_finite(age) and age >= 0 and _finite(limit) and 0 < limit and age <= limit):
+            return None
+        window = recent.get("analysis_window")
+        if not isinstance(window, dict):
+            return None
+        if any(key in parent and key in recent and parent[key] != recent[key]
+               for key in ("noise_profile_id", "processing_version")):
+            return None
+        payload = copy.deepcopy(recent)
+        payload.update(valid=True, calibrated=True, warmup=False, dsp_processed=True,
+                       candidate_accepted=True, candidate_label=recent.get("label"),
+                       calibration={"calibrated": True}, observation_state="recent")
+        payload.setdefault("noise_profile_id", parent.get("noise_profile_id"))
+        payload.setdefault("processing_version", parent.get("processing_version"))
+        payload.setdefault("pid", parent.get("pid"))
+        return payload
+
+    def _resolve_record(self, record, records, sound=None, lock_context=None, now=None):
+        try:
+            vision, scan, camera, transforms = self._inputs(record, records)
+            evaluation_time = record["collected_mono"] if now is None else now
+            reference = transforms.get("head_reference") or {}
+            earliest = min(_frame(vision)["source_capture_mono"], scan["stamp_mono"])
+            for previous in scan["history"]:
+                earliest = min(earliest, previous["stamp_mono"])
+            if isinstance(sound, dict) and _finite(sound.get("stamp_mono")) and _finite(sound.get("time_uncertainty_ms")):
+                earliest = min(earliest, sound["stamp_mono"]-sound["time_uncertainty_ms"]/1000)
+            padding = reference.get("max_sample_gap_ms", self.fusion.max_skew*1000)
+            if not _finite(padding) or padding < 0:
+                padding = self.fusion.max_skew*1000
+            samples = {}
+            for observation in records:
+                head = (observation.get("sensors") or {}).get("head") or {}
+                received = head.get("received_mono")
+                if _finite(received) and earliest-padding/1000 <= received <= evaluation_time+.001:
+                    # Preserve contradictory duplicate-sequence feedback for
+                    # the pure validator instead of silently replacing it.
+                    samples[(head.get("sequence"),received,repr(head.get("yaw_deg")),repr(head.get("pitch_deg")))] = head
+            transforms["head_pose_samples"] = list(samples.values())
+            result = self.fusion.resolve(vision, scan, camera, transforms, sound_context=sound,
+                target_track_id=None if lock_context is None else lock_context.get("track_id"),
+                lock_context=lock_context, now_mono=record["collected_mono"] if now is None else now)
+        except (TypeError, KeyError, ValueError, OverflowError) as error:
+            return self._unavailable(str(error))
+        if not result.get("available"):
+            result.setdefault("blocking_reasons", [result.get("reason", "person_fusion_unavailable")])
+            result.update(target_lock_verified=False, native_target_lock_verified=False, native_target_evidence=None)
+            return result
+        target = result["target"]
+        frame = _frame(vision)
+        target.update(epoch=target["tracking_epoch"], range_verified=True,
+            sequence=str(frame["tracking_epoch"])+":"+str(frame.get("source_frame_sequence"))+":"+str(scan.get("sequence", scan["stamp_mono"])),
+            observation_mono=min(frame["source_capture_mono"], scan["stamp_mono"]),
+            uncertainty_kind="observed_surface_spread_and_motion_allowance_not_probability")
+        result["lock_context"]["provider_profile_fingerprint"] = self.profile_fingerprint
+        native_ok, evidence = self._native_match(record, target, vision, transforms,
+                                                 record["collected_mono"] if now is None else now)
+        result.update(target_lock_verified=True, native_target_lock_verified=native_ok,
+                      native_target_evidence=evidence, blocking_reasons=[] if native_ok else [evidence["reason"]])
+        result["reason"] = None if native_ok else evidence["reason"]
+        return result
+
+    def _native_match(self, record, target, vision, transforms, now):
+        mapping = self.profile.get("native_target_mapping") or {}
+        evidence = {"verified": False, "reason": None, "mapping_evidence_id": mapping.get("evidence_id")}
+        def fail(reason):
+            evidence["reason"] = reason
+            return False, evidence
+        if not _verified(mapping):
+            return fail("native_target_mapping_unverified")
+        value = record.get("native") or {}
+        if value.get("valid") is not True:
+            return fail("native_target_unavailable")
+        if len(_people(vision)) != 1:
+            return fail("native_target_visual_selection_ambiguous")
+        raw = value.get("raw") or {}
+        angle, distance = raw.get(mapping.get("angle_field", "angle")), raw.get(mapping.get("distance_field", "distance"))
+        units = {"m": 1., "cm": .01, "mm": .001}
+        if (not _finite(angle) or not _finite(distance) or mapping.get("angle_unit") not in ("degrees", "radians")
+                or mapping.get("distance_unit") not in units or mapping.get("angle_sign") not in (-1, 1)
+                or not _finite(mapping.get("angle_offset_deg")) or mapping.get("frame") != transforms.get("base_frame")):
+            return fail("native_target_mapping_invalid")
+        angle = (math.degrees(angle) if mapping["angle_unit"] == "radians" else angle)*mapping["angle_sign"]+mapping["angle_offset_deg"]
+        distance *= units[mapping["distance_unit"]]
+        timing = mapping.get("timing") or {}
+        age = value.get("age_ms")
+        if not (_verified(timing) and _finite(timing.get("latency_bound_ms")) and timing["latency_bound_ms"] >= 0
+                and _finite(age) and age >= 0):
+            return fail("native_target_capture_timing_unverified")
+        bound = timing["latency_bound_ms"]/1000
+        captured = record["collected_mono"]-age/1000-bound/2
+        max_skew = float(mapping.get("max_time_skew_ms", 250))/1000
+        if now-captured+bound/2 > self.fusion.max_age or abs(captured-target["observation_mono"])+bound/2 > max_skew:
+            return fail("native_target_time_mismatch")
+        tolerance = mapping.get("bearing_tolerance_deg")
+        distance_tolerance = mapping.get("distance_tolerance_m")
+        if not (_finite(tolerance) and 0 < tolerance <= 30 and _finite(distance_tolerance) and 0 < distance_tolerance <= .5):
+            return fail("native_target_validation_tolerances_unverified")
+        angle_error = abs((angle-target["bearing_deg"]+180)%360-180)
+        range_error = abs(distance-target["distance_m"])
+        evidence.update(mapped_bearing_deg=angle, mapped_distance_m=distance,
+            bearing_error_deg=angle_error, distance_error_m=range_error,
+            captured_interval_mono=[captured-bound/2,captured+bound/2],
+            track_id=target["track_id"], tracking_epoch=target["tracking_epoch"],
+            identity_verified=False, scope="unique_visible_geometric_candidate_only")
+        if angle_error > tolerance or range_error > distance_tolerance:
+            return fail("native_target_geometric_mismatch")
+        evidence.update(verified=True, reason=None)
+        return True, evidence
+
+    def acquire(self, utterance):
+        if self.closed:
+            return self._remember(self._unavailable("perception_closed"))
+        records = self._records()
+        missing = self._profile_problems()
+        # Native mapping absence must not hide the independently usable
+        # geometric candidate, but it always prevents native motion approval.
+        geometric_missing = [reason for reason in missing if not reason.startswith("native_target_")]
+        if geometric_missing:
+            return self._remember(self._unavailable(geometric_missing[0], blocking_reasons=missing))
+        if not records:
+            return self._remember(self._unavailable("perception_history_unavailable"))
+        if not isinstance(utterance, dict):
+            return self._remember(self._unavailable("captured_utterance_required"))
+        start, end = utterance.get("start_captured_mono"), utterance.get("end_captured_mono")
+        if (not _finite(start) or not _finite(end) or not 0 <= start < end <= self.clock()+.001
+                or end-start > self.max_utterance_seconds or self.clock()-end > self.history_seconds
+                or utterance.get("discontinuity") is not False or not utterance.get("turn_id") or not utterance.get("session_id")):
+            return self._remember(self._unavailable("utterance_capture_interval_invalid"))
+        reported_start, reported_end = start, end
+        try:
+            utterance_timing = self._audio_timing_parameters("utterance", utterance.get("timing_source"))
+        except ValueError as error:
+            return self._remember(self._unavailable(str(error)))
+        rechunk = utterance.get("audio_rechunk_uncertainty_ms")
+        if not _finite(rechunk) or rechunk < 0:
+            return self._remember(self._unavailable("utterance_rechunk_uncertainty_unavailable"))
+        utterance_uncertainty_ms = utterance_timing["time_uncertainty_ms"]+rechunk
+        reported_uncertainty = utterance.get("timing_uncertainty_ms")
+        if reported_uncertainty is not None:
+            if not _finite(reported_uncertainty) or reported_uncertainty < 0:
+                return self._remember(self._unavailable("utterance_timing_uncertainty_invalid"))
+            # Upstream's total bound includes rechunking; never use it to
+            # reduce the separately calibrated residual + rechunk allowance.
+            utterance_uncertainty_ms = max(utterance_uncertainty_ms, reported_uncertainty)
+        # ROS/AEC/rechunk timestamps and ALSA raw timestamps are distinct
+        # estimators. Correct each with its own source-bound calibration.
+        start, end = start-utterance_timing["bias_ms"]/1000, end-utterance_timing["bias_ms"]/1000
+        if not 0 <= start < end <= self.clock()+.001:
+            return self._remember(self._unavailable("utterance_corrected_interval_invalid"))
+        inner_start, inner_end = start+utterance_uncertainty_ms/1000, end-utterance_uncertainty_ms/1000
+        if inner_start >= inner_end:
+            return self._remember(self._unavailable("utterance_timing_uncertainty_exceeds_interval"))
+        uid = str(utterance["session_id"])+":"+str(utterance["turn_id"])
+        sounds, seen = [], set()
+        conflicting_candidates = set()
+        timing_failures = []
+        for record in records:
+            current = record.get("sound") or {}
+            payloads = [current]
+            recent = self._recent_sound_payload(current)
+            if recent is not None:
+                payloads.append(recent)
+            for payload in payloads:
+                try:
+                    window = self._sound_window(payload)
+                except ValueError as error:
+                    if payload.get("valid") is True and str(error) != "sound_analysis_window_invalid":
+                        timing_failures.append(str(error))
+                    continue
+                a,b = window["start_mono"],window["end_mono"]
+                if b > record["collected_mono"]+.001:
+                    timing_failures.append("sound_corrected_capture_in_future")
+                    continue
+                sound_uncertainty = window["time_uncertainty_ms"]/1000
+                # The DOA's entire possible window must lie in the command's
+                # certain interior. Uncertainty only removes evidence; it never
+                # extends the query into an adjacent utterance.
+                if a-sound_uncertainty < inner_start-1e-9 or b+sound_uncertainty > inner_end+1e-9:
+                    continue
+                if payload.get("candidate_accepted") is True and payload.get("candidate_label") is not None:
+                    conflicting_candidates.add(payload["candidate_label"])
+                value = self._sound_observation(payload, uid, corrected_window=window)
+                if value is None:
+                    continue
+                key = payload.get("observation_id") or (value["analysis_end_mono"],
+                    value.get("processing_version"), value.get("noise_profile_id"), value.get("azimuth_deg"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                value["observation_id"] = payload.get("observation_id")
+                value["observation_state"] = payload.get("observation_state", "current")
+                sounds.append((record,value))
+        if len(sounds) < self.min_sound_observations:
+            return self._remember(self._unavailable(timing_failures[-1] if timing_failures else "utterance_sound_measurements_insufficient",
+                utterance_sound_measurements=len(sounds), selection_scope="fully_inside_captured_utterance",
+                containment_policy="doa_outer_inside_utterance_inner"))
+        labels = {sound.get("label") for _,sound in sounds}
+        versions = {(sound.get("processing_version"),sound.get("noise_profile_id")) for _,sound in sounds}
+        pids = {sound.get("pid") for _,sound in sounds if sound.get("pid") is not None}
+        angles = [sound["azimuth_deg"] for _,sound in sounds]
+        if len(pids) > 1:
+            return self._remember(self._unavailable("sound_service_restarted"))
+        if (len(labels) != 1 or len(versions) != 1 or (conflicting_candidates-labels)
+                or any(abs((angle-angles[0]+180)%360-180) > 15 for angle in angles)):
+            return self._remember(self._unavailable("utterance_sound_direction_ambiguous"))
+        associations, failures = [], []
+        for origin, sound in sounds:
+            # DSP's 320-ms window is published after its centre. Select the
+            # actual historical camera/scan observation at that centre instead
+            # of pairing it with whatever happened to be current at polling.
+            contexts = []
+            for record in records:
+                try:
+                    frame = self._normal_time(_frame(record.get("vision") or {}), "vision", "received_monotonic")
+                    delta = abs(frame["source_capture_mono"]-sound["stamp_mono"])
+                    if delta <= self.fusion.max_skew:
+                        contexts.append((delta, record))
+                except (TypeError, ValueError) as error:
+                    failures.append(str(error))
+                    continue
+            for _, record in sorted(contexts, key=lambda item: item[0]):
+                result = self._resolve_record(record, records, sound=sound,
+                    now=max(record["collected_mono"], origin["collected_mono"]))
+                if result.get("available"):
+                    associations.append((record,result))
+                    break
+                failures.append(result.get("reason"))
+        if not associations:
+            return self._remember(self._unavailable(failures[-1] if failures else "utterance_visual_association_unavailable",
+                association_failures=sorted(set(failures)), utterance_sound_measurements=len(sounds)))
+        keys = {(result["target"]["tracking_epoch"], result["target"]["track_id"]) for _,result in associations}
+        if len(keys) != 1:
+            return self._remember(self._unavailable("utterance_visual_target_changed"))
+        selected_record, result = max(associations, key=lambda item: item[0]["collected_mono"])
+        lock = result["lock_context"]
+        for record in records:
+            if record["collected_mono"] <= selected_record["collected_mono"]:
+                continue
+            result = self._resolve_record(record, records, lock_context=lock)
+            if not result.get("available"):
+                return self._remember(result)
+            lock = result["lock_context"]
+        # A healthy past chain cannot make its final observation fresh now.
+        result = self._resolve_record(records[-1], records, lock_context=lock, now=self.clock())
+        result["utterance_binding"] = {"utterance_id":uid, "start_captured_mono":start, "end_captured_mono":end,
+            "sound_measurements":len(sounds), "unique_associations":len(associations),
+            "selection_scope":"fully_inside_captured_utterance", "identity_verified":False,
+            "reported_interval_mono":[reported_start,reported_end], "certain_interior_mono":[inner_start,inner_end],
+            "utterance_timing":{**utterance_timing,"rechunk_uncertainty_ms":rechunk,"total_uncertainty_ms":utterance_uncertainty_ms},
+            "sound_timing":sounds[0][1]["timing_evidence"], "sound_label":sounds[0][1].get("label"),
+            "sound_observation_states":sorted({sound.get("observation_state", "current") for _,sound in sounds}),
+            "selected_sound_interval_mono":[min(sound["analysis_start_mono"] for _,sound in sounds),
+                                            max(sound["analysis_end_mono"] for _,sound in sounds)],
+            "containment_policy":"doa_outer_inside_utterance_inner"}
+        return self._remember(result)
+
+    def resolve_call(self, utterance):
+        """Resolve a captured call to a static person candidate without motion.
+
+        This is the inspection/dry-run boundary used before ApproachController:
+        it may read retained metadata and update the last diagnostic result, but
+        it never opens a native session or sends a head/base command.
+        """
+        association = self.acquire(utterance)
+        resolved = association.get("available") is True and association.get("target_lock_verified") is True
+        native_locked = resolved and association.get("native_target_lock_verified") is True
+        event_id = call_event_id(utterance)
+        utterance_summary = {}
+        if isinstance(utterance, dict):
+            for key in ("session_id", "turn_id", "speaker_turn_id", "audio_instance_id",
+                        "audio_start_sequence", "audio_end_sequence", "start_captured_mono",
+                        "end_captured_mono", "timing_source", "discontinuity"):
+                if key in utterance:
+                    utterance_summary[key] = copy.deepcopy(utterance[key])
+        return {
+            "schema": CALL_EVENT_SCHEMA,
+            "call_event_id": event_id,
+            "status": "resolved" if resolved else "needs_target",
+            "mode": "static_dry_run",
+            "movement_requested": False,
+            "movement_started": False,
+            "target_lock_verified": resolved,
+            "native_target_lock_verified": native_locked,
+            "motion_ready": native_locked,
+            "reason": None if resolved else association.get("reason", "target_unavailable"),
+            "blocking_reasons": copy.deepcopy(association.get("blocking_reasons") or []),
+            "utterance": utterance_summary,
+            "target": copy.deepcopy(association.get("target")) if resolved else None,
+            "lock_context": copy.deepcopy(association.get("lock_context")) if resolved else None,
+            "utterance_binding": copy.deepcopy(association.get("utterance_binding")),
+            "association": copy.deepcopy(association),
+            "observed_mono": self.clock(),
+        }
+
+    def track(self, lock_context):
+        if self.closed:
+            return self._remember(self._unavailable("perception_closed"))
+        if not isinstance(lock_context, dict) or lock_context.get("provider_profile_fingerprint") != self.profile_fingerprint:
+            return self._remember(self._unavailable("target_lock_profile_mismatch"))
+        recent_seconds = max(self.fusion.max_age+self.fusion.max_skew, self.fusion.max_lock_age)+2*self.interval
+        records = self._records(recent_seconds=recent_seconds)
+        if not records:
+            return self._remember(self._unavailable("perception_history_unavailable"))
+        return self._remember(self._resolve_record(records[-1], records, lock_context=lock_context, now=self.clock()))

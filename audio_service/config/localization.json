@@ -1,0 +1,62 @@
+{
+  "service": {
+    "host": "127.0.0.1",
+    "port": 8095
+  },
+  "capture": {
+    "device": "m1_shared_capture",
+    "sample_rate": 16000,
+    "channels": 6,
+    "channel_indices": [
+      0,
+      2,
+      3
+    ],
+    "chunk_frames": 1024
+  },
+  "algorithm": {
+    "sample_rate": 16000,
+    "microphones_m": null,
+    "calibrated": false,
+    "geometry_version": "unconfigured",
+    "estimate_elevation": false,
+    "azimuth_range_deg": [
+      -180,
+      180
+    ],
+    "channel_delay_samples": [
+      0,
+      0,
+      0
+    ],
+    "pair_weights": [
+      1,
+      1,
+      1
+    ],
+    "azimuth_step_deg": 3,
+    "elevation_step_deg": 5,
+    "min_snr_db": 6,
+    "calibration_templates": [],
+    "noise_profile_path": "data/localization-noise-profile.npz",
+    "spectral_smoothing_frames": 5,
+    "fingerprint_smoothing_frames": 12,
+    "fingerprint_weak_min_level_dbfs": -70,
+    "fingerprint_weak_min_snr_db": 2.5,
+    "fingerprint_weak_min_score": 0.62,
+    "fingerprint_weak_min_margin": 0.06,
+    "fingerprint_stability_angle_deg": 20,
+    "min_level_dbfs": -62
+  },
+  "calibration": {
+    "min_valid_frames": 10,
+    "max_tdoa_mad_samples": 0.7
+  },
+  "playback": {
+    "url": "http://127.0.0.1:8091/api/audio/status",
+    "poll_seconds": 0.3,
+    "tail_seconds": 0.8
+  },
+  "queue_capacity": 3,
+  "stale_after_ms": 500
+}

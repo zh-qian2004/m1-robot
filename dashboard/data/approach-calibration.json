@@ -1,0 +1,167 @@
+{
+  "camera": {
+    "calibrated": true,
+    "calibration_id": "horizontal-bearing:0cb477ac75dc7a88a99fadbe",
+    "distortion_model": "none",
+    "horizontal_bearing_model": {
+      "bearing_formula": "robot_bearing_sign*degrees(atan(tan_slope_per_pixel*u_px + tan_intercept))",
+      "evidence_id": "horizontal-bearing:0cb477ac75dc7a88a99fadbe",
+      "kind": "detector_pixel_tangent_affine",
+      "optical_center_u_px": 504.68366666666657,
+      "robot_bearing_convention": "positive_left",
+      "robot_bearing_sign": -1,
+      "sign_evidence": {
+        "path": "D:\\projects\\m1-robot\\artifacts\\lidar-person-analysis-20261128T114816Z\\operator-annotation.json",
+        "phase": "left_holdout",
+        "schema": "m1-operator-physical-side-annotation/v1",
+        "session_id": "20261128T114816.662247Z",
+        "sha256": "123d12f8b172a6183b18fab412e2729a4001de97e671dda8a81682f7629e7ae2"
+      },
+      "source_height": 544,
+      "source_width": 960,
+      "tan_intercept": -1.6211163237796318,
+      "tan_slope_per_pixel": 0.0032121434293421397,
+      "verified": true
+    }
+  },
+  "deployable": false,
+  "fusion_config": {
+    "max_age_seconds": 0.5,
+    "max_skew_seconds": 0.25,
+    "max_sound_age_seconds": 1.0,
+    "min_cluster_points": 3,
+    "range_association_profile": {
+      "allow_no_return_boundary": false,
+      "camera_calibration_id": "horizontal-bearing:0cb477ac75dc7a88a99fadbe",
+      "cluster_range_gap_m": 0.2,
+      "evidence_id": "lidar-person-session:ffb28a827d2e61b82fe7e714",
+      "lidar_bearing_sign": -1,
+      "max_width_m": 0.8,
+      "min_depth_jump_m": 0.25,
+      "min_width_m": 0.05,
+      "mode": "empirical_horizontal_bearing_lidar_2d",
+      "transform_calibration_id": "static-approach-extrinsics:7c0c2f243843c2101d6c05eb",
+      "verified": true
+    },
+    "sound_bearing_tolerance_deg": 30.0
+  },
+  "motion_allowed": false,
+  "native_target_mapping": {
+    "evidence_id": null,
+    "reason": "vendor_target_angle_distance_and_capture_timing_not_independently_verified",
+    "timing": {
+      "evidence_id": null,
+      "verified": false
+    },
+    "verified": false
+  },
+  "profile_id": "static-approach-candidate:91e9472ae8ef2042261d0ce3",
+  "schema": "m1-approach-perception-profile/v1",
+  "scope": "static geometry candidate; profile loading and no-motion diagnostics only",
+  "source_evidence": {
+    "horizontal_evidence_id": "horizontal-bearing:0cb477ac75dc7a88a99fadbe",
+    "horizontal_profile_id": "existing-static-20261115t070258.931259z-robot-left",
+    "limitations": [
+      "The two recorded poses verify static visual/LiDAR association only.",
+      "No field in this file authorizes head or base motion.",
+      "Unverified timing and native target fields intentionally keep preflight closed."
+    ],
+    "range_evidence_id": "lidar-person-session:ffb28a827d2e61b82fe7e714",
+    "range_session_id": "20261128T114816.662247Z"
+  },
+  "timing": {
+    "lidar": {
+      "evidence_id": null,
+      "reason": "driver_to_scan_publication_latency_not_independently_verified",
+      "verified": false
+    },
+    "sound": {
+      "evidence_id": null,
+      "reason": "alsa_capture_end_estimate_has_no_independent_physical_bound",
+      "upstream_latency_verified": false,
+      "verified": false
+    },
+    "utterance": {
+      "evidence_id": null,
+      "reason": "upstream_dsp_and_alsa_latency_unverified",
+      "upstream_latency_verified": false,
+      "verified": false
+    },
+    "vision": {
+      "evidence_id": null,
+      "reason": "non_anchor_capture_latency_bound_not_independently_verified",
+      "verified": false
+    }
+  },
+  "transforms": {
+    "T_base_from_lidar": [
+      [
+        0.013856421392658969,
+        0.9999039951846322,
+        0.0,
+        0.0
+      ],
+      [
+        -0.9999039951846322,
+        0.013856421392658969,
+        -0.0,
+        0.0
+      ],
+      [
+        -0.0,
+        0.0,
+        1.0,
+        0.35
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "T_base_from_mic": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "base_frame": "base_link",
+    "calibration_id": "static-approach-extrinsics:7c0c2f243843c2101d6c05eb",
+    "head_reference": {
+      "evidence_id": "horizontal-bearing:0cb477ac75dc7a88a99fadbe:static-head",
+      "max_age_ms": 500.0,
+      "max_sample_gap_ms": 200.0,
+      "pitch_deg": -28.2,
+      "pitch_tolerance_deg": 0.5,
+      "transform_calibration_id": "static-approach-extrinsics:7c0c2f243843c2101d6c05eb",
+      "verified": true,
+      "yaw_deg": 0.3,
+      "yaw_tolerance_deg": 2.0
+    },
+    "lidar_frame": "laser_frame",
+    "mic_frame": "base_link",
+    "static_during_window": true,
+    "verified": true
+  }
+}

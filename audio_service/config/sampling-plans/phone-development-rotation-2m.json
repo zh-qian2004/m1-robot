@@ -1,0 +1,37 @@
+{
+  "schema": "m1-localization-sampling-plan/v1",
+  "dataset_role": "development",
+  "scope": "fixed_phone_manual_robot_rotation_2m",
+  "placement_mode": "rotate_robot_fixed_source",
+  "fixed_source_initial_frame_m": {"x_m": 2.0, "y_m": 0.0},
+  "coordinate_frame": "base_link",
+  "axes": {"x": "robot_forward", "y": "robot_left"},
+  "area": {"width_m": 4.0, "depth_m": 4.0, "origin": "microphone_projection_at_area_center", "meaning": "coordinate envelope in rotating robot frame; phone does not move around this area"},
+  "reference_description": "Keep rear acoustic-port ground projection on the initial floor mark after each manual rotation; robot upright; head fixed relative to body",
+  "room_label": "room-a-development-rotation-20261127",
+  "mic_height_m": 0.40,
+  "mic_height_estimated": true,
+  "source_height_m": 1.50,
+  "source_height_status": "operator_target_use_actual_height_override_if_needed",
+  "source_position_reference": "phone_body_center_approximation",
+  "source_extent_measured": false,
+  "repeats": 2,
+  "duration_seconds": 5,
+  "playback": {"device": "phone_file", "channel": "right", "require_effective_single_source": false},
+  "points": [
+    {"id": "facing_phone", "robot_yaw_deg": 0, "x_m": 2.0, "y_m": 0.0},
+    {"id": "phone_at_right", "robot_yaw_deg": 90, "x_m": 0.0, "y_m": -2.0},
+    {"id": "back_to_phone", "robot_yaw_deg": 180, "x_m": -2.0, "y_m": 0.0},
+    {"id": "phone_at_left", "robot_yaw_deg": 270, "x_m": 0.0, "y_m": 2.0}
+  ],
+  "limitations": [
+    "Development data, not independent accuracy acceptance or automatic deployment.",
+    "Phone position, orientation, volume and height stay fixed; only the operator changes whole-robot heading between clips.",
+    "Yaw is relative to the initial robot orientation; positive is counterclockwise seen from above. Source azimuth changes with opposite sign.",
+    "Keep the rear microphone ground projection on the same marked origin, not merely the centre of the torso.",
+    "No motor commands are issued. Finish manual movement before confirming each recording.",
+    "Four coarse directions at one distance/height do not establish intermediate-angle, multi-room or human-speech accuracy.",
+    "Rotating the body also changes its interaction with room reflections; this alone does not isolate body scattering from room acoustics.",
+    "Pause the phone before both leading and trailing ambient controls. Do not label ongoing phone playback as ambient."
+  ]
+}

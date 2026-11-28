@@ -1,0 +1,1016 @@
+import asyncio
+import copy
+import json
+import logging
+import os
+import threading
+import time
+import urllib.request
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from audio_agent_status import AudioAgentStatus
+from audio_monitor import AudioMonitor
+from approach_person import ApproachController, ApproachError
+from approach_perception import ApproachPerception, bind_vision_capture_header
+from approach_route import audit_geometric_route
+from approach_ros import ApproachRosTransport
+from interaction_ros import VendorInteractionSessionTransport
+from control_audit import ControlAudit
+from head_tracking import HeadTrackingController
+from head_tracking_ros import HeadTrackingRosTransport
+from motion_control import MotionControlError, MotionController
+from ros_collector import ROSCollector
+from speaker_volume import SpeakerVolume, VolumeError
+from sound_localization_client import SoundLocalizationClient
+from state import StateStore
+from system_monitor import SystemMonitor
+from tts_player import AudioServiceClient, TTSRequestError
+from vision_client import VisionServiceClient
+
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG = json.loads((ROOT / "config" / "dashboard.json").read_text(encoding="utf-8"))
+if CONFIG.get("battery_history_log") == "auto":
+    CONFIG["battery_history_log"] = "/userdata/log/business/business_task_plugin.log"
+COMMAND_CONFIG = json.loads((ROOT / "config" / "vendor_commands.json").read_text(encoding="utf-8"))
+STORE = StateStore(CONFIG)
+AUDIO = AudioMonitor(
+    CONFIG.get("audio", {}),
+    on_activity=lambda _payload: STORE.note_topic("audio"),
+)
+ROS = ROSCollector(STORE)
+SYSTEM = SystemMonitor(STORE)
+AUDIT = ControlAudit(str(ROOT / "logs" / "motion_control.jsonl"))
+MOTION = MotionController(
+    COMMAND_CONFIG, STORE, AUDIT,
+    business_publisher=ROS.publish_business_request,
+)
+TTS = AudioServiceClient(CONFIG.get("tts", {}))
+VOLUME = SpeakerVolume(CONFIG.get("speaker_volume", {}))
+VISION = VisionServiceClient(CONFIG.get("vision", {}))
+SOUND_LOCALIZATION = SoundLocalizationClient(CONFIG.get("sound_localization_service", {}))
+AUDIO_AGENT = AudioAgentStatus(
+    CONFIG.get("audio_agent", {}).get("stale_after_seconds", 6)
+)
+LOG = logging.getLogger("dashboard")
+
+
+def _head_tracking_observation():
+    observation = STORE.motion_observation()
+    motion = MOTION.status()
+    command = motion.get("command") or {}
+    definition = MOTION.commands.get(command.get("command_id"), {})
+    observation["command"] = {
+        "phase": command.get("phase"),
+        "controls_head": bool(definition.get("physical_effect", {}).get("head")),
+    }
+    observation["emergency"] = bool(motion.get("emergency", {}).get("active"))
+    with STORE.lock:
+        observation["imu"] = dict(STORE.data.get("imu") or {})
+    return observation
+
+
+HEAD_TRACKING = HeadTrackingController(
+    HeadTrackingRosTransport(), _head_tracking_observation,
+    STORE.audio_source_localization,
+    visual_target=STORE.audio_visual_target,
+    preference_path=ROOT / "data" / "head_tracking.json",
+    playback_url=CONFIG.get("tts", {}).get("base_url", "http://127.0.0.1:8091").rstrip("/")
+    + "/api/audio/status",
+)
+
+APPROACH_CONFIG = CONFIG.get("person_approach", {})
+APPROACH_ROS = ApproachRosTransport(APPROACH_CONFIG.get("ros", {}))
+APPROACH_SESSION = VendorInteractionSessionTransport()
+APPROACH_PERCEPTION = ApproachPerception(
+    VISION, SOUND_LOCALIZATION, APPROACH_ROS, STORE.audio_visual_target,
+    profile_path=ROOT / APPROACH_CONFIG.get("calibration_path", "data/approach-calibration.json"),
+    config=APPROACH_CONFIG,
+)
+APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
+BASE_CONTROL_LOCK = threading.RLock()
+BASE_GATE_LOCK = threading.Lock()
+BASE_CONTROL_EPOCH = 0
+BASE_STOP_INFLIGHT = 0
+STATE_BROADCAST_CONDITION = asyncio.Condition()
+STATE_BROADCAST_VERSION = 0
+STATE_BROADCAST_JSON = None
+STATE_CLIENT_COUNT = 0
+
+
+def _base_epoch():
+    with BASE_GATE_LOCK:
+        return BASE_CONTROL_EPOCH
+
+
+def _check_base_gate(expected_epoch=None):
+    with BASE_GATE_LOCK:
+        if BASE_STOP_INFLIGHT:
+            raise ApproachError("base_stopping", "停止操作仍在执行，新移动尚未启动。")
+        if expected_epoch is not None and expected_epoch != BASE_CONTROL_EPOCH:
+            raise ApproachError("cancelled_before_start", "排队中的移动请求已被停止操作取消。")
+
+
+class ApproachRequest(BaseModel):
+    utterance: dict
+    stop_distance_m: float = Field(default=1.2, ge=1.2, le=2.0)
+    client_request_id: str | None = Field(default=None, max_length=200)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class ApproachResolveRequest(BaseModel):
+    utterance: dict
+
+
+class ApproachCancelRequest(BaseModel):
+    operation_id: str | None = None
+    reason: str = Field(default="operator cancelled approach", max_length=200)
+
+
+class ApproachPreparationRequest(BaseModel):
+    enabled: bool
+    preparation_id: str | None = None
+
+
+class MotionCommandRequest(BaseModel):
+    command_id: str
+    reason: str | None = None
+    client_request_id: str | None = None
+    duration_ms: int | None = None
+
+
+class MotionSimpleRequest(BaseModel):
+    reason: str | None = None
+    client_request_id: str | None = None
+
+
+class TTSRequest(BaseModel):
+    text: str
+    speed: int | None = None
+    voice: str | None = None
+    emotion: str = "neutral"
+    speech_rate: float = 1.0
+    reason: str | None = None
+    client_request_id: str | None = None
+    priority: str = "normal"
+    interrupt: bool = False
+
+
+class VolumeRequest(BaseModel):
+    percent: int | None = None
+    db_gain: float | None = None
+
+
+class AudioAgentHeartbeat(BaseModel):
+    instance_id: str
+    label: str | None = None
+    deployment_mode: str | None = None
+    connector: dict = Field(default_factory=dict)
+    gateway: dict = Field(default_factory=dict)
+
+
+class HeadTrackingRequest(BaseModel):
+    enabled: bool
+
+
+class HeadTrackingPauseRequest(BaseModel):
+    paused: bool
+
+
+class SoundCalibrationRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=40)
+    azimuth_deg: float = Field(ge=-180, le=180)
+    duration_seconds: float = Field(default=4, ge=1, le=15)
+
+
+@asynccontextmanager
+async def lifespan(_):
+    SYSTEM.start()
+    ROS.start()
+    MOTION.start()
+    TTS.start()
+    AUDIO.start()
+    VISION.start()
+    HEAD_TRACKING.start()
+    SOUND_LOCALIZATION.start()
+    await asyncio.to_thread(APPROACH_ROS.start)
+    APPROACH_SESSION.start()
+    APPROACH_PERCEPTION.start()
+    state_broadcast_task = asyncio.create_task(_state_broadcast_loop(), name="dashboard-state-broadcast")
+    LOG.info("Dashboard started on %s:%d (motion control enabled)", CONFIG["host"], CONFIG["port"])
+    try:
+        yield
+    finally:
+        state_broadcast_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await state_broadcast_task
+        await asyncio.to_thread(APPROACH.close)
+        await asyncio.to_thread(APPROACH_SESSION.close)
+        APPROACH_PERCEPTION.close()
+        await asyncio.to_thread(APPROACH_ROS.close)
+        SOUND_LOCALIZATION.stop()
+        await asyncio.to_thread(HEAD_TRACKING.close)
+        VISION.stop()
+        TTS.stop()
+        MOTION.shutdown()
+        AUDIO.stop()
+        ROS.stop()
+        SYSTEM.stop()
+        LOG.info("Dashboard stopped")
+
+
+app = FastAPI(title="Zeroth M1 Dashboard", docs_url=None, redoc_url=None,
+              openapi_url=None, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+
+def _state_payload(include_history=False):
+    snapshot = STORE.snapshot(include_history=include_history)
+    snapshot["battery_status"] = STORE.battery_status()
+    snapshot["vehicle_status"] = STORE.vehicle_status()
+    snapshot["motion_control"] = MOTION.status()
+    snapshot["tts"] = TTS.cached_status()
+    snapshot["head_tracking"] = HEAD_TRACKING.snapshot()
+    snapshot["sound_localization"] = SOUND_LOCALIZATION.snapshot()
+    snapshot["person_approach"] = APPROACH.snapshot()
+    _apply_audio_proxy(snapshot)
+    return snapshot
+
+
+def _encode_live_state():
+    """Build one compact JSON payload shared by every live-state client."""
+    return json.dumps(_state_payload(), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+async def _state_broadcast_loop():
+    global STATE_BROADCAST_JSON, STATE_BROADCAST_VERSION
+    interval = 1.0 / CONFIG["push_rate_hz"]
+    while True:
+        started = time.monotonic()
+        try:
+            # Building and serializing the full live snapshot at 10 Hz is
+            # useful only while at least one WebSocket consumer exists.  The
+            # robot otherwise spent a full CPU core producing discarded JSON,
+            # which delayed perception/timing diagnostics.
+            if STATE_CLIENT_COUNT <= 0:
+                await asyncio.sleep(interval)
+                continue
+            payload = await asyncio.to_thread(_encode_live_state)
+            async with STATE_BROADCAST_CONDITION:
+                STATE_BROADCAST_JSON = payload
+                STATE_BROADCAST_VERSION += 1
+                STATE_BROADCAST_CONDITION.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("live state broadcast update failed")
+        await asyncio.sleep(max(0.001, interval - (time.monotonic() - started)))
+
+
+async def _next_live_state(after_version):
+    async with STATE_BROADCAST_CONDITION:
+        await STATE_BROADCAST_CONDITION.wait_for(
+            lambda: STATE_BROADCAST_JSON is not None and STATE_BROADCAST_VERSION != after_version
+        )
+        return STATE_BROADCAST_VERSION, STATE_BROADCAST_JSON
+
+
+def _apply_audio_proxy(snapshot):
+    """麦克风状态改为跟随 audio_service，避免用代理轮询频率冒充真实输入帧率。"""
+    audio = AUDIO.snapshot()
+    sensor = (snapshot.get("sensors") or {}).get("audio")
+    if sensor is None:
+        return
+    age_ms = audio.get("last_frame_age_ms")
+    online = bool(audio.get("online"))
+    if online:
+        status = "online"
+    elif audio.get("error_code"):
+        status = "offline"
+    else:
+        status = "no_data"
+    sensor["status"] = status
+    sensor["rate_hz"] = audio.get("input_rate_hz")
+    sensor["age_seconds"] = round(age_ms / 1000.0, 3) if (online and age_ms is not None) else None
+    sensor["source"] = "audio_service"
+    sensor.setdefault("summary", {})["source_localization"] = SOUND_LOCALIZATION.snapshot()
+    topic = sensor.get("topic")
+    if isinstance(topic, dict):
+        topic["status"] = status
+        topic["rate_hz"] = audio.get("input_rate_hz")
+        topic["age_seconds"] = sensor["age_seconds"]
+        topic["count"] = audio.get("packet_count")
+
+
+def _actor(request):
+    if request is None:
+        return "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _control_error(error):
+    return JSONResponse(status_code=error.status_code, content={
+        "accepted": False,
+        "error": error.as_dict(),
+    })
+
+
+def _command_result(result):
+    status_code = 200 if result.get("accepted") else 502
+    return JSONResponse(status_code=status_code, content=result)
+
+
+@app.get("/")
+async def index():
+    return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/api/expression")
+async def expression_status():
+    status, body = await asyncio.to_thread(VISION._call, "GET", "/api/expression")
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/expression")
+async def expression_update(payload: dict):
+    status, body = await asyncio.to_thread(VISION._call, "POST", "/api/expression", payload)
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/api/health")
+async def health():
+    snapshot = STORE.snapshot()
+    motion = MOTION.status()
+    tts = TTS.cached_status()
+    return {
+        "status": "ok",
+        "pid": os.getpid(),
+        "read_only": False,
+        "ros": snapshot["ros"]["status"],
+        "uptime_seconds": round(snapshot["service_uptime_seconds"], 3),
+        "server_time": snapshot["server_time"],
+        "service": snapshot["system"].get("service", {}),
+        "bpu": snapshot["system"].get("bpu", {"available": False}),
+        "control": {
+            "enabled": True,
+            "vendor_service": motion["vendor_service"],
+            "emergency_active": motion["emergency"]["active"],
+        },
+        "tts": {
+            "enabled": tts["enabled"],
+            "backend": "audio_service",
+            "backend_url": tts["service"]["url"],
+            "backend_online": tts["online"],
+            "model": tts["engine"].get("model"),
+            "voice": tts["engine"].get("voice"),
+            "engine_available": tts["engine"]["available"],
+            "topic": tts["engine"].get("topic"),
+        },
+        "audio": {
+            "backend": "audio_service",
+            "backend_url": AUDIO.base_url,
+            "service_online": AUDIO.service_online,
+            "ws_connected": AUDIO.ws_connected,
+            "topic": AUDIO.topic,
+        },
+        "vision": VISION.cached_status(),
+    }
+
+
+@app.get("/api/metadata")
+async def metadata():
+    return STORE.metadata()
+
+
+@app.get("/api/state")
+async def state():
+    return _state_payload(include_history=True)
+
+
+@app.get("/api/state/current")
+async def current_state():
+    """Return the live snapshot without the high-volume history series."""
+    return _state_payload(include_history=False)
+
+
+@app.get("/api/vehicle/status")
+async def vehicle_status():
+    return STORE.vehicle_status()
+
+
+@app.get("/api/camera/frame")
+async def camera_frame():
+    jpeg, mono = ROS.get_latest_jpeg()
+    if jpeg is None or mono is None:
+        return Response(status_code=503, headers={"Cache-Control": "no-store"})
+    age = time.monotonic() - mono
+    return Response(content=jpeg, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Frame-Age-Seconds": f"{age:.3f}"})
+
+
+@app.get("/api/vision/status")
+async def vision_status():
+    return await asyncio.to_thread(VISION.status, True)
+
+
+@app.get("/api/vision/detections/latest")
+async def vision_latest_detection():
+    status, data = await asyncio.to_thread(VISION.latest_detection)
+    return JSONResponse(status_code=status, content=data)
+
+
+@app.get("/api/vision/tracks/latest")
+async def vision_latest_tracks():
+    status, data = await asyncio.to_thread(VISION.latest_tracks)
+    return JSONResponse(status_code=status, content=data)
+
+
+@app.post("/api/vision/processors/object_detection/start")
+async def vision_start_detection():
+    status, data = await asyncio.to_thread(VISION.control_detection, "start")
+    return JSONResponse(status_code=status, content=data)
+
+
+@app.post("/api/vision/processors/object_detection/stop")
+async def vision_stop_detection():
+    status, data = await asyncio.to_thread(VISION.control_detection, "stop")
+    return JSONResponse(status_code=status, content=data)
+
+
+@app.get("/api/audio/level")
+async def audio_level():
+    """代理 audio_service /api/audio/level；服务离线时返回结构化 503。"""
+    AUDIO.touch()
+    payload = AUDIO.snapshot()
+    if not payload.get("proxy", {}).get("service_online"):
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
+@app.get("/api/audio/source-localization")
+async def audio_source_localization():
+    return SOUND_LOCALIZATION.snapshot()
+
+
+@app.get("/api/approach/status")
+async def approach_status(operation_id: str | None = None):
+    try:
+        return APPROACH.snapshot(operation_id)
+    except ApproachError as error:
+        return _control_error(error)
+
+
+@app.post("/api/approach/resolve")
+async def approach_resolve(payload: ApproachResolveRequest):
+    """Bind one captured call to a static person candidate; never moves."""
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={
+            "status": "needs_target",
+            "reason": "approach_busy",
+            "movement_requested": False,
+            "movement_started": False,
+        })
+    return await asyncio.to_thread(APPROACH_PERCEPTION.resolve_call, payload.utterance)
+
+
+@app.get("/api/approach/preflight")
+async def approach_preflight():
+    # Inspection only: never starts a vendor interaction session or moves a base.
+    return {"controller": APPROACH.snapshot(), "perception": APPROACH_PERCEPTION.status(),
+            "sensors": await asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_histories=False),
+            "ros": await asyncio.to_thread(APPROACH_ROS.status), "native_session": APPROACH_SESSION.snapshot(),
+            "motion": MOTION.status()}
+
+
+@app.get("/api/approach/route-audit")
+async def approach_route_audit(stop_distance_m: float = 1.2):
+    """Describe the repository-owned geometric route candidate; never move."""
+    sensors = await asyncio.to_thread(
+        APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False
+    )
+    return audit_geometric_route(
+        APPROACH_PERCEPTION.snapshot(), sensors,
+        APPROACH_PERCEPTION.profile.get("geometric_motion_route") or {},
+        stop_distance_m=stop_distance_m,
+    )
+
+
+@app.get("/api/approach/sensors")
+async def approach_sensors(minpoststopseq: int | None = None, since_mono: float | None = None,
+                           include_histories: bool = False):
+    # Current sensor state is the safe/default diagnostic contract.  Bounded
+    # histories are large and are only required by calibration tooling, which
+    # opts in explicitly through /api/approach/calibration/sample.
+    sensors = await asyncio.to_thread(
+        APPROACH_ROS.sensor_snapshot, include_histories=include_histories
+    )
+    payload = {"server_mono": time.monotonic(), "sensors": sensors}
+    if minpoststopseq is not None or since_mono is not None:
+        payload["fresh_stop"] = APPROACH_ROS.fresh_stopped(minpoststopseq, since_mono=since_mono)
+    return payload
+
+
+@app.post("/api/approach/calibration/preparation")
+async def approach_prepare_calibration(payload: ApproachPreparationRequest):
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={"accepted": False, "error": {"code": "approach_busy", "message": "接近任务执行期间不能开始联合采样。"}})
+    try:
+        if payload.enabled:
+            return await asyncio.to_thread(APPROACH_SESSION.prepare_perception, timeout=2)
+        return await asyncio.to_thread(APPROACH_SESSION.stop_preparation, preparation_id=payload.preparation_id, timeout=2)
+    except (RuntimeError, ValueError) as error:
+        return JSONResponse(status_code=409, content={"accepted": False, "error": {"code": "perception_preparation_failed", "message": str(error)}})
+
+
+@app.get("/api/approach/calibration/sample")
+async def approach_calibration_sample():
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={"error": {"code": "approach_busy", "message": "接近任务执行期间不能开始联合采样。"}})
+    tracks, source, sensors, speech_timing, sound = await asyncio.gather(
+        asyncio.to_thread(VISION.latest_tracks),
+        asyncio.to_thread(VISION._call, "GET", "/api/vision/debug/source/latest"),
+        # The bounded camera header history is needed briefly to bind the
+        # detector's frame_seq to its exact capture header.  Compaction below
+        # removes that history from the response.
+        asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=True),
+        asyncio.to_thread(_speech_capture_timing),
+        asyncio.to_thread(SOUND_LOCALIZATION.snapshot),
+    )
+    bound_vision = bind_vision_capture_header(tracks[1], sensors)
+    sensors = _compact_approach_calibration_sensors(sensors)
+    return {"server_mono": time.monotonic(), "server_time_ms": time.time()*1000,
+            "vision": bound_vision, "vision_http_status": tracks[0],
+            "detector_source": source[1], "detector_http_status": source[0],
+            "sound": _compact_approach_calibration_sound(sound),
+            "native_target": STORE.audio_visual_target(),
+            "speech_capture_timing": speech_timing,
+            "sensors": sensors, "calibration_role": "joint_sensor_evidence", "pcm_recorded": False}
+
+
+def _compact_approach_calibration_sensors(value):
+    """Remove histories that are not evidence for the current sample."""
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "camera_source_header", "vehicle", "head", "camera", "business",
+        "business_event", "scan", "odometry", "odom", "pose", "transforms",
+        "microphone_to_base_verified", "odometry_start_policy",
+    }
+    return {key: copy.deepcopy(item) for key, item in value.items() if key in allowed}
+
+
+def _compact_approach_calibration_sound(value):
+    """Keep current localization evidence, not service history/model diagnostics."""
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "valid", "reason", "azimuth_deg", "elevation_deg", "quality_score",
+        "quality_is_probability", "frame", "geometry_version", "calibrated",
+        "calibrated_scope", "resolution_deg", "label", "source",
+        "candidate_accepted", "candidate_label", "warmup", "dsp_processed",
+        "dsp_reason", "analysis_window", "observation_reference",
+        "noise_profile_id", "processing_version", "pairs", "pairs_tdoa_samples",
+        "raw_tdoa_samples", "pair_coherence", "pair_peak_ratio",
+        "pair_peak_ratios", "tdoa_consistency_samples", "channel_levels_db",
+        "level_db", "snr_db", "speech_band_level_db", "spectral_effective_bins",
+        "clip_ratio", "speech_active", "speech_activity_estimate",
+        "spatial_peak_ratio", "stable_frames", "observation_age_ms",
+        "recent_observation",
+    }
+    return {key: copy.deepcopy(item) for key, item in value.items() if key in allowed}
+
+
+def _speech_capture_timing():
+    fields = {"type", "occurred_at", "speaker_turn_id", "audio_instance_id", "audio_start_sequence",
+              "audio_end_sequence", "sequence_end_inclusive", "audio_timing_available", "audio_timing_reason",
+              "audio_start_captured_mono", "audio_end_captured_mono", "audio_start_time_ms", "audio_end_time_ms",
+              "audio_timing_source", "audio_timing_uncertainty_ms", "audio_rechunk_uncertainty_ms",
+              "audio_upstream_latency_verified", "audio_timing_evidence_id", "audio_discontinuity"}
+    fields.add("audio_timing_note")
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8093/api/speakers/status", timeout=.7) as response:
+            raw = response.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            raise ValueError("speaker_status_too_large")
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("speaker_status_invalid")
+        events = [{key: event[key] for key in fields if key in event}
+                  for event in value.get("recent_events", []) if isinstance(event, dict)
+                  and event.get("type") in {"speaker.turn.started", "speaker.turn.ended", "speaker.identity"}]
+        return {"available": True, "events": events, "source": "audio_input_service_capture_sequence_metadata"}
+    except (OSError, ValueError, TypeError) as error:
+        return {"available": False, "events": [], "reason": str(error)}
+
+
+def _start_approach(payload, actor, control_epoch=None):
+    with BASE_CONTROL_LOCK:
+        _check_base_gate(control_epoch)
+        motion = MOTION.status()
+        command = motion.get("command") or {}
+        if motion.get("emergency", {}).get("active"):
+            raise ApproachError("emergency_active", "机器人急停仍处于激活状态。")
+        if command and command.get("phase") not in ("completed", "timed_out", "state_mismatch", "cancelled", "failed", "vendor_rejected", "connection_failed"):
+            raise ApproachError("motion_busy", "已有运动任务正在执行。")
+        # Yield the HeadOnly session before native FullPlan acquires head/base.
+        # Wheel/charging checks run first, so an unready cart has no side effects.
+        sensors = APPROACH_ROS.sensor_snapshot(include_transforms=False, include_histories=False)
+        business = sensors.get("business", {})
+        if (business.get("is_on_car") in (1, True)
+                and business.get("is_on_charger") in (0, False)
+                and business.get("is_charging") in (0, False)):
+            HEAD_TRACKING.yield_head(30)
+        _check_base_gate(control_epoch)
+        return APPROACH.start(payload.utterance, payload.stop_distance_m, payload.client_request_id, payload.reason, actor)
+
+
+@app.post("/api/approach/start")
+async def approach_start(payload: ApproachRequest, request: Request):
+    try:
+        control_epoch = _base_epoch()
+        result = await asyncio.to_thread(_start_approach, payload, _actor(request), control_epoch)
+        if result.get("accepted") is not True:
+            return JSONResponse(status_code=409, content={**result, "error": {
+                "code": result.get("reason") or "approach_not_ready",
+                "message": "接近任务尚未启动，请查看目标关联和小车就绪状态。",
+            }})
+        return JSONResponse(status_code=202, content=result)
+    except ApproachError as error:
+        return _control_error(error)
+    except RuntimeError as error:
+        return JSONResponse(status_code=409, content={"accepted": False, "error": {"code": "head_tracking_busy", "message": str(error)}})
+
+
+@app.post("/api/approach/cancel")
+async def approach_cancel(payload: ApproachCancelRequest):
+    try:
+        return await asyncio.to_thread(APPROACH.cancel, payload.reason, payload.operation_id)
+    except ApproachError as error:
+        return _control_error(error)
+
+
+def _manual_motion(payload, actor, control_epoch=None):
+    with BASE_CONTROL_LOCK:
+        _check_base_gate(control_epoch)
+        active = APPROACH.snapshot()
+        if active.get("active"):
+            stopped = APPROACH.cancel("manual motion override", wait=True)
+            if (stopped.get("physical_stop_confirmed") is not True
+                    or stopped.get("native_stop_confirmed") is not True):
+                raise MotionControlError("Approach stop has not been confirmed", 409, "approach_stop_unconfirmed")
+        native = APPROACH_SESSION.snapshot()
+        business = (APPROACH_ROS.sensor_snapshot(
+            include_transforms=False, include_histories=False
+        ).get("business") or {})
+        if (native.get("owns_session") or native.get("pending_start") or native.get("cleanup_pending")
+                or native.get("acceptance_outstanding")
+                or native.get("external_full_active")
+                or business.get("in_audio_track") in (1, True)):
+            raise MotionControlError("Vendor interaction session has not released movement control", 409, "approach_control_owned")
+        definition = MOTION.commands.get(payload.command_id, {})
+        if definition.get("physical_effect", {}).get("head"):
+            HEAD_TRACKING.yield_head(float(definition.get("timeout_seconds", 10)) + 1)
+        _check_base_gate(control_epoch)
+        return MOTION.command(payload.command_id, payload.client_request_id, payload.reason, actor,
+                              payload.duration_ms / 1000.0 if payload.duration_ms is not None else None)
+
+
+@app.get("/api/audio/localization")
+async def sound_localization_status():
+    return SOUND_LOCALIZATION.snapshot()
+
+
+@app.get("/api/audio/localization/calibration")
+async def sound_localization_calibration():
+    status, body = await asyncio.to_thread(SOUND_LOCALIZATION.calibration)
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/audio/localization/calibration/start")
+async def sound_localization_calibration_start(payload: SoundCalibrationRequest):
+    data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    status, body = await asyncio.to_thread(SOUND_LOCALIZATION.control_calibration, "start", data)
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/audio/localization/calibration/commit")
+async def sound_localization_calibration_commit():
+    status, body = await asyncio.to_thread(SOUND_LOCALIZATION.control_calibration, "commit")
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/audio/localization/calibration/reset")
+async def sound_localization_calibration_reset():
+    status, body = await asyncio.to_thread(SOUND_LOCALIZATION.control_calibration, "reset")
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/audio/localization/geometry/commit")
+async def sound_localization_geometry_commit(payload: dict):
+    status, body = await asyncio.to_thread(SOUND_LOCALIZATION.commit_geometry, payload)
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/api/audio/head-tracking")
+async def head_tracking_status():
+    return HEAD_TRACKING.snapshot()
+
+
+@app.post("/api/audio/head-tracking")
+async def head_tracking_enable(payload: HeadTrackingRequest):
+    try:
+        return await asyncio.to_thread(HEAD_TRACKING.set_enabled, payload.enabled)
+    except Exception as error:
+        return JSONResponse(status_code=503, content={
+            "error": {"code": "head_tracking_failed", "message": str(error)},
+            "head_tracking": HEAD_TRACKING.snapshot(),
+        })
+
+
+@app.post("/api/audio/head-tracking/pause")
+async def head_tracking_pause(payload: HeadTrackingPauseRequest):
+    try:
+        return await asyncio.to_thread(HEAD_TRACKING.set_paused, payload.paused)
+    except Exception as error:
+        return JSONResponse(status_code=503, content={
+            "error": {"code": "head_tracking_failed", "message": str(error)},
+            "head_tracking": HEAD_TRACKING.snapshot(),
+        })
+
+
+@app.get("/api/audio/services")
+async def audio_services():
+    """聚合 audio_service 当前输入、处理、TTS 和播放组件。"""
+    payload = await asyncio.to_thread(TTS.audio_services)
+    agent = AUDIO_AGENT.snapshot()
+    payload["audio_agent"] = agent
+    payload.setdefault("summary", {})["agent_online"] = agent["online"]
+    payload.setdefault("services", []).append(AUDIO_AGENT.service_card())
+    return JSONResponse(status_code=200 if payload.get("online") else 503, content=payload)
+
+
+@app.get("/api/audio/agent/status")
+async def audio_agent_status():
+    return AUDIO_AGENT.snapshot()
+
+
+@app.post("/api/audio/agent/heartbeat")
+async def audio_agent_heartbeat(payload: AudioAgentHeartbeat):
+    public = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    return AUDIO_AGENT.update(public)
+
+
+@app.get("/api/tts/status")
+async def tts_status():
+    return await asyncio.to_thread(TTS.status, True)
+
+
+@app.post("/api/tts/speak")
+async def tts_speak(payload: TTSRequest, request: Request):
+    try:
+        result = await asyncio.to_thread(
+            TTS.speak,
+            payload.text,
+            payload.speed,
+            payload.client_request_id,
+            payload.reason,
+            _actor(request),
+            payload.priority,
+            payload.interrupt,
+            payload.voice,
+            payload.emotion,
+            payload.speech_rate,
+        )
+    except TTSRequestError as error:
+        return JSONResponse(status_code=error.status_code, content={
+            "accepted": False,
+            "error": error.as_dict(),
+        })
+    return JSONResponse(status_code=202, content=result)
+
+
+@app.post("/api/tts/stop")
+async def tts_stop():
+    try:
+        result = await asyncio.to_thread(TTS.stop_playback)
+    except TTSRequestError as error:
+        return JSONResponse(status_code=error.status_code, content={
+            "ok": False,
+            "error": error.as_dict(),
+        })
+    return result
+
+
+@app.get("/api/tts/history")
+async def tts_history(limit: int = 10):
+    items = await asyncio.to_thread(TTS.history, limit)
+    return {"items": items, "backend": "audio_service"}
+
+
+@app.get("/api/audio/volume")
+async def audio_volume():
+    return await asyncio.to_thread(VOLUME.status)
+
+
+@app.post("/api/audio/volume")
+async def set_audio_volume(payload: VolumeRequest):
+    try:
+        if (payload.percent is None) == (payload.db_gain is None):
+            raise VolumeError("invalid_volume", "percent 和 db_gain 必须且只能提供一个")
+        if payload.db_gain is not None:
+            result = await asyncio.to_thread(VOLUME.set_db_gain, payload.db_gain)
+        else:
+            result = await asyncio.to_thread(VOLUME.set_percent, payload.percent)
+    except VolumeError as error:
+        return JSONResponse(status_code=error.status_code, content={
+            "ok": False,
+            "error": error.as_dict(),
+        })
+    return {"ok": True, **result}
+
+
+@app.websocket("/ws/audio/pcm")
+async def websocket_audio_pcm(websocket: WebSocket):
+    """Agent-facing PCM stream, now proxied from audio_service's 20 ms frames."""
+    await websocket.accept()
+    AUDIO.stream_connected()
+    sequence = 0
+    metadata_sent_for = None
+    try:
+        while True:
+            snapshot = AUDIO.snapshot()
+            if not snapshot.get("proxy", {}).get("service_online"):
+                # 先判在线再取缓存帧：避免离线时把上一段音频当成实时流下发
+                await websocket.send_json({
+                    "type": "audio_unavailable",
+                    "code": "audio_service_unavailable",
+                    "message": snapshot.get("error_detail") or "audio_service 离线",
+                })
+                await websocket.close(code=1013)
+                return
+            packet = AUDIO.packet_after(sequence)
+            if packet is None:
+                await asyncio.sleep(0.01)
+                continue
+            sequence = packet["sequence"]
+            stream_format = (
+                packet["encoding"], packet["sample_rate_hz"],
+                packet["bits_per_sample"], packet["channels"], packet["chunk_bytes"],
+            )
+            if stream_format != metadata_sent_for:
+                await websocket.send_json({
+                    "type": "audio_start",
+                    "encoding": packet["encoding"],
+                    "sample_rate_hz": packet["sample_rate_hz"],
+                    "bits_per_sample": packet["bits_per_sample"],
+                    "channels": packet["channels"],
+                    "chunk_bytes": packet["chunk_bytes"],
+                    "frame_duration_ms": packet.get("frame_duration_ms") or round(
+                        packet["chunk_bytes"] / 2 / packet["channels"]
+                        / packet["sample_rate_hz"] * 1000, 3),
+                    "delivery": "latest-frame",
+                    "source": "audio_service",
+                    "proxy_delivery": "pcm_16000_16_1/20ms",
+                })
+                metadata_sent_for = stream_format
+            await websocket.send_bytes(packet["data"])
+    except (WebSocketDisconnect, RuntimeError):
+        return
+    finally:
+        AUDIO.stream_disconnected()
+
+
+@app.get("/api/motion/capabilities")
+async def motion_capabilities():
+    return MOTION.capabilities()
+
+
+@app.get("/api/motion/status")
+async def motion_status():
+    return MOTION.status()
+
+
+@app.get("/api/motion/history")
+async def motion_history(limit: int = 100):
+    return MOTION.history(limit)
+
+
+@app.post("/api/motion/command")
+async def motion_command(payload: MotionCommandRequest, request: Request):
+    try:
+        result = await asyncio.to_thread(_manual_motion, payload, _actor(request), _base_epoch())
+    except MotionControlError as error:
+        return _control_error(error)
+    except ApproachError as error:
+        return _control_error(error)
+    except RuntimeError as error:
+        return JSONResponse(status_code=409, content={
+            "accepted": False,
+            "error": {"code": "head_tracking_busy", "message": str(error)},
+        })
+    return _command_result(result)
+
+
+async def _base_stop(request, payload, emergency=False):
+    global BASE_CONTROL_EPOCH, BASE_STOP_INFLIGHT
+    # A short independent gate lets STOP invalidate queued work immediately,
+    # without waiting for a slow native start or HeadOnly shutdown lock.
+    with BASE_GATE_LOCK:
+        BASE_CONTROL_EPOCH += 1
+        BASE_STOP_INFLIGHT += 1
+    cancellation = asyncio.create_task(asyncio.to_thread(APPROACH.cancel,
+        payload.reason or ("operator emergency stop" if emergency else "operator stop")))
+    try:
+        if emergency:
+            result = await asyncio.to_thread(MOTION.emergency_stop, payload.reason, _actor(request))
+        else:
+            result = await asyncio.to_thread(MOTION.stop, payload.reason, _actor(request), payload.client_request_id)
+        try:
+            result["person_approach"] = await cancellation
+        except Exception:
+            LOG.exception("Approach cancellation after stop was not confirmed")
+        try:
+            await asyncio.to_thread(HEAD_TRACKING.set_enabled, False)
+        except Exception:
+            LOG.exception("Head tracking stop was not confirmed")
+        return _command_result(result)
+    finally:
+        with BASE_GATE_LOCK:
+            BASE_STOP_INFLIGHT -= 1
+
+
+@app.post("/api/motion/stop")
+async def motion_stop(request: Request, payload: MotionSimpleRequest | None = None):
+    return await _base_stop(request, payload or MotionSimpleRequest())
+
+
+@app.post("/api/motion/emergency-stop")
+async def motion_emergency_stop(request: Request, payload: MotionSimpleRequest | None = None):
+    return await _base_stop(request, payload or MotionSimpleRequest(), emergency=True)
+
+
+@app.post("/api/motion/emergency-reset")
+async def motion_emergency_reset(request: Request, payload: MotionSimpleRequest | None = None):
+    payload = payload or MotionSimpleRequest()
+    result = await asyncio.to_thread(MOTION.reset_emergency, payload.reason, _actor(request))
+    return _command_result(result)
+
+
+@app.websocket("/ws/state")
+async def websocket_state(websocket: WebSocket):
+    global STATE_CLIENT_COUNT
+    await websocket.accept()
+    STATE_CLIENT_COUNT += 1
+    # Wait for a snapshot built after this connection, rather than replaying
+    # a cached payload from the previous connected client.
+    version = STATE_BROADCAST_VERSION
+    try:
+        while True:
+            version, payload = await _next_live_state(version)
+            await websocket.send_text(payload)
+    except (WebSocketDisconnect, RuntimeError):
+        return
+    finally:
+        STATE_CLIENT_COUNT = max(0, STATE_CLIENT_COUNT - 1)
+
+
+def logging_config():
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+        },
+        "handlers": {
+            "rotating_file": {
+                "class": "logging.handlers.RotatingFileHandler",
+                "formatter": "default",
+                "filename": str(ROOT / "logs" / "dashboard.log"),
+                "maxBytes": 2 * 1024 * 1024,
+                "backupCount": 3,
+                "encoding": "utf-8",
+            },
+        },
+        "root": {"level": "INFO", "handlers": ["rotating_file"]},
+        "loggers": {
+            "uvicorn": {"level": "INFO", "handlers": ["rotating_file"], "propagate": False},
+            "uvicorn.error": {"level": "INFO", "handlers": ["rotating_file"], "propagate": False},
+            "uvicorn.access": {"level": "INFO", "handlers": ["rotating_file"], "propagate": False},
+        },
+    }
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=CONFIG["host"], port=CONFIG["port"],
+                log_config=logging_config(), access_log=True)

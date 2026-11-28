@@ -1,0 +1,70 @@
+{
+  "schema": "m1-localization-srp-geometry/v1",
+  "sample_rate": 16000,
+  "channel_indices": [
+    0,
+    2,
+    3
+  ],
+  "channel_mapping": [
+    "rear",
+    "left_shoulder",
+    "right_shoulder"
+  ],
+  "coordinate_frame": "base_link",
+  "microphones_m": [
+    [
+      0,
+      0,
+      0
+    ],
+    [
+      0.05,
+      0.03,
+      0
+    ],
+    [
+      0.05,
+      -0.03,
+      0
+    ]
+  ],
+  "channel_delay_samples": [
+    0,
+    0,
+    0
+  ],
+  "geometry_source": "Operator reported acoustic-port centres on 2026-11-27; upright robot; approximately 1 cm precision",
+  "channel_delay_source": "UNVERIFIED zero additional electronic delay assumption for offline comparison only",
+  "geometry_version": "m1-port-centres-upright-20261127-consistency-candidate",
+  "measurement": {
+    "reference": "rear_acoustic_port_centre",
+    "precision_m_approx": 0.01,
+    "robot_pose_assumption": "upright",
+    "capsule_positions_verified": false,
+    "height_offsets": "operator reports same height when upright"
+  },
+  "sound_speed_m_s": 343.0,
+  "azimuth_step_deg": 3,
+  "elevation_grid_deg": [
+    0,
+    10,
+    20,
+    30,
+    40,
+    50,
+    60
+  ],
+  "activation_allowed": false,
+  "deployment_allowed": false,
+  "accuracy_verified": false,
+  "notes": [
+    "Three-degree grid spacing is not measured angular accuracy.",
+    "The 1 cm coordinate precision is substantial relative to the 6 cm left-right baseline.",
+    "Physical body scattering, microphone response and channel timing remain uncalibrated.",
+    "Far-field plane-wave model; the existing 0.335 m phone samples are near-field diagnostics only.",
+    "Elevation is a nuisance search, not a reported 3D measurement; no range estimate.",
+    "Fixed equal-band directional-consistency veto; same score, margin, geometry and delay assumptions. No verification-label fit."
+  ],
+  "frequency_consistency": "two_equal_bands_v1"
+}

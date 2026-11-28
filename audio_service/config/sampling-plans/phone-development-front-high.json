@@ -1,0 +1,50 @@
+{
+  "schema": "m1-localization-sampling-plan/v1",
+  "scope": "front_height_model_diagnostic",
+  "coordinate_frame": "base_link",
+  "axes": {
+    "x": "robot_forward",
+    "y": "robot_left"
+  },
+  "area": {
+    "width_m": 1.0,
+    "depth_m": 4.0,
+    "origin": "microphone_projection_at_area_center"
+  },
+  "reference_description": "Rear microphone acoustic-port ground projection; robot upright and stationary",
+  "room_label": "room-a-development-20261127",
+  "mic_height_m": 0.4,
+  "mic_height_estimated": true,
+  "source_height_m": 1.5,
+  "source_height_status": "standardized_target_confirm_actual_height_before_recording",
+  "source_position_reference": "phone_body_center_approximation",
+  "source_extent_measured": false,
+  "repeats": 2,
+  "duration_seconds": 5,
+  "playback": {
+    "device": "phone_file",
+    "channel": "right",
+    "require_effective_single_source": false
+  },
+  "points": [
+    {
+      "id": "front_1m",
+      "x_m": 1.0,
+      "y_m": 0.0
+    },
+    {
+      "id": "front_2m",
+      "x_m": 2.0,
+      "y_m": 0.0
+    }
+  ],
+  "limitations": [
+    "Development diagnostic only; never independent acceptance and never automatic deployment.",
+    "Fresh low/high sessions form a paired height comparison at identical front 1 m and 2 m horizontal positions.",
+    "Keep robot pose, room arrangement, phone orientation and volume fixed across both sessions.",
+    "Changing height also changes floor reflection geometry; this cannot alone separate body scattering, electronics and room reflections.",
+    "No rear-direction control is included; this is not full calibration or a front/rear accuracy test.",
+    "Play right-noise-90s.wav at each listed position, then confirm recording while the sound is already audible."
+  ],
+  "dataset_role": "development"
+}

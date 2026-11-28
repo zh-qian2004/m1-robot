@@ -1,0 +1,33 @@
+{
+  "schema": "m1-localization-sampling-plan/v1",
+  "scope": "phone_coarse_front_sector_speaking_height",
+  "coordinate_frame": "base_link",
+  "axes": {"x": "robot_forward", "y": "robot_left"},
+  "area": {"width_m": 1.0, "depth_m": 4.0, "origin": "microphone_projection_at_area_center"},
+  "reference_description": "Rear microphone acoustic-port ground projection; robot upright and stationary",
+  "room_label": "room-a-20261127",
+  "mic_height_m": 0.40,
+  "mic_height_estimated": true,
+  "source_height_m": 1.50,
+  "source_height_status": "standardized_target_confirm_actual_height_before_recording",
+  "source_position_reference": "phone_body_center_approximation",
+  "source_extent_measured": false,
+  "repeats": 2,
+  "duration_seconds": 5,
+  "playback": {"device": "phone_file", "channel": "right", "require_effective_single_source": false},
+  "points": [
+    {"id": "front_1m", "x_m": 1.0, "y_m": 0},
+    {"id": "left_30deg_1m", "x_m": 0.8660254037844386, "y_m": 0.5},
+    {"id": "right_30deg_1m", "x_m": 0.8660254037844386, "y_m": -0.5},
+    {"id": "front_2m", "x_m": 2.0, "y_m": 0}
+  ],
+  "limitations": [
+    "Check lateral placement clearance of 0.5 m on both sides before starting; only forward clearance was previously confirmed.",
+    "At each point place the phone at the listed coordinates and play the same right-noise-90s.wav; confirm within the collector, not through separate chat rounds.",
+    "The 1.50 m height is a standardized approximate speaking height, not measured human mouth height.",
+    "This tests coarse -30/0/+30 degree usability at 1 m and front-only distance sensitivity at 2 m.",
+    "These bearings overlap historical fingerprint anchors; it is independent audio, not a non-anchor interpolation accuracy test.",
+    "This cannot establish fine angular resolution, full-circle performance, true human-voice accuracy or calibrated elevation/range.",
+    "Keep phone volume, orientation, height and robot pose unchanged; do not combine with near-field training data."
+  ]
+}

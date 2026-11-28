@@ -1,0 +1,47 @@
+{
+  "schema": "m1-localization-sampling-plan/v1",
+  "scope": "phone_mouth_height_front_sector",
+  "coordinate_frame": "base_link",
+  "axes": {"x": "robot_forward", "y": "robot_left"},
+  "area": {
+    "width_m": 1.10,
+    "depth_m": 4.00,
+    "origin": "microphone_projection_at_area_center",
+    "description": "Symmetric coordinate bounds only; all planned positions are in front of the robot. No rear access is required."
+  },
+  "room_label": "room-a-20261127",
+  "mic_height_m": 0.40,
+  "mic_height_estimated": true,
+  "source_height_m": 1.50,
+  "source_height_status": "standardized_target_pending_phone_placement_confirmation",
+  "source_position_reference": "phone_body_center_approximation",
+  "source_extent_measured": false,
+  "repeats": 2,
+  "duration_seconds": 5,
+  "playback": {
+    "device": "phone_file",
+    "channel": "right",
+    "require_effective_single_source": false
+  },
+  "points": [
+    {"id": "front_left_1m", "x_m": 0.9659258262890683, "y_m": 0.25881904510252074},
+    {"id": "front_left_2m", "x_m": 1.9318516525781366, "y_m": 0.5176380902050415},
+    {"id": "front_right_1m", "x_m": 0.9659258262890683, "y_m": -0.25881904510252074},
+    {"id": "front_right_2m", "x_m": 1.9318516525781366, "y_m": -0.5176380902050415}
+  ],
+  "limitations": [
+    "The 1.50 m source height is a standardized approximate speaking-height target, not a measured operator mouth height.",
+    "Confirm actual phone body-centre height before recording; update the plan if the target cannot be reached.",
+    "The user accepted the phone body centre as an approximate sound-source position; no separate speaker-location identification is required.",
+    "The physical emitting distribution, source extent and position error relative to the phone body centre have not been measured.",
+    "No single physical emitting speaker has been verified; no single-source confirmation is claimed.",
+    "The 1 m and 2 m distances are horizontal radii from the microphone reference ground projection, not forward x offsets or slant distances.",
+    "All positions are in the forward sector at +15 or -15 degrees; the furthest x is about 1.932 m and lateral offset about 0.518 m.",
+    "The area is a mathematical bounding rectangle, not a claim that the rear half is physically available; no rear position is sampled.",
+    "The user confirmed at least 2 m of forward space; confirm lateral clearance and stable placement before each position.",
+    "Keep phone orientation, body-centre reference, volume and height fixed within this session.",
+    "This evaluates horizontal localization under elevated-source conditions, not elevation-estimation accuracy or real human-voice accuracy.",
+    "Collect in a separate session and report separately from the same-height baseline; do not pool the two groups as one accuracy result.",
+    "This limited forward-sector evaluation does not complete far-field, full-360-degree or cross-room acceptance."
+  ]
+}

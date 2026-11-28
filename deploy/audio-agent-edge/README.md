@@ -1,0 +1,202 @@
+# M1 Audio Agent 端侧基础设施
+
+> **2026-11-28 与主动靠近 Target 的关系：** Agent 在线只证明语音交互链可运行，不等于“呼叫→正确用户→安全靠近”已验收。主动靠近必须使用唯一 `call_event_id`，经视觉/LiDAR 关联与运动安全门后才可请求移动；当前端到端状态仍为“有问题”。
+
+## 连续数字串识别（2026-11-13）
+
+发布版本 `edge-20261113-070637-fa27703-8e101f46`：数数记录支持 ASR 合并的连续
+数字串，包括 `1234`、`1234567891011121314`、全角数字及倒数。严格按相邻整数
+还原并返回 start/end/step/count，原始转写保持原样；普通手机号、日期和不完整序列
+不会被直接还原成连续计数。
+
+数字串和问题出现在同一句时，允许查询该轮已有的数字证据，避免回退到上一轮较短
+的计数。近期日志中的两条失败记录回放已分别返回 4 和 14。本机 42 项相关测试通过。
+
+## 轮次证据与身份交互更新（2026-11-13）
+
+已发布 `edge-20261113-063925-fa27703-cb7e53e1`，以机器人当时实际运行的
+`edge-20261113-060149-fa27703-ebacf8b4` 为基底，仅叠加本次轮次证据修复。
+声纹继续在后台运行，正常聊天不主动注入身份；常见身份、分数及历史原话问题通过
+工具查询。语音输出端会等待该轮所需工具结果，并阻止缺少工具证据的直接姓名或
+数数回答进入播放与会话记录；每轮最多请求一次工具纠正。
+
+`m1_get_speaker` 增加 `last_query` 和 `subject=counting`，unknown 结果保留同一片段的
+匹配分数与阈值；分数追问保持上次目标轮次。新增只读 `m1_get_utterance` 查询原话和
+转写有效性。无效转写保留独立轮次记录，内容缺失与声纹识别分别处理。近两分钟内的
+数数查询优先暴露较新的长段转写缺口，避免套用昨天的数字。
+
+本机相关语音与工具回归 131 项通过，最终发布包 19 项定向测试在本机与机器人上
+均通过。发布成功并恢复模型连接，真人换人、数数与连续分数追问仍待现场复测。
+
+## 开机自启与自动恢复（2026-11-13）
+
+当前机器人地址为 `192.168.137.235`。已将 Agent 接入
+`/etc/init.d/S99auto_startup → /userdata/startup.sh`，在音频输入、播放、视觉和
+Dashboard 启动后启动 `scripts/edge-supervisor.py`。守护进程使用系统 Python 标准库，
+等待 8091、8093、8080 健康和 DashScope 网络可达后，读取 `run/active-release`
+启动当前发布版本；失败按 5～60 秒退避重试。
+
+运行中每 15 秒检查 Gateway、后台模型和麦克风消费者，连续四次检查失败后重启；
+主进程退出则自动清理本次开机、已验证归属的旧进程组后重新启动。`flock` 防止重复
+守护和并发控制；开机入口也改为文件锁，突然断电不会留下阻挡下次启动的目录锁。
+
+日常管理：
+
+```sh
+bash /userdata/developer/audio-agent/scripts/edge-service.sh status
+bash /userdata/developer/audio-agent/scripts/edge-service.sh supervise-status
+bash /userdata/developer/audio-agent/scripts/edge-service.sh stop
+bash /userdata/developer/audio-agent/scripts/edge-service.sh start
+```
+
+`stop` 保持手动停止，不会被守护进程立即拉起；`start` 恢复运行，下一次开机也会
+自动恢复。发布脚本的 stop/start 流程继续有效。日志分别位于
+`logs/supervisor.log` 和 `logs/agent.log`；安装前的启动脚本及旧控制脚本备份于
+`backups/autostart-*`。7 项健康与重试测试通过；已实测重复开机入口保持单实例、
+强制结束启动器后自动清理子进程并恢复、手动停止后保持 paused。尚未进行真实断电
+重启验收；通过执行相同开机入口验证。
+
+以下为此前部署记录，其中“未配置开机自启”描述的是 2026-11-12 的历史状态。
+
+2026-11-12 已在机器人 `root@192.168.137.132` 准备独立目录：
+
+```text
+/userdata/developer/audio-agent/
+├── config/       # 未来的配置及密钥，权限 700
+├── data/         # 会话与持久数据，权限 700
+├── logs/
+├── releases/     # 待部署的应用版本
+├── run/          # PID 等运行状态，权限 700
+└── runtime/
+    ├── node -> node-v22.22.2-linux-arm64
+    └── node-v22.22.2-linux-arm64/
+```
+
+Node.js v22.22.2 从官方 `nodejs.org/dist/v22.22.2/` 获取，其 ARM64 压缩包 SHA-256 为
+`e9e1930fd321a470e29bb68f30318bf58e3ecb4acb4f1533fb19c58328a091fe`，
+与机器人上下载包的校验值一致。Node 和 npm 均已在 Buildroot aarch64 上启动。
+当前独立目录占用约 230 MB，包含 30 MB 下载包。
+
+运行 npm 前应设置：
+
+```sh
+export PATH=/userdata/developer/audio-agent/runtime/node/bin:$PATH
+```
+
+只读冒烟脚本 `smoke.mjs` 已复制到端侧 `scripts/`，运行结果：四个本地服务均返回
+HTTP 200，DashScope HTTPS 握手成功（根路径返回 HTTP 404，属预期）。首次检查
+Dashboard 曾短暂超时，重试成功。随后端侧 Gateway、Connector 和 Qwen Code
+后台已常驻运行；`/userdata/startup.sh` 尚未修改，因此重启后不会自动启动端侧 Agent。
+
+初始候选版本部署在 `releases/candidate-20261112/`。源码和 WebUI 由此目录的
+`source-v4.tar.gz` 归档，SHA-256 为
+`d66f05d9e5a383c4312eaad1a0b711d94fd959faf6222150c5155c1ce89daf27`。
+`npm ci --omit=dev --ignore-scripts` 在端侧安装了 181 个包；整个候选目录约 72 MB。
+CLI 帮助、端侧配置 dry-run、入口语法检查和顶层依赖检查均通过。隔离配置使用
+`127.0.0.1:18889` 和独立客户端 ID。
+
+后续获得明确授权后，实时模型参数已放在端侧权限 600 的 `config/edge-credentials.env`。
+隔离端口 `18889` 的 Gateway 返回 `/readyz: ready`，前台识别为
+Qwen Audio 3.1 Realtime Flash。Qwen Code 0.27.2 安装在 `runtime/`，原生 ACP
+握手成功。其默认启动会尝试写只读的 `/root/.qwen`，因此通过
+`scripts/qwen-bare.sh` 附加 `--bare`。Gateway 后台健康状态随即变为 `ready`，
+模型为 `qwen3.8-flash`，M1 MCP 工具枚举测试通过。
+
+本机 `DASHSCOPE_API_KEY` 迁移后对文本模型返回 401；经单独授权，已部署的
+`QWEN_AUDIO_REALTIME_API_KEY` 用于 Qwen Code 文本模型测试，成功返回
+`EDGE_BACKEND_OK`，工具调用次数为 0。凭据文件由 PowerShell 管道传输时带 CRLF，
+脚本读取时会去除回车。
+
+`scripts/edge-run.sh` 是完整端侧启动入口，使用独立 Gateway 端口 `18889`
+和独立 Connector ID，并显式选择 Qwen Code 后台。`edge-preflight.mjs` 在音频输入
+已有其他 Agent 的 `ws-input-` 消费者时拒绝启动；机器人的
+`session-speaker_identity-` 订阅不影响启动。`scripts/edge-service.sh` 提供
+`start|status|stop`，只管理自身 PID；`edge-health.mjs` 同时要求 Gateway 和 Qwen
+后台就绪。
+
+2026-11-12 已按用户指示完成受控切换：停止 Windows 云端 Connector 后，端侧
+Gateway 和 Connector 常驻运行。Dashboard 状态 API 显示 `deployment_mode=edge`、
+`instance_id=m1-robot-edge-candidate`、实时模型
+`qwen-audio-3.1-realtime-flash`、后台 `qwen3.8-flash` 且状态 `ready`；
+音频输入与厂商事件连接均为 `ready`，麦克风 `ws-input-` 消费者在线。Windows 云端
+Gateway 端口 `18888` 已关闭。尚未进行真人语音端到端对话测试，也未配置开机自启。
+
+端侧运行状态：
+
+```sh
+ssh root@192.168.137.132 'bash /userdata/developer/audio-agent/scripts/edge-service.sh status'
+```
+
+受控回退时先停止端侧：
+
+```sh
+ssh root@192.168.137.132 'bash /userdata/developer/audio-agent/scripts/edge-service.sh stop'
+```
+
+随后在 Windows PowerShell 执行 `deploy/audio-agent-edge/restore-cloud.ps1`，并检查
+Dashboard Agent 状态变为 `cloud`。
+
+## 云端源码与端侧版本同步
+
+此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
+从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和
+端侧专用配置。每个发布包含 `release-manifest.json`，记录 Git commit、工作区是否
+有未提交改动、347 个文件的 SHA-256 和整棵源码树的 SHA-256。同步检查同时比较
+commit、工作区状态和源码树哈希。
+
+在本机 PowerShell 中检查差异：
+
+```powershell
+& 'D:\projects\m1-robot\deploy\audio-agent-edge\sync-edge.ps1'
+```
+
+同步并切换运行版本：
+
+```powershell
+& 'D:\projects\m1-robot\deploy\audio-agent-edge\sync-edge.ps1' -Deploy
+```
+
+部署流程先校验传输包，再在新的 `releases/edge-*` 目录校验所有文件，复用相同
+锁文件对应的依赖（锁文件不同则重新安装），最后停止旧端侧 Agent 并启动新版本。
+启动健康检查失败会恢复上一版本。`run/active-release` 记录当前版本；旧版本目录
+保留用于回退。机器人上的 `scripts/install-release.sh` 与
+`scripts/activate-release.sh` 执行安装和切换。
+
+2026-11-12 已将六笔功能提交推送到 `origin/feat/m1-robot`，并发布运行
+`edge-20261112-112640-d4bfab8-19be85da`。端侧记录的 Git commit 为
+`d4bfab88cb067e81b758d5625e6f59ed57190e64`，工作区状态为干净；源码树哈希为
+`19be85da8f0f8f3c6833e7975a94c52b377514e05c661efeb6cdee8ef88e7d51`。
+重新运行检查命令显示两端一致；机器人上全部 347 个文件复验通过，Dashboard
+显示端侧 Agent 在线，Qwen 后台与音频输入均为 `ready`。
+
+音频服务和 Dashboard 在机器人上是独立服务，本脚本只同步 Agent 运行包。
+说话人识别及登记代码已合入 `ff37d370`；视觉服务的人物跟踪和 Dashboard
+跟踪页面已合入 `d4bfab88`。两笔提交均已推送到 `origin/feat/m1-robot`。
+机器人上的模型文件和私人说话人登记数据不在仓库中；在用音频服务、视觉服务及
+Dashboard 未在本次 Agent 版本同步中重启或覆盖。
+
+Dashboard 已增加 Audio Agent 部署位置：状态 API 返回 `deployment_mode`，页面概览与
+服务卡片显示“云端”“端侧”或“未标记”。旧云端 Connector 的心跳通过
+`m1-robot-primary` 识别为云端；当前端侧 Connector 显式上报 `edge`。
+部署前原 Dashboard 四个文件备份于
+`/userdata/developer/dashboard/backups/before-agent-location-20261112.tgz`；
+部署时保留了机器人上比本地副本更新的视觉跟踪代码。
+
+## 说话人 Harness（2026-11-12）
+
+端侧 Agent 已切换到 `edge-20261112-151631-da525de-090ff110`。M1 Connector 常驻连接
+`127.0.0.1:8093/ws/speakers/events`，转写和声纹结果只存入后台逐轮记录
+`run/m1-speaker-turns.json`，不向实时模型发布 `speaker.annotation` 文本。
+前后台通过 `m1_get_speaker` 按 current、previous、turn_id 或 search 查询，返回
+verified、unknown、pending 或 unavailable。长句允许多个片段和迟到结果；身份冲突
+返回 unknown，缺失结果不继承前一位说话人。记录最多保留 200 轮，按 session 隔离。
+前台和后台只注册 `m1_get_speaker` 和 `m1_manage_speaker`；注册采集由 audio_service
+多片段累计并自动完成，status、阈值和识别过滤原因不再暴露给模型，留在 Dashboard/服务
+状态接口。Dashboard 显示 `deployment_mode=edge`、`speaker_identity=ready`；
+端侧只读冒烟验证模型 ready，说话人档案及事件缓存由 audio service 管理。当前 Gateway
+session 为 `debug-20261112-2310`。该 release 来自工作区快照，manifest
+中的 `sourceDirty=true`，尚未创建对应 Git 提交。
+
+声纹注册允许仅传 `display_name`，Connector 自动分配唯一 ID；缺少姓名与 ID 时返回
+`needs_input` 并等待补充，不会请求注册接口。只有工具返回 `active=true` 才提示采集已开始，
+HTTP 422 会保留具体参数验证说明。该修复使用声纹 Bridge 的 10 项定向测试验证。

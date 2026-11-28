@@ -1,0 +1,26 @@
+{
+  "schema": "m1-localization-srp-geometry/v1",
+  "sample_rate": 16000,
+  "channel_indices": [0, 2, 3],
+  "channel_mapping": ["rear", "left_shoulder", "right_shoulder"],
+  "coordinate_frame": "base_link",
+  "axes": {"x": "robot_forward", "y": "robot_left", "z": "up"},
+  "microphones_m": null,
+  "channel_delay_samples": null,
+  "geometry_source": "PENDING: measure relative acoustic port centres; no measured coordinates available",
+  "channel_delay_source": "PENDING: same six-channel stream does not establish zero electronic delay",
+  "geometry_version": "m1-measurement-pending",
+  "sound_speed_m_s": 343.0,
+  "azimuth_step_deg": 3,
+  "elevation_grid_deg": [0, 10, 20, 30, 40, 50, 60],
+  "activation_allowed": false,
+  "accuracy_verified": false,
+  "notes": [
+    "This is an intentionally non-runnable measurement form, not robot geometry.",
+    "Use rear as relative origin, then left shoulder and right shoulder, in metres.",
+    "Record measurement uncertainty and acoustic-port versus capsule reference.",
+    "Channel delay is an additional arrival delay in samples; positive means later.",
+    "A zero-delay assumption must be explicitly labelled and tested, never reported as measured.",
+    "Elevation is searched as a nuisance variable; output does not assert observable height or range."
+  ]
+}

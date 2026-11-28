@@ -1,0 +1,26 @@
+.sound-localization-card{margin-bottom:14px}
+.sound-localization-heading,.sound-calibration-heading{display:flex;justify-content:space-between;align-items:center;gap:16px}
+.sound-localization-heading h3{margin:0;color:#182634;font-size:15px}
+.sound-localization-heading p,.sound-calibration p,.sound-calibration small{color:var(--muted);font-size:11px;line-height:1.7}
+.sound-localization-heading p{margin:5px 0 0}
+.sound-localization-heading .status-pill{flex:0 0 auto}
+.sound-localization-metrics{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:16px;margin-top:20px}
+.sound-localization-metrics>div{min-width:0}
+.sound-localization-metrics span,.sound-localization-metrics small{display:block;font-size:10px;color:var(--muted);line-height:1.6}
+.sound-localization-metrics strong{display:block;margin:4px 0;color:#182634;font-size:21px;overflow-wrap:anywhere}
+.sound-localization-metrics .sound-localization-direction strong{color:#0d9488}
+.sound-localization-channels{display:flex;gap:24px;flex-wrap:wrap;padding:12px 0 0;margin:14px 0 0;border-top:1px solid var(--line)}
+.sound-localization-channels div{display:flex;gap:8px;align-items:baseline}
+.sound-localization-channels dt{color:var(--muted);font-size:10px}
+.sound-localization-channels dd{margin:0;color:#182634;font-size:12px;font-variant-numeric:tabular-nums}
+.sound-calibration{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+.sound-calibration h4{margin:0;font-size:13px;color:#182634}
+.sound-calibration-heading>span,.sound-calibration-actions>span{font-size:10px;color:var(--muted)}
+.sound-calibration-points,.sound-calibration-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sound-calibration-points button[data-collected="true"]{color:#08785f;border-color:#9cd8c7;background:#e7f7f1}
+.sound-calibration button:disabled{opacity:.5;cursor:default}
+#sound-calibration-progress{display:block;width:100%;height:8px;margin-top:14px;accent-color:#0d9488}
+.sound-calibration-status{min-height:18px;margin:7px 0 10px}
+.sound-calibration small{display:block;margin-top:10px}
+#sound-localization-error{margin:12px 0 0}
+@media(max-width:650px){.sound-localization-metrics{grid-template-columns:1fr 1fr;gap:14px}.sound-localization-direction{grid-column:1/-1}.sound-localization-metrics strong{font-size:18px}.sound-localization-heading{align-items:flex-start}.sound-calibration-points button{flex:1 1 100%}}

@@ -1,0 +1,408 @@
+"""Approach transport tests use synthesized messages and never contact a robot."""
+import sys
+import unittest
+import threading
+from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from approach_ros import ApproachRosTransport, ApproachTransportError, _BusinessParameterPoller, BUSINESS_PARAMETER_NAMES
+
+
+class Clock:
+    value = 100.0
+
+    def __call__(self):
+        return self.value
+
+
+class Backend:
+    def __init__(self, owner):
+        self.owner = owner
+        self.calls = []
+        self.started = False
+        self.lookups = []
+
+    def start(self):
+        self.started = True
+
+    def close(self):
+        self.started = False
+
+    def discovery(self):
+        return {"ros_online": self.started, "nav_server_available": True,
+                "navigation_lifecycle": "active", "context_isolated": True}
+
+    def lookup_transform(self, target, source, stamp):
+        self.lookups.append((target, source, stamp))
+        return {"available": True, "translation": [0, 0, 0], "rotation": [0, 0, 0, 1],
+                "requested_stamp_seconds": stamp}
+
+    def navigate(self, goal, identifier):
+        self.calls.append(("navigate", identifier, goal))
+        self.owner.goal_handle = object()
+        self.owner.goal.update(state="executing", accepted=True)
+
+    def cancel(self, handle):
+        self.calls.append(("cancel", handle))
+        self.owner.goal.update(state="canceled", cancel_accepted=True)
+
+
+class ApproachRosTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.transport = ApproachRosTransport(clock=self.clock, backend_factory=Backend)
+        self.transport.start()
+        self.addCleanup(self.transport.close)
+
+    def ready(self):
+        self.transport.config.update(wheel_navigation_verified=True, map_quality_verified=True)
+        self.transport.observe_business({"is_on_car": 1, "is_on_charger": 0, "is_charging": 0})
+        self.transport.observe_scan([1, 2, 3], frame_id="laser_frame", angle_min=-1, angle_increment=1,
+            range_min=.01, range_max=15, stamp_seconds=1000, ros_now_seconds=1000)
+        self.transport.observe_pose(frame_id="map", position=[0, 0, 0], quaternion=[0, 0, 0, 1],
+            stamp_seconds=1000, ros_now_seconds=1000)
+        self.transport.observe_map(frame_id="map", width=20, height=20, resolution=.05, unknown_fraction=.1,
+            stamp_seconds=990, ros_now_seconds=1000)
+
+    def test_start_is_read_only_and_unknown_wheel_capability_stays_blocked(self):
+        status = self.transport.status()
+        self.assertFalse(status["ready"])
+        self.assertIn("wheel_navigation_not_verified", status["blocking_reasons"])
+        self.assertFalse(status["mapping_ready"])
+        self.assertEqual(self.transport.backend.calls, [])
+
+    def test_scan_keeps_raw_angles_unknown_rays_and_header_time(self):
+        self.transport.observe_scan([1, float("inf"), float("nan"), .001, 3], frame_id="laser_frame",
+            angle_min=-3.14, angle_increment=.1, range_min=.01, range_max=15,
+            stamp_seconds=999.9, ros_now_seconds=1000)
+        scan = self.transport.sensor_snapshot()["scan"]
+        self.assertEqual(scan["ranges"], [1, None, None, None, 3])
+        self.assertEqual(scan["valid_count"], 2)
+        self.assertEqual(scan["frame_id"], "laser_frame")
+        self.assertAlmostEqual(scan["age_ms"], 100)
+        self.assertTrue(scan["timestamp_valid"])
+        self.assertIn(("base_link", "laser_frame", 999.9), self.transport.backend.lookups)
+
+    def test_camera_info_does_not_claim_optical_axes_or_detector_timestamp(self):
+        self.transport.observe_camera(frame_id="camera_link", width=640, height=480,
+            k=[500, 0, 320, 0, 500, 240, 0, 0, 1], stamp_seconds=1234, ros_now_seconds=1234.05)
+        result = self.transport.sensor_snapshot()
+        self.assertFalse(result["camera"]["optical_axes_verified"])
+        self.assertFalse(result["microphone_to_base_verified"])
+        self.assertIn("not proof", result["camera"]["timestamp_note"])
+        self.assertIn(("base_link", "camera_link", 1234), self.transport.backend.lookups)
+
+    def test_navigation_requires_wheel_readiness_map_pose_and_not_charging(self):
+        self.ready()
+        self.assertTrue(self.transport.status()["ready"])
+        self.transport.observe_business({"is_on_car": 0, "is_on_charger": 1, "is_charging": 1})
+        with self.assertRaises(ApproachTransportError):
+            self.transport.navigate({"x": 1, "y": 0, "yaw": 0}, timeout=0)
+        self.assertEqual(self.transport.backend.calls, [])
+        self.transport.observe_business({"is_on_car": 1, "is_on_charger": 0, "is_charging": 0})
+        self.clock.value += 1
+        self.assertIn("scan_unavailable", self.transport.status()["blocking_reasons"])
+        self.assertIn("map_pose_unavailable", self.transport.status()["blocking_reasons"])
+
+    def test_goal_is_map_only_and_cancel_never_uses_another_owners_goal(self):
+        self.ready()
+        with self.assertRaises(ApproachTransportError) as error:
+            self.transport.navigate({"frame_id": "base_link", "x": 1, "y": 0, "yaw": 0})
+        self.assertEqual(error.exception.status_code, 422)
+        goal = self.transport.navigate({"x": 1, "y": 0, "yaw": 0}, timeout=0)
+        self.assertEqual(goal["state"], "executing")
+        self.assertFalse(goal["arrival_confirmed"])
+        handle = self.transport.goal_handle
+        self.transport.cancel()
+        self.assertEqual(self.transport.backend.calls[-1], ("cancel", handle))
+        self.assertFalse(self.transport.cancel()["requested"])
+
+    def vehicle(self, *, speed=0, mileage=100, fault=0):
+        self.transport.observe_vehicle([0, mileage, mileage, speed, speed, fault, 0, 1])
+
+    def test_stop_needs_distinct_new_messages_spanning_half_second(self):
+        self.vehicle()
+        baseline = self.transport.sensor_snapshot()["vehicle"]["sequence"]
+        start = self.clock.value
+        for delta in (.05, .30):
+            self.clock.value = start + delta
+            self.vehicle()
+        self.assertFalse(self.transport.fresh_stopped(baseline, since_mono=start)["confirmed"])
+        self.clock.value = start + .56
+        self.vehicle()
+        result = self.transport.fresh_stopped(baseline, since_mono=start)
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(result["stationary_samples"], 3)
+        self.assertGreaterEqual(result["span_seconds"], .5)
+        for _ in range(20):
+            self.assertEqual(self.transport.fresh_stopped(baseline, since_mono=start)["stationary_samples"], 3)
+        self.clock.value += .51
+        self.assertFalse(self.transport.fresh_stopped(baseline, since_mono=start)["confirmed"])
+
+    def test_stop_fails_on_mileage_drift_fault_missing_baseline_or_feedback_gap(self):
+        self.assertFalse(self.transport.fresh_stopped(0)["confirmed"])
+        start = self.clock.value
+        for index in range(4):
+            self.clock.value = start + .2*index
+            self.vehicle(mileage=100+index)
+        self.assertFalse(self.transport.fresh_stopped(0, since_mono=start)["confirmed"])
+        self.clock.value += .2
+        self.vehicle(fault=1)
+        self.assertFalse(self.transport.fresh_stopped(0, since_mono=start)["confirmed"])
+        self.clock.value += 1
+        self.vehicle()
+        self.assertFalse(self.transport.fresh_stopped(0, since_mono=start)["confirmed"])
+
+    def test_missing_acquisition_time_is_explicit_and_does_not_make_navigation_ready(self):
+        self.ready()
+        self.transport.observe_scan([1, 2], frame_id="laser_frame", angle_min=0, angle_increment=.1,
+                                    range_min=.01, range_max=15)
+        scan = self.transport.sensor_snapshot()["scan"]
+        self.assertFalse(scan["timestamp_valid"])
+        self.assertEqual(scan["timestamp_source"], "local_receipt_only")
+        self.assertIn("scan_unavailable", self.transport.status()["blocking_reasons"])
+
+    def test_native_odometry_is_optional_prestart_but_exposes_real_frame_and_si_fields(self):
+        self.ready()
+        self.assertTrue(self.transport.status()["ready"])
+        self.assertNotIn("odometry", self.transport.sensor_snapshot())
+        self.assertTrue(self.transport.observe_odometry(frame_id="odom_combined", child_frame_id="base_link",
+            position=[.12, -.01, 0], quaternion=[0, 0, 0, 1], linear_velocity=[.03, 0, 0],
+            angular_velocity=[0, 0, .1], stamp_seconds=999.9, ros_now_seconds=1000))
+        item = self.transport.sensor_snapshot()["odometry"]
+        self.assertEqual(item["frame_id"], "odom_combined")
+        self.assertEqual(item["position_unit"], "m")
+        self.assertAlmostEqual(item["age_ms"], 100)
+        self.assertEqual(item["sequence"], 1)
+        self.assertFalse(self.transport.observe_odometry(frame_id="odom_combined", child_frame_id="base_link",
+            position=[float("nan"), 0, 0], quaternion=[0, 0, 0, 1], linear_velocity=[0, 0, 0], angular_velocity=[0, 0, 0]))
+        self.assertEqual(self.transport.sensor_snapshot()["odometry"]["sequence"], 1)
+
+    def test_vehicle_history_is_bounded_and_detached(self):
+        for index in range(150):
+            self.clock.value += .01
+            self.vehicle(mileage=index)
+        history = self.transport.sensor_snapshot()["vehicle_history"]
+        self.assertEqual(len(history), 100)
+        self.assertEqual(history[0]["sequence"], 51)
+        history[-1]["left_mileage_raw"] = -100
+        self.assertEqual(self.transport.sensor_snapshot()["vehicle"]["left_mileage_raw"], 149)
+
+    def test_camera_source_header_history_retains_exact_id_and_time_without_images(self):
+        for index in range(105):
+            self.clock.value += .01
+            self.assertTrue(self.transport.observe_camera_source_header(frame_id="fid-"+str(index),
+                width=2560, height=1440, encoding="nv12", stamp_seconds=1000+index*.01,
+                ros_now_seconds=1000+index*.01+.02))
+        headers = self.transport.sensor_snapshot()["camera_source_headers"]
+        self.assertEqual(len(headers), 100)
+        self.assertEqual(headers[0]["frame_id"], "fid-5")
+        self.assertEqual(headers[-1]["sequence"], 105)
+        self.assertAlmostEqual(headers[-1]["captured_mono"], self.clock.value-.02)
+        self.assertFalse(headers[-1]["image_data_accessed"])
+        self.assertNotIn("data", headers[-1])
+        headers[-1]["frame_id"] = "changed"
+        self.assertEqual(self.transport.sensor_snapshot()["camera_source_headers"][-1]["frame_id"], "fid-104")
+
+    def test_lightweight_calibration_snapshot_omits_histories_and_tf_queries(self):
+        self.transport.observe_scan([1, 2, 3], frame_id="laser_frame", angle_min=-1,
+            angle_increment=1, range_min=.01, range_max=15, stamp_seconds=1000,
+            ros_now_seconds=1000)
+        self.vehicle()
+        lookups_before = list(self.transport.backend.lookups)
+
+        result = self.transport.sensor_snapshot(include_transforms=False, include_histories=False)
+
+        self.assertEqual(self.transport.backend.lookups, lookups_before)
+        self.assertEqual(result["transforms"], {})
+        self.assertNotIn("vehicle_history", result)
+        self.assertNotIn("camera_source_headers", result)
+        self.assertEqual(result["snapshot_scope"], "current_cache_without_tf_lookup_or_histories")
+        self.assertEqual(result["scan"]["ranges"], [1, 2, 3])
+        self.assertEqual(result["vehicle"]["left_mileage_raw"], 100)
+
+    def test_head_feedback_scales_yaw_and_pitch_independently_and_rejects_partial(self):
+        self.assertTrue(self.transport.observe_head([1234, 5, -2567, 9]))
+        head = self.transport.sensor_snapshot()["head"]
+        self.assertEqual(head["yaw_deg"], 12.34)
+        self.assertEqual(head["pitch_deg"], -25.67)
+        self.assertEqual(head["yaw_speed_raw"], 5)
+        self.assertFalse(head["timestamp_valid"])
+        self.assertFalse(self.transport.observe_head([100, 0]))
+        self.assertEqual(self.transport.sensor_snapshot()["head"]["sequence"], 1)
+
+    def test_business_keeps_full_session_flag_even_after_action_goal_has_ended(self):
+        self.assertTrue(self.transport.observe_business({"type":"system_status", "payload":{"data":{
+            "is_on_car":1, "is_on_charger":0, "is_charging":0, "in_audio_track":1, "work_mode":"audio_track"}}}))
+        business=self.transport.sensor_snapshot()["business"]
+        self.assertEqual(business["in_audio_track"],1)
+        self.assertEqual(business["sequence"],1)
+        self.assertEqual(business["received_age_ms"],0)
+        self.transport.observe_business({"is_on_car":1, "in_audio_track":False})
+        self.assertIs(self.transport.sensor_snapshot()["business"]["in_audio_track"],False)
+
+    def test_business_rejects_non_object_nested_payload_without_raising(self):
+        self.assertFalse(self.transport.observe_business({"type": "system_status", "payload": []}))
+        self.assertFalse(self.transport.observe_business({"data": [1, 2, 3]}))
+        self.assertNotIn("business", self.transport.sensor_snapshot())
+
+
+class BusinessParameterPollTest(unittest.TestCase):
+    def setUp(self):
+        self.clock=Clock()
+        self.owner=ApproachRosTransport(clock=self.clock,backend_factory=Backend)
+        self.calls=[]
+        self.futures=[]
+        self.ready=True
+        self.client=NS(service_is_ready=lambda:self.ready,call_async=self.send)
+        self.poller=_BusinessParameterPoller(self.owner,self.client,lambda:NS(names=[]))
+
+    def send(self,request):
+        future=Future()
+        self.calls.append(request.names)
+        self.futures.append(future)
+        return future
+
+    def response(self, *, kind=2, values=None):
+        values=[0,1,1,0,0,2,2] if values is None else values
+        return NS(values=[NS(type=kind,integer_value=value) for value in values])
+
+    def test_no_events_parameter_response_alone_supplies_fresh_seven_statuses(self):
+        self.poller.tick()
+        self.assertEqual(self.calls,[list(BUSINESS_PARAMETER_NAMES)])
+        self.assertNotIn('work_mode',self.calls[0])
+        self.clock.value+=.015
+        self.futures[0].set_result(self.response())
+        value=self.owner.sensor_snapshot()['business']
+        self.assertEqual(value['source'],'business_get_parameters')
+        self.assertEqual(value['is_on_car'],0)
+        self.assertEqual(value['is_charging'],1)
+        self.assertEqual(value['in_audio_track'],0)
+        self.assertIsNone(value['work_mode'])
+        self.assertIsNone(value['work_mode_source'])
+        self.assertEqual(value['request_started_mono'],100.)
+        self.assertEqual(value['response_received_mono'],100.015)
+        self.assertAlmostEqual(value['request_latency_ms'],15.)
+        self.assertAlmostEqual(value['age_ms'],15.)
+        self.assertEqual(value['received_age_ms'],0)
+        self.assertFalse(value['timestamp_valid'])
+        self.assertEqual(self.poller.snapshot()['accepted'],1)
+
+    def test_timeout_and_service_unavailable_never_refresh_business(self):
+        self.poller.tick()
+        self.clock.value+=.81
+        self.poller.tick()
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        self.assertEqual(self.poller.snapshot()['timeouts'],1)
+        self.assertTrue(self.futures[0].cancelled())
+        self.clock.value+=.2
+        self.ready=False
+        self.poller.tick()
+        self.assertEqual(len(self.calls),1)
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+
+    def test_empty_wrong_count_not_set_wrong_type_and_bool_integer_are_rejected(self):
+        samples=[NS(values=[]),self.response(values=[0]),self.response(kind=0),self.response(kind=3),self.response(values=[False,1,1,0,0,2,2])]
+        for sample in samples:
+            self.poller.tick()
+            self.clock.value+=.01
+            self.futures[-1].set_result(sample)
+            self.assertNotIn('business',self.owner.sensor_snapshot())
+            self.clock.value+=1
+        self.assertEqual(self.poller.snapshot()['rejected'],len(samples))
+
+    def test_late_old_generation_cannot_override_newer_response(self):
+        self.poller.tick()
+        old_token=self.poller.pending['token']
+        self.clock.value+=1.01
+        self.poller.tick()  # expires old future and sends a new request
+        self.clock.value+=.01
+        self.futures[-1].set_result(self.response(values=[1,0,0,1,0,2,2]))
+        latest=self.owner.sensor_snapshot()['business']
+        old=Future();old.set_result(self.response())
+        self.poller._response(old_token,old)  # simulate delivery already queued before cancellation
+        self.assertEqual(self.owner.sensor_snapshot()['business'],latest)
+        self.assertEqual(latest['in_audio_track'],1)
+
+    def test_response_after_deadline_without_tick_and_close_are_not_fresh(self):
+        self.poller.tick()
+        self.clock.value+=.9
+        self.futures[0].set_result(self.response())
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        self.clock.value+=.2
+        self.poller.tick()
+        token=self.poller.pending['token']
+        self.poller.close()
+        old=Future();old.set_result(self.response())
+        self.poller._response(token,old)
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+
+    def test_newer_event_wins_over_already_inflight_query_and_work_mode_retains_event_source(self):
+        self.poller.tick()
+        self.clock.value+=.01
+        self.owner.observe_business({'is_on_car':1,'in_audio_track':1,'work_mode':'audio_track'})
+        self.clock.value+=.01
+        self.futures[0].set_result(self.response())
+        self.assertEqual(self.owner.sensor_snapshot()['business']['in_audio_track'],1)
+        self.assertEqual(self.owner.sensor_snapshot()['business']['source'],'business_event')
+        self.clock.value+=1
+        self.poller.tick();self.clock.value+=.01
+        self.futures[-1].set_result(self.response())
+        snapshot=self.owner.sensor_snapshot()
+        self.assertIsNone(snapshot['business']['work_mode'])
+        self.assertEqual(snapshot['business_event']['work_mode'],'audio_track')
+        self.assertGreater(snapshot['business_event']['received_age_ms'],1000)
+
+    def test_failed_query_does_not_reset_age_of_prior_valid_business_and_rate_is_one_hertz(self):
+        self.poller.tick();self.clock.value+=.01
+        self.futures[0].set_result(self.response())
+        self.clock.value+=.5
+        self.poller.tick()
+        self.assertEqual(len(self.calls),1)
+        self.clock.value+=.5
+        self.poller.tick();self.clock.value+=.01
+        self.futures[-1].set_exception(RuntimeError('ROS read failed'))
+        self.assertEqual(len(self.calls),2)
+        self.assertGreater(self.owner.sensor_snapshot()['business']['received_age_ms'],1000)
+        self.assertEqual(self.poller.snapshot()['accepted'],1)
+
+    def delayed_response(self, action):
+        self.poller.tick()
+        self.clock.value+=.01
+        reached=threading.Event()
+        original=self.owner.observe_business_parameters
+        def observed(*args,**kwargs):
+            reached.set()
+            return original(*args,**kwargs)
+        self.owner.observe_business_parameters=observed
+        with self.owner.lock:
+            worker=threading.Thread(target=lambda:self.futures[0].set_result(self.response()))
+            worker.start()
+            self.assertTrue(reached.wait(1),'Response callback did not reach locked owner')
+            action()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+
+    def test_close_while_valid_response_waits_for_owner_lock_never_writes_cache(self):
+        self.delayed_response(self.owner.close)
+        self.assertTrue(self.owner.closed)
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        self.assertEqual(self.poller.snapshot()['accepted'],0)
+
+    def test_deadline_elapsed_while_response_waits_for_owner_lock_never_refreshes(self):
+        self.delayed_response(lambda:setattr(self.clock,'value',105.))
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        self.assertEqual(self.poller.snapshot()['accepted'],0)
+
+    def test_lock_delay_inside_deadline_preserves_actual_response_receipt_age(self):
+        self.delayed_response(lambda:setattr(self.clock,'value',100.2))
+        value=self.owner.sensor_snapshot()['business']
+        self.assertEqual(value['received_mono'],100.01)
+        self.assertAlmostEqual(value['received_age_ms'],190.)
+        self.assertAlmostEqual(value['age_ms'],200.)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,38 @@
+{
+  "schema": "m1-localization-sampling-plan/v1",
+  "scope": "near_field_grid",
+  "coordinate_frame": "base_link",
+  "axes": {"x": "robot_forward", "y": "robot_left"},
+  "area": {
+    "width_m": 1.0,
+    "depth_m": 1.0,
+    "origin": "microphone_projection_at_area_center"
+  },
+  "room_label": "room-a-20261127",
+  "mic_height_m": 0.40,
+  "mic_height_estimated": true,
+  "source_height_m": 0.40,
+  "repeats": 2,
+  "duration_seconds": 5,
+  "playback": {
+    "device": "computer_builtin",
+    "channel": "right",
+    "require_effective_single_source": true
+  },
+  "points": [
+    {"id": "inner_front_left", "x_m": 0.30, "y_m": 0.15},
+    {"id": "outer_front_left", "x_m": 0.40, "y_m": 0.20},
+    {"id": "inner_front_right", "x_m": 0.30, "y_m": -0.15},
+    {"id": "outer_front_right", "x_m": 0.40, "y_m": -0.20},
+    {"id": "inner_rear_right", "x_m": -0.30, "y_m": -0.15},
+    {"id": "outer_rear_right", "x_m": -0.40, "y_m": -0.20},
+    {"id": "inner_rear_left", "x_m": -0.30, "y_m": 0.15},
+    {"id": "outer_rear_left", "x_m": -0.40, "y_m": 0.20}
+  ],
+  "limitations": [
+    "Near-field evaluation limited to this one-square-metre area; no far-field accuracy claim.",
+    "Coordinates label the effective emitting speaker, not the centre of the computer.",
+    "Confirm a single effective emitting side before collecting single-source labels.",
+    "Microphone height is approximate; source height must be measured separately."
+  ]
+}

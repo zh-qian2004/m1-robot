@@ -1,0 +1,192 @@
+"""API orchestration tests; ASGI lifespan and all real transports remain stopped."""
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+try:
+    import main
+    AVAILABLE, REASON = True, ''
+except ImportError as error:
+    AVAILABLE, REASON = False, str(error)
+
+
+@unittest.skipUnless(AVAILABLE, REASON)
+class ApproachApiTest(unittest.TestCase):
+    def setUp(self):
+        self.approach = mock.Mock()
+        self.approach.snapshot.return_value = {'state': 'idle', 'active': False}
+        self.approach.cancel.return_value = {'state': 'cancelled', 'active': False,
+                                            'physical_stop_confirmed': True, 'native_stop_confirmed': True}
+        self.ros = mock.Mock()
+        self.ros.sensor_snapshot.return_value = {'business': {'is_on_car': 0, 'is_on_charger': 1, 'is_charging': 1}}
+        self.native = mock.Mock()
+        self.native.snapshot.return_value = {'owns_session': False, 'pending_start': False,
+                                             'acceptance_outstanding': False, 'cleanup_pending': False}
+        self.motion = mock.Mock(commands={})
+        self.motion.status.return_value = {'command': None, 'emergency': {'active': False}}
+        self.motion.stop.return_value = {'accepted': True, 'completion_confirmed': False}
+        self.motion.emergency_stop.return_value = {'accepted': True, 'completion_confirmed': False}
+        self.head = mock.Mock()
+        self.perception = mock.Mock()
+        self.perception.resolve_call.return_value = {
+            'schema': 'm1-call-event/v1', 'call_event_id': 'call-test',
+            'status': 'needs_target', 'movement_requested': False, 'movement_started': False,
+        }
+        for key, value in {'APPROACH': self.approach, 'APPROACH_ROS': self.ros, 'APPROACH_SESSION': self.native,
+                           'APPROACH_PERCEPTION': self.perception,
+                           'MOTION': self.motion, 'HEAD_TRACKING': self.head}.items():
+            patch = mock.patch.object(main, key, value)
+            patch.start(); self.addCleanup(patch.stop)
+        self.addCleanup(setattr, main, 'BASE_CONTROL_EPOCH', main.BASE_CONTROL_EPOCH)
+        self.addCleanup(setattr, main, 'BASE_STOP_INFLIGHT', main.BASE_STOP_INFLIGHT)
+        main.BASE_STOP_INFLIGHT = 0
+        self.request = SimpleNamespace(headers={}, client=SimpleNamespace(host='test-operator'))
+        self.payload = main.ApproachRequest(utterance={'turn_id': 'turn-1'}, client_request_id='req-1')
+
+    def test_unready_start_returns_structured_not_executed_result(self):
+        self.approach.start.return_value = {'accepted': False, 'started': False, 'state': 'blocked', 'reason': 'not_on_vehicle'}
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(json.loads(response.body)['error']['code'], 'not_on_vehicle')
+        self.head.yield_head.assert_not_called()
+
+    def test_distance_range_matches_native_stop_hold_capability(self):
+        for distance in (.8, 1., 2.1):
+            with self.subTest(distance=distance), self.assertRaises(ValueError):
+                main.ApproachRequest(utterance={'turn_id': 'turn-1'}, stop_distance_m=distance)
+        for distance in (1.2, 2.):
+            self.assertEqual(main.ApproachRequest(utterance={'turn_id': 'turn-1'},
+                stop_distance_m=distance).stop_distance_m, distance)
+        self.approach.start.assert_not_called()
+
+    def test_target_context_is_passed_without_substituting_latest_person(self):
+        self.approach.start.return_value = {'accepted': True, 'state': 'acquiring', 'completion_confirmed': False}
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(self.approach.start.call_args.args[0], {'turn_id': 'turn-1'})
+
+    def test_pending_old_acceptance_blocks_manual_motion(self):
+        self.native.snapshot.return_value['acceptance_outstanding'] = True
+        with self.assertRaises(main.MotionControlError):
+            main._manual_motion(main.MotionCommandRequest(command_id='move_forward'), 'test')
+        self.motion.command.assert_not_called()
+
+    def test_external_session_outliving_its_action_blocks_manual_motion(self):
+        self.ros.sensor_snapshot.return_value['business']['in_audio_track'] = 1
+        with self.assertRaises(main.MotionControlError):
+            main._manual_motion(main.MotionCommandRequest(command_id='move_forward'), 'test')
+        self.motion.command.assert_not_called()
+
+    def test_physical_stop_without_native_release_blocks_override(self):
+        self.approach.snapshot.return_value = {'state': 'approaching', 'active': True}
+        self.approach.cancel.return_value['native_stop_confirmed'] = False
+        with self.assertRaises(main.MotionControlError):
+            main._manual_motion(main.MotionCommandRequest(command_id='move_forward'), 'test')
+        self.motion.command.assert_not_called()
+
+    def test_stop_invalidates_queued_start_and_blocks_new_start_while_io_is_pending(self):
+        entered, release = threading.Event(), threading.Event()
+        def stopping(*_args):
+            entered.set()
+            if not release.wait(2): raise AssertionError('test did not release stop')
+            return {'accepted': True}
+        self.motion.stop.side_effect = stopping
+        original_epoch = main._base_epoch()
+        async def scenario():
+            task = asyncio.create_task(main.motion_stop(self.request, main.MotionSimpleRequest()))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                with self.assertRaises(main.ApproachError):
+                    main._start_approach(self.payload, 'test', main._base_epoch())
+                self.approach.start.assert_not_called()
+            finally:
+                release.set()
+                await task
+        asyncio.run(scenario())
+        self.assertEqual(main.BASE_STOP_INFLIGHT, 0)
+        with self.assertRaises(main.ApproachError): main._start_approach(self.payload, 'test', original_epoch)
+
+    def test_stop_arriving_during_head_yield_cancels_start_before_full(self):
+        self.ros.sensor_snapshot.return_value = {'business': {'is_on_car': 1, 'is_on_charger': 0, 'is_charging': 0}}
+        def newer_stop(_seconds): main.BASE_CONTROL_EPOCH += 1
+        self.head.yield_head.side_effect = newer_stop
+        with self.assertRaises(main.ApproachError): main._start_approach(self.payload, 'test', main._base_epoch())
+        self.approach.start.assert_not_called()
+
+    def test_stop_routes_cancel_full_and_send_motion_stop(self):
+        for emergency in (False, True):
+            asyncio.run(main._base_stop(self.request, main.MotionSimpleRequest(reason='user stop'), emergency))
+        self.assertEqual(self.approach.cancel.call_count, 2)
+        self.motion.stop.assert_called_once()
+        self.motion.emergency_stop.assert_called_once()
+
+    def test_sensor_stop_query_only_observes_feedback(self):
+        self.ros.fresh_stopped.return_value = {'confirmed': False, 'reason': 'feedback_unavailable'}
+        result = asyncio.run(main.approach_sensors(10, 12.5))
+        self.assertFalse(result['fresh_stop']['confirmed'])
+        self.ros.sensor_snapshot.assert_called_once_with(include_histories=False)
+        self.ros.fresh_stopped.assert_called_once_with(10, since_mono=12.5)
+        self.motion.stop.assert_not_called()
+
+    def test_sensor_histories_require_explicit_opt_in(self):
+        asyncio.run(main.approach_sensors(include_histories=True))
+        self.ros.sensor_snapshot.assert_called_once_with(include_histories=True)
+
+    def test_resolve_call_is_read_only_and_bypasses_motion_preflight(self):
+        payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
+        result = asyncio.run(main.approach_resolve(payload))
+        self.assertEqual(result['call_event_id'], 'call-test')
+        self.perception.resolve_call.assert_called_once_with(payload.utterance)
+        self.approach.start.assert_not_called()
+        self.ros.sensor_snapshot.assert_not_called()
+        self.head.yield_head.assert_not_called()
+        self.motion.command.assert_not_called()
+
+    def test_resolve_call_refuses_while_approach_is_active(self):
+        self.approach.snapshot.return_value = {'state': 'approaching', 'active': True}
+        payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
+        response = asyncio.run(main.approach_resolve(payload))
+        self.assertEqual(response.status_code, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body['reason'], 'approach_busy')
+        self.assertFalse(body['movement_started'])
+        self.perception.resolve_call.assert_not_called()
+
+    def test_calibration_sample_compaction_removes_histories_but_keeps_current_evidence(self):
+        sensors = {
+            'scan': {'ranges': [1.0, 2.0], 'sequence': 4},
+            'camera': {'width': 640},
+            'vehicle_history': [{'sequence': index} for index in range(100)],
+            'camera_source_headers': [{'sequence': index} for index in range(100)],
+        }
+        sound = {
+            'valid': True, 'azimuth_deg': 45.0,
+            'analysis_window': {'start_mono': 1.0, 'end_mono': 1.3},
+            'pairs_tdoa_samples': [1.0, 2.0, 1.0],
+            'recent_observation': {'available': True, 'azimuth_deg': 45.0, 'observed_at': 10.0},
+            'calibration': {'active_model': {'templates': list(range(1000))}},
+            'last_valid': {'large': list(range(1000))},
+            'metrics': {'processed_chunks': 100000},
+        }
+
+        compact_sensors = main._compact_approach_calibration_sensors(sensors)
+        compact_sound = main._compact_approach_calibration_sound(sound)
+
+        self.assertEqual(compact_sensors['scan']['ranges'], [1.0, 2.0])
+        self.assertNotIn('vehicle_history', compact_sensors)
+        self.assertNotIn('camera_source_headers', compact_sensors)
+        self.assertEqual(compact_sound['analysis_window']['end_mono'], 1.3)
+        self.assertEqual(compact_sound['pairs_tdoa_samples'], [1.0, 2.0, 1.0])
+        self.assertEqual(compact_sound['recent_observation']['azimuth_deg'], 45.0)
+        self.assertNotIn('calibration', compact_sound)
+        self.assertNotIn('last_valid', compact_sound)
+        self.assertNotIn('metrics', compact_sound)
+
+
+if __name__ == '__main__': unittest.main()

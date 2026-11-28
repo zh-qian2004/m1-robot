@@ -1,0 +1,47 @@
+{
+  "schema": "m1-localization-calibration-draft/v1",
+  "sample_rate": 16000,
+  "channel_indices": [
+    0,
+    2,
+    3
+  ],
+  "scope": "front_calibration_height",
+  "updated_at": 1794647603.8544867,
+  "templates": [
+    {
+      "label": "front",
+      "azimuth_deg": 0.0,
+      "elevation_deg": null,
+      "delays_samples": [
+        2.7041,
+        3.075,
+        0.3705
+      ],
+      "tdoa_mad_samples": [
+        0.04610000000000003,
+        0.06160000000000032,
+        0.07019999999999998
+      ],
+      "accepted_frames": 55
+    },
+    {
+      "label": "left",
+      "azimuth_deg": 45.0,
+      "elevation_deg": null,
+      "delays_samples": [
+        0.9646,
+        2.5217,
+        1.6687
+      ],
+      "tdoa_mad_samples": [
+        0.1271,
+        0.22019999999999973,
+        0.0464
+      ],
+      "accepted_frames": 29
+    }
+  ],
+  "noise_profile_id": "np-3736d430cc33dd38441a3cf3",
+  "processing_version": "noise-profile-srp-v1:chunks=5:interp=16"
+}
