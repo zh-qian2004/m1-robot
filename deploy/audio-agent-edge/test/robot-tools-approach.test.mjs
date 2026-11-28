@@ -34,6 +34,9 @@ function dashboardFixture() {
         duration_ms: options.durationMs,
       }
     },
+    async setVolume(percent) {
+      return { ok: true, supported: true, percent }
+    },
   }
 }
 
@@ -91,4 +94,19 @@ test('locomotion preflight can read a state response larger than the normal tool
 
   assert.equal((await dashboard.currentState()).truncated, true)
   assert.deepEqual((await dashboard.locomotionState()).battery, largeState.battery)
+})
+
+test('volume tool accepts 60 percent and rejects values above it', async () => {
+  const tools = new M1RobotTools({ dashboard: dashboardFixture() })
+  await tools.initialize()
+
+  const definition = tools.definitions().find(item => item.name === 'm1_set_volume')
+  assert.equal(definition.inputSchema.properties.percent.maximum, 60)
+  assert.deepEqual(await tools.handle({ name: 'm1_set_volume', arguments: { percent: 60 } }), {
+    status: 'completed',
+    output: { ok: true, supported: true, percent: 60 },
+  })
+  const rejected = await tools.handle({ name: 'm1_set_volume', arguments: { percent: 61 } })
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.error.code, 'echo_risk_volume_limit')
 })

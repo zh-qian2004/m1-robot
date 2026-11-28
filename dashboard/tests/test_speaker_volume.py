@@ -72,6 +72,18 @@ class SpeakerVolumeTests(unittest.TestCase):
         config = json.loads((Path(__file__).resolve().parent.parent /
                              "config" / "dashboard.json").read_text(encoding="utf-8"))
         self.assertEqual(config["speaker_volume"]["controls"], ["DAC"])
+        self.assertEqual(config["speaker_volume"]["max_percent"], 60)
+        self.assertEqual(config["speaker_volume"]["startup_percent"], 40)
+        self.assertEqual(config["speaker_volume"]["max_db_gain"], -5.0)
+
+    def test_media_audio_startup_restores_volume_after_fresh_shared_capture(self):
+        script = (Path(__file__).resolve().parent.parent / "scripts" /
+                  "ensure_media_audio.sh").read_text(encoding="utf-8")
+        self.assertIn("ALSA_CONFIG_PATH=\"$ALSA_CONFIG\"", script)
+        self.assertIn("wait_for_media_audio_ready", script)
+        self.assertIn("capture_is_ready", script)
+        self.assertLess(script.index("wait_for_media_audio_ready\n  restore_speaker_volume"),
+                        script.index("exit 0", script.index("wait_for_media_audio_ready")))
 
     def test_set_percent_updates_dac_only(self):
         runner = FakeAmixer()

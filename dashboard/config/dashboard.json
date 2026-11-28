@@ -64,9 +64,10 @@
     "card": "duplexaudio",
     "controls": ["DAC"],
     "min_percent": 0,
-    "max_percent": 35,
+    "max_percent": 60,
+    "startup_percent": 40,
     "min_db_gain": -95.5,
-    "max_db_gain": -18.5,
+    "max_db_gain": -5.0,
     "db_step": 0.5,
     "timeout_seconds": 3,
     "cache_ttl_seconds": 1

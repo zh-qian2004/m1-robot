@@ -32,7 +32,12 @@ done
 if pgrep -x media_audio >/dev/null; then pkill -KILL -x media_audio; fi
 
 cd /app/joyin/bin
-nohup env ROS_DOMAIN_ID="${media_domain}" taskset -c 4 ./media_audio \
+alsa_config=/userdata/audio_service/config/alsa-localization.conf
+if [[ ! -r "${alsa_config}" ]]; then
+    echo "Missing shared capture configuration: ${alsa_config}" >&2
+    exit 1
+fi
+nohup env ROS_DOMAIN_ID="${media_domain}" ALSA_CONFIG_PATH="${alsa_config}" taskset -c 4 ./media_audio \
     > /tmp/media_audio_recovery.log 2>&1 < /dev/null &
 media_pid=$!
 sleep 4
@@ -40,6 +45,7 @@ if ! kill -0 "${media_pid}" 2>/dev/null; then
     tail -40 /tmp/media_audio_recovery.log >&2
     exit 1
 fi
+/userdata/developer/dashboard/scripts/ensure_media_audio.sh
 nohup /bin/bash /app/joyin/watchdog.sh 10 \
     > /tmp/joyin_watchdog.log 2>&1 < /dev/null &
 echo "media_audio pid=${media_pid} domain=${media_domain}; watchdog pid=$!"

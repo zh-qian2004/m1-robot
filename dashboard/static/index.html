@@ -255,13 +255,13 @@
         <div class="card-label">扬声器音量 / SPEAKER VOLUME <span id="volume-state" class="status-pill warn"><i></i><span>读取中</span></span></div>
         <div class="volume-bar">
           <span class="volume-bound">0</span>
-          <input id="volume-slider" type="range" min="0" max="35" step="1" value="0" disabled aria-label="扬声器音量">
+          <input id="volume-slider" type="range" min="0" max="60" step="1" value="0" disabled aria-label="扬声器音量">
           <span class="volume-bound">35</span>
           <output id="volume-value">--</output>
         </div>
         <div class="volume-db-bar">
           <label for="volume-db-input">输出增益 (dB)</label>
-          <input id="volume-db-input" type="number" min="-95.5" max="-18.5" step="0.5" disabled aria-label="扬声器输出增益 dB">
+          <input id="volume-db-input" type="number" min="-95.5" max="-5" step="0.5" disabled aria-label="扬声器输出增益 dB">
           <button id="volume-db-apply" type="button" class="btn-secondary" disabled>设置增益</button>
           <span>安全上限约 -18.5 dB；更高增益存在回声风险</span>
         </div>

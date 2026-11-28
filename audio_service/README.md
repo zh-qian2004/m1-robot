@@ -451,10 +451,11 @@ measured_rate_hz/lag_events`，以及 `media_audio_pid_before/after`、
    修复方式：确认没有进程占用 `/dev/snd` 后重启 `media_audio`（本次用
    `/userdata/developer/dashboard/scripts/ensure_media_audio.sh`），并确认新进程打印
    “音频播放器初始化成功”。重启属于一次性排障，**本服务正常运行期间不会重启它**。
-7. **`media_audio` 重启会重置扬声器音量**：启动日志
-   `音量控制初始化成功: 声卡=hw:2, 元素=DAC, 范围=[0, 207], 当前音量=78%`，
-   即回到厂商默认 `-15 dB`。重启后需重新设置音量（例如 `amixer -c 2 sset DAC -- -32dB`，
-   或走 Dashboard `POST /api/audio/volume`），再验收。
+7. **`media_audio` 重启会重置扬声器音量**：启动日志会先显示厂商初始化值。
+   当前维护入口必须携带 `ALSA_CONFIG_PATH=/userdata/audio_service/config/alsa-localization.conf`，
+   等 `/audio/capture_pcm` 恢复新鲜数据后，再由 Dashboard `ensure_media_audio.sh` 自动把
+   DAC 恢复到听感刻度 `40%`（`-15 dB`）并回读验证。Agent/Dashboard 允许设置范围为
+   `0–60%`，其中 `60%` 对应 `-5 dB`。
 
 ## 9. 测试
 

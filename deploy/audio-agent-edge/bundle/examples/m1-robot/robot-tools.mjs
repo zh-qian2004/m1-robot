@@ -444,9 +444,9 @@ export class M1RobotTools {
         properties: { reason: { type: 'string', maxLength: 200 } },
         additionalProperties: false,
       }),
-      tool('m1_set_volume', '设置 M1 扬声器音量百分比。为避免扬声器回声被误识别为用户语音，安全上限为 35%；更高音量会被拒绝并报告回声风险。', {
+      tool('m1_set_volume', '设置 M1 扬声器音量百分比。允许范围为 0–60%；更高音量会被拒绝。', {
         type: 'object',
-        properties: { percent: { type: 'integer', minimum: 0, maximum: 35 } },
+        properties: { percent: { type: 'integer', minimum: 0, maximum: 60 } },
         required: ['percent'],
         additionalProperties: false,
       }),
@@ -821,13 +821,13 @@ export class M1RobotTools {
   async #setVolume(args) {
     const percent = Number(args.percent)
     if (!Number.isInteger(percent) || percent < 0) {
-      throw new DashboardError('invalid_volume', '音量必须是 0 到 35 的整数百分比。')
+      throw new DashboardError('invalid_volume', '音量必须是 0 到 60 的整数百分比。')
     }
-    if (percent > 35) {
+    if (percent > 60) {
       throw new DashboardError(
         'echo_risk_volume_limit',
-        '请求的音量超过 35%，可能导致回声消除失效并让机器人把自己的声音识别为用户语音。',
-        { detail: { requested_percent: percent, safe_max_percent: 35 } },
+        '请求的音量超过 60%，已拒绝设置。',
+        { detail: { requested_percent: percent, safe_max_percent: 60 } },
       )
     }
     return this.dashboard.setVolume(percent)

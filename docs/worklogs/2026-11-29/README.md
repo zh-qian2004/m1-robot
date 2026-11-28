@@ -27,6 +27,15 @@
 - 发布同步从只复制 `*.mjs` 改为同时复制 M1 的 `*.py`，修复 `display-text-worker.py` 同步遗漏。
 - 新版本安装 182 个运行包后成功激活；Agent 日志确认 `text_display ready`、`wake_word waiting`，未再出现当前版本的模块缺失错误。
 
+### 扬声器音量策略与启动恢复
+
+- 将 Agent 和 Dashboard 的听感音量范围从 `0–35%` 调整为 `0–60%`；实机映射确认 `60%=-5 dB`。
+- 设置 `startup_percent=40`，实机映射为 `40%=-15 dB`；Dashboard 页面和 dB 上限同步更新。
+- `ensure_media_audio.sh` 现在等待共享麦克风 PCM 新鲜度恢复后才设置 DAC，并在设置后回读校验。
+- 真实重启测试首次暴露维护脚本没有传 `ALSA_CONFIG_PATH`，导致 `m1_shared_capture` 不存在、进程存活但无 PCM；已补上共享 ALSA 配置并把“新鲜 PCM”纳入成功条件。
+- 修正后再次实测：`media_audio` PID `10778`，Audio Service `status=ok`，输入在线、帧年龄约 `58 ms`，DAC `40%/-15 dB`，Agent `wake_word waiting`。
+- Agent 发布版本为 `edge-20261128-170647-fa27703-b18b0054`；Dashboard 备份位于 `/userdata/developer/dashboard/backups/20261129T0105-volume-policy/`。
+
 ### 厂家运动包络与障碍余量只读审计
 
 - 确认运行中的 `audio_track_main` 明确加载厂家 FullPlan 参数文件；候选车体尺寸为 `0.32 × 0.24 m`，跟随障碍余量为 `0.25 m`。

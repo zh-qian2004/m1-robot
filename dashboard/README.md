@@ -279,8 +279,9 @@ ssh -N -L 8080:127.0.0.1:8080 root@192.168.137.228
 ## 扬声器音量
 
 - `speaker_volume.controls` 使用厂商 `/app/joyin/config/media_audio.json` 指定的 `DAC`。当前 ES8326 的 `HPVol SPKVol` 路由使用 `HPL`，`DAC` 与其联动；`SPKL / SPKR` 虽存在，却不控制当前扬声器通路。之前仅修改这两个控件会造成页面显示静音、真实播放音量仍很高。
+- Agent 与 Dashboard 允许设置 `0–60%`；ALSA 听感刻度下 `60%=-5 dB`。`startup_percent=40`，`scripts/ensure_media_audio.sh` 只有在共享麦克风 PCM 恢复新鲜数据后才把 DAC 写回 `40%=-15 dB` 并回读验证。启动 `media_audio` 时必须携带 `/userdata/audio_service/config/alsa-localization.conf`，否则 `m1_shared_capture` 不存在。
 - 页面先读取实际值，再启用滑块；拖动预览、松开提交，连续提交按顺序处理并保留最新值。每 2 秒刷新实际音量，写入后允许 ALSA 量化带来的 1% 误差，回读失败或明显不一致会报错。
-- 百分比采用 ALSA `amixer -M` 听感刻度，读取与写入使用同一映射。旧硬件寄存器刻度的 20% 对应 −75 dB，几乎听不见；新听感刻度 20% 对应当前声卡 −32 dB。
+- 百分比采用 ALSA `amixer -M` 听感刻度，读取与写入使用同一映射。旧硬件寄存器刻度的 20% 对应 −75 dB，几乎听不见；新听感刻度 20% 对应当前声卡 −32 dB，40% 对应 −15 dB，60% 对应 −5 dB。
 - 页面也可直接输入输出增益。真机 `DAC Playback Volume` 的范围为 −95.5 至 +8 dB，步进 0.5 dB；接口返回 `db_gain`、`db_min`、`db_max`、`db_step` 和 `scale=perceptual`。这是声卡增益，现场声压级还取决于音源、功放、扬声器和距离。
 - 2026-11-10 经用户同意切换到听感刻度，在新刻度 20% 下播放约 0.34 秒的 `hi`，现场反馈可听到、声音较轻。后续新增 dB 控制只做 −40 dB、−32 dB 的无声读写验证，保持在 −32 dB（20%）；本轮测试未超过 20%。
 
