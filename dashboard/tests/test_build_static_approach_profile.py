@@ -46,6 +46,12 @@ class StaticApproachProfileBuilderTest(unittest.TestCase):
         self.assertEqual(result["transforms"]["T_base_from_mic"][0][0], 1.)
         self.assertFalse(result["timing"]["utterance"]["verified"])
         self.assertFalse(result["native_target_mapping"]["verified"])
+        route = result["geometric_motion_route"]
+        self.assertFalse(route["vehicle_footprint"]["verified"])
+        self.assertEqual(route["vehicle_footprint"]["configured_candidates"][0]["width_m"], .24)
+        self.assertEqual(route["vehicle_footprint"]["configured_candidates"][1]["radius_m"], .21)
+        self.assertFalse(route["obstacle_clearance"]["verified"])
+        self.assertEqual(route["obstacle_clearance"]["configured_candidate_m"], .25)
 
     def test_rejects_unverified_or_mismatched_evidence(self):
         horizontal, analysis = self.evidence()

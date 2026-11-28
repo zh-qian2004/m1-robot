@@ -1,6 +1,6 @@
 # M1 主动靠近用户：工程 TODO
 
-更新于：2026-11-28 23:59（Asia/Shanghai）
+更新于：2026-11-29 00:06（Asia/Shanghai）
 
 ## Target 与完成定义
 
@@ -106,6 +106,7 @@
 - [x] 在当前唯一确认人物可见时，短暂开启厂商 `/audio_track/follow_polar_control` 并采集 12 个联合只读快照；仓库视觉 12/12 均稳定为同一 track，但厂商极坐标 12/12 均为 `target_lost/distance=-1/head_buffer=-1`。随后使用同一 token 关闭，FullPlan 未启动、双轮速度为 0。这证明 FullPlan 目前不仅缺少单位映射，而且无法接收或稳定提供与仓库人物 track 对应的目标。
 - [x] 修复厂商人物极坐标准备接口的完成竞态：HTTP 不再可能在 ROS SetBool 已返回但本地 done callback 尚未结算时返回 `pending=true`。55 个相关测试及 10 个 subtests 通过；实机启停分别同步返回 `started/stopped`，部署 SHA-256 为 `29fda040...92752`，Dashboard PID `6898`。
 - [x] 实现并部署自有几何路线只读审计：逐项检查 profile、命令轴、车体包络、行程观测、障碍余量、独立停止、呼叫者目标、车辆状态和同一扫描路线走廊；只生成 dry-run，`movement_authorized` 固定为 `false`。实机返回明确 blockers，控制器 `idle`、轮速为 0、FullPlan 未启动。
+- [x] 只读确认厂家运行配置中的包络候选：FullPlan 进程加载的矩形为 `0.32 × 0.24 m`、障碍余量候选 `0.25 m`；导航 costmap 使用 `0.18–0.21 m` 圆半径。因语义不同且没有独立实物验收，profile 只记录候选及配置 SHA-256，继续保持 `vehicle_footprint.verified=false`、`obstacle_clearance.verified=false`。
 - [ ] 生成并部署完整运行 profile 前，仍需冻结非锚点视觉接收延迟上界、声源坐标正负号/麦克风到机身变换，以及厂商原生目标角度/距离/时序映射。范围组件通过不能单独开启运动。
 - 先做静态、无运动、单呼叫者标定；不把厂商视觉跟随目标当真值。
 - 标定产物写入版本化 profile，包含输入版本、样本角色、误差范围、适用条件和回滚方式。

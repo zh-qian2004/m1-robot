@@ -25,6 +25,7 @@
 
 - [工作日志说明](worklogs/README.md)
 - [2026-11-28](worklogs/2026-11-28/README.md)
+- [2026-11-29](worklogs/2026-11-29/README.md)
 
 ## 历史记录
 
