@@ -19,3 +19,13 @@
 
 证据：[几何运动配置只读审计](../../../artifacts/geometric-motion-config-audit-20261129/report.md)
 
+### LiDAR 无效射线语义保真
+
+- 修复 ROS 适配层把 `+∞`、NaN 和越界值全部压成同一种 `None` 的信息丢失。
+- 新快照分别输出有限命中、正无穷和未知射线的计数与索引；正无穷的空闲语义仍标为未验证。
+- 部署 SHA-256：`approach_ros.py=31e1087e5d540ebea6a8b064bcb54ccfd280ed02fac6047d2ef33ff44b93d91f`。
+- 机器人备份：`/userdata/developer/dashboard/backups/20261129T000858-scan-ray-classification/`；新 Dashboard PID `10971`。
+- 实机新鲜扫描样例：序号 `465`、449 个有限命中、0 个正无穷、1 个未知射线（索引 265）。
+- Dashboard 完整回归：`341 passed, 8 skipped, 31 subtests passed in 23.04s`。
+- 控制器保持 `idle`，左右轮速度均为 0。
+

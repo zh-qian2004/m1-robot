@@ -80,6 +80,11 @@ class ApproachRosTest(unittest.TestCase):
         scan = self.transport.sensor_snapshot()["scan"]
         self.assertEqual(scan["ranges"], [1, None, None, None, 3])
         self.assertEqual(scan["valid_count"], 2)
+        self.assertEqual(scan["positive_infinity_indices"], [1])
+        self.assertEqual(scan["positive_infinity_count"], 1)
+        self.assertEqual(scan["unknown_indices"], [2, 3])
+        self.assertEqual(scan["unknown_count"], 2)
+        self.assertFalse(scan["positive_infinity_semantics_verified"])
         self.assertEqual(scan["frame_id"], "laser_frame")
         self.assertAlmostEqual(scan["age_ms"], 100)
         self.assertTrue(scan["timestamp_valid"])

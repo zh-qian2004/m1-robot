@@ -191,12 +191,27 @@ class ApproachRosTransport:
                 or not all(_finite(x) for x in (angle_min, angle_increment, range_min, range_max))
                 or angle_increment <= 0 or range_min < 0 or range_max <= range_min):
             return False
-        clean = [float(x) if _finite(x) and range_min <= x <= range_max else None for x in ranges]
+        clean, positive_infinity_indices, unknown_indices = [], [], []
+        for index, value in enumerate(ranges):
+            if _finite(value) and range_min <= value <= range_max:
+                clean.append(float(value))
+            else:
+                clean.append(None)
+                if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isinf(value) and value > 0):
+                    positive_infinity_indices.append(index)
+                else:
+                    unknown_indices.append(index)
         return self._put("scan", {**self._stamp(stamp_seconds, ros_now_seconds), "frame_id": frame_id,
             "ranges": clean, "angle_min": float(angle_min), "angle_increment": float(angle_increment),
             "angle_max": float(angle_min + (len(clean)-1)*angle_increment), "range_min": float(range_min),
             "range_max": float(range_max), "valid_count": sum(x is not None for x in clean),
-            "invalid_means": "unknown space; not a clear ray"})
+            "positive_infinity_count": len(positive_infinity_indices),
+            "positive_infinity_indices": positive_infinity_indices,
+            "unknown_count": len(unknown_indices), "unknown_indices": unknown_indices,
+            "ray_classification": "finite_hit_vs_positive_infinity_vs_unknown",
+            "positive_infinity_semantics_verified": False,
+            "invalid_means": "None is not automatically clear; index lists preserve positive infinity separately from unknown rays."})
 
     def observe_camera(self, *, frame_id, width, height, k, d=(), distortion_model="", stamp_seconds=None, ros_now_seconds=None):
         if (not frame_id or width <= 0 or height <= 0 or len(k) != 9 or not all(_finite(x) for x in k)

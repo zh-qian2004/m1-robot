@@ -1,6 +1,6 @@
 # M1 主动靠近用户：工程 TODO
 
-更新于：2026-11-29 00:06（Asia/Shanghai）
+更新于：2026-11-29 00:11（Asia/Shanghai）
 
 ## Target 与完成定义
 
@@ -76,6 +76,7 @@
 
 - [x] 查明 LiDAR scan 停在约 19 小时前的原因：传感器处于 disabled；调用 `/lidar_enable` 后已恢复新鲜数据。
 - [x] 验证装车/离充电后的静态硬件状态：`is_on_car=1`、未充电、轮速为 0；LiDAR 经 `/lidar_enable` 恢复新帧。
+- [x] 修复 LiDAR 无效射线分类丢失：有限命中、正无穷无回波与 NaN/越界未知射线现在分别保留计数和索引；`positive_infinity_semantics_verified=false`，不会把无回波自动声明为空闲。部署后实机一帧为 449 个有限命中、0 个正无穷、1 个未知射线，证明旧 `None` 不能统一解释为净空。
 - [x] 修复行程上界的证据门：厂家 `maxSpeed_=0.30 m/s` 只是配置上限，不再被当作已实测速度上界。只有带版本化 `verified=true`、`evidence_id` 的独立速度证据才允许“速度 × 时间”回退；当前实机明确返回 `travel_limit_fallback_verified=false`，因此没有新鲜里程计时严格拒绝启动。
 - [ ] 验证所选 FullPlan 路线的行程观测。
 - 冻结首个闭环的运动路线：优先复用厂商原生 FullPlan；只有改用 map-frame 导航时，才把 map、pose 和 map transform 列为强制输入。
