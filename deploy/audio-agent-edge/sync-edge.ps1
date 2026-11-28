@@ -49,6 +49,12 @@ try {
     Copy-File (Join-Path $m1 'm1-robot.config.json') 'examples/m1-robot/m1-robot.config.json'
     Copy-File (Join-Path $m1 'profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $m1 'profile/frontend-profile.json') 'examples/m1-robot/profile/frontend-profile.json'
+    # Robot-specific behavior is versioned in this repository. Overlay these
+    # files after importing the shared Qwen Agent source so a release can be
+    # reproduced from the m1-robot commit that documents and tests it.
+    Copy-File (Join-Path $bundle 'examples/m1-robot/robot-tools.mjs') 'examples/m1-robot/robot-tools.mjs'
+    Copy-File (Join-Path $bundle 'examples/m1-robot/dashboard-client.mjs') 'examples/m1-robot/dashboard-client.mjs'
+    Copy-File (Join-Path $bundle 'examples/m1-robot/profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $bundle 'examples/m1-robot/m1-robot.config.edge.json') 'examples/m1-robot/m1-robot.config.edge.json'
     foreach ($relative in @('package.json', 'package-lock.json', 'edge-health.mjs',
         'edge-preflight.mjs', 'verify-release.mjs', 'packages/webrtc/package.json')) {
@@ -62,15 +68,19 @@ try {
         }
     } | Sort-Object path)
     $hashLines = ($files | ForEach-Object { "$($_.sha256) $($_.path)`n" }) -join ''
-    $tree = [Convert]::ToHexString(
-        [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($hashLines))
-    ).ToLowerInvariant()
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $treeBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($hashLines))
+    } finally {
+        $sha256.Dispose()
+    }
+    $tree = ([BitConverter]::ToString($treeBytes) -replace '-', '').ToLowerInvariant()
     $commit = (& git -C $CloudRepo rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Cannot read cloud Git commit' }
     $dirtyPaths = & git -C $CloudRepo status --porcelain -- cli config examples/m1-robot packages scripts server shared web/dist
     $dirty = [bool]$dirtyPaths
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read cloud Git status' }
-    $release = 'edge-{0}-{1}-{2}' -f (Get-Date -AsUTC -Format 'yyyyMMdd-HHmmss'),
+    $release = 'edge-{0}-{1}-{2}' -f ((Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')),
         $commit.Substring(0, 7), $tree.Substring(0, 8)
     $manifest = [ordered]@{
         schema = 'm1-edge-release/v1'
@@ -81,7 +91,12 @@ try {
         builtAtUtc = (Get-Date).ToUniversalTime().ToString('o')
         files = $files
     }
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stage 'release-manifest.json') -Encoding utf8
+    $manifestJson = $manifest | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText(
+        (Join-Path $stage 'release-manifest.json'),
+        $manifestJson,
+        (New-Object Text.UTF8Encoding($false))
+    )
     Invoke-Checked 'D:/js/node.exe' @((Join-Path $bundle 'verify-release.mjs'), $stage)
 
     $activeName = (& ssh @sshOptions $Robot 'cat /userdata/developer/audio-agent/run/active-release 2>/dev/null || echo candidate-20261112').Trim()

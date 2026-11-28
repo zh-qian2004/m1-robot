@@ -96,15 +96,33 @@ export class DashboardClient {
   }
 
   health() { return this.request('/api/health') }
+  expression(payload) {
+    return this.request('/api/expression', {
+      method: 'POST', body: payload, timeoutMs: 250,
+    })
+  }
   currentState() { return this.request('/api/state/current') }
+  locomotionState() {
+    return this.request('/api/state/current', { maxResponseBytes: 256_000 })
+  }
   state() { return this.currentState() }
+  soundLocalization() { return this.request('/api/audio/source-localization') }
+  approachPerson(payload) { return this.request('/api/approach/start', { method: 'POST', body: payload }) }
+  approachStatus(operationId, options = {}) {
+    return this.request('/api/approach/status' + (operationId ? `?operation_id=${encodeURIComponent(operationId)}` : ''), options)
+  }
   motionStatus() { return this.request('/api/motion/status') }
   motionCapabilities() { return this.request('/api/motion/capabilities') }
   vehicleStatus() { return this.request('/api/vehicle/status') }
   visionStatus() { return this.request('/api/vision/status') }
-  async visionDetections() {
+  startVisionDetection() {
+    return this.request('/api/vision/processors/object_detection/start', {
+      method: 'POST', body: {},
+    })
+  }
+  async visionPeople() {
     try {
-      return await this.request('/api/vision/detections/latest')
+      return await this.request('/api/vision/tracks/latest')
     } catch (error) {
       // No result yet is a valid observation state, not a tool transport failure.
       if (error instanceof DashboardError && error.status === 503 && error.detail?.available === false) {

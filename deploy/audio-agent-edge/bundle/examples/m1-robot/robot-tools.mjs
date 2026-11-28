@@ -1,4 +1,7 @@
 import { DashboardError, enabledCommands } from './dashboard-client.mjs'
+import { M1_EMOTIONS } from './expression-bridge.mjs'
+import { ApproachToolContext, approachRequestId } from './approach-context.mjs'
+import { ApproachLifecycle } from './approach-lifecycle.mjs'
 
 const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。先用一句极短口语确认（如“好，我现在执行”），并在同一响应中立即调用工具，不要等工具结果才开始说话。'
 
@@ -19,6 +22,8 @@ const TERMINAL_MOTION_PHASES = new Set([
   'completed', 'timed_out', 'vendor_rejected', 'connection_failed',
   'state_mismatch', 'cancelled',
 ])
+
+const MVP_APPROACH_DURATION_MS = 1_500
 
 const VEHICLE_ACTIONS = Object.freeze({
   m1_mount_cart: {
@@ -41,8 +46,15 @@ const VEHICLE_ACTIONS = Object.freeze({
 
 const noArguments = Object.freeze({ type: 'object', properties: {}, additionalProperties: false })
 
-function tool(name, description, inputSchema = noArguments, responseOnSuccess = 'auto') {
-  return { name, description, inputSchema, response_on_success: responseOnSuccess }
+function tool(name, description, inputSchema = noArguments, responseOnSuccess = 'auto', maxCallsPerTurn) {
+  // Physical actions ask the realtime model for one immediate spoken receipt.
+  // If it actually speaks, a successful tool result must not repeat that receipt.
+  const presentation = responseOnSuccess === 'auto' && description.startsWith(ACTION_ACK)
+    ? 'if_silent' : responseOnSuccess
+  return {
+    name, description, inputSchema, response_on_success: presentation,
+    ...(maxCallsPerTurn === undefined ? {} : { max_calls_per_turn: maxCallsPerTurn }),
+  }
 }
 
 function chargingInterlock(state) {
@@ -189,58 +201,181 @@ function summarizeVisionStatus(status) {
   }
 }
 
-function detectionPosition(box) {
-  if (!box || typeof box !== 'object') return 'unknown'
+function normalizedPersonLocation(box) {
+  if (!box || typeof box !== 'object') return null
   const x1 = Number(box.x1)
+  const y1 = Number(box.y1)
   const x2 = Number(box.x2)
-  if (!Number.isFinite(x1) || !Number.isFinite(x2)) return 'unknown'
-  const center = (x1 + x2) / 2
-  if (center < 1 / 3) return 'left'
-  if (center > 2 / 3) return 'right'
-  return 'center'
+  const y2 = Number(box.y2)
+  if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) return null
+  const centerX = (x1 + x2) / 2
+  const centerY = (y1 + y2) / 2
+  return {
+    frame: 'camera_image_normalized',
+    horizontal: centerX < 1 / 3 ? 'left' : centerX > 2 / 3 ? 'right' : 'center',
+    vertical: centerY < 1 / 3 ? 'upper' : centerY > 2 / 3 ? 'lower' : 'center',
+    center_normalized: { x: Number(centerX.toFixed(6)), y: Number(centerY.toFixed(6)) },
+    bbox_normalized: { x1, y1, x2, y2 },
+  }
 }
 
-function summarizeDetections(payload) {
+function summarizePeople(payload) {
   if (!payload || typeof payload !== 'object' || payload.truncated) return payload
   const result = payload.result && typeof payload.result === 'object' ? payload.result : {}
-  const detections = Array.isArray(result.detections) ? result.detections.map(item => ({
-    id: item?.id ?? null,
-    label: item?.label ?? null,
-    confidence: item?.confidence ?? null,
-    bbox_normalized: item?.bbox_normalized ?? null,
-    position: detectionPosition(item?.bbox_normalized),
-  })) : []
-  const counts = {}
-  for (const detection of detections) {
-    if (detection.label) counts[detection.label] = (counts[detection.label] || 0) + 1
-  }
-  const labels = Object.entries(counts).map(([label, count]) => `${count} 个 ${label}`)
+  const tracks = Array.isArray(result.tracks)
+    ? result.tracks
+    : Array.isArray(result.detections) ? result.detections : []
+  const people = tracks
+    .filter(item => item?.label === 'person')
+    .map(item => {
+      const missedFrames = Number(item?.missed_frames ?? 0)
+      const trackState = item?.track_state ?? 'unknown'
+      const location = normalizedPersonLocation(item?.bbox_normalized)
+      return {
+        track_id: item?.track_id ?? item?.id ?? null,
+        tracking_state: trackState,
+        visible: trackState !== 'lost' && (!Number.isFinite(missedFrames) || missedFrames === 0),
+        stable: trackState === 'confirmed',
+        confidence: item?.confidence ?? null,
+        location,
+        motion: {
+          direction: item?.direction ?? null,
+          velocity_normalized_per_second: item?.velocity_normalized_per_second
+            ?? item?.velocity ?? null,
+        },
+        distance: { available: false, meters: null, source: null },
+      }
+    })
+    .filter(person => person.visible && person.location)
   const available = payload.available === true
   const stale = payload.stale === true
   const summary = !available || stale
-    ? '当前没有可靠的实时视觉检测结果。'
-    : labels.length ? `当前检测到${labels.join('、')}。` : '当前未检测到人体、头部、人脸或手部。'
+    ? '当前没有可靠的实时人员定位结果。'
+    : people.length
+      ? `当前视野中定位到 ${people.length} 人；结果是二维画面位置，尚无真实距离。`
+      : '当前视野中未定位到人员。'
   return {
     ok: available && !stale,
     available,
     stale,
     age_seconds: payload.age_seconds ?? null,
+    localization: {
+      frame: 'camera_image_normalized',
+      dimensions: 2,
+      distance_available: false,
+    },
     frame: {
       sequence: result.source_frame_sequence ?? null,
       width: result.source_width ?? null,
       height: result.source_height ?? null,
       received_at: result.received_at ?? null,
     },
-    counts,
-    detections,
+    person_count: people.length,
+    people,
     summary,
   }
 }
 
+function summarizeSoundLocalization(payload, { maxAgeMs = 2_000 } = {}) {
+  const current = payload && typeof payload === 'object' ? payload : {}
+  const recent = current.recent_observation
+  const currentAge = current.age_ms == null ? NaN : Number(current.age_ms)
+  const currentFresh = current.valid === true && current.azimuth_deg != null
+    && Number.isFinite(Number(current.azimuth_deg))
+    && Number.isFinite(currentAge) && currentAge >= 0 && currentAge <= maxAgeMs
+  const recentAge = recent?.age_ms == null ? NaN : Number(recent.age_ms)
+  const recentTtl = recent?.max_age_ms == null ? NaN : Number(recent.max_age_ms)
+  const currentCalibrated = current.calibrated === true || current.calibration?.calibrated === true
+  const useRecent = !currentFresh && current.online !== false && current.capture?.online !== false
+    && currentCalibrated && recent?.available === true && recent.is_current === false
+    && recent.observation_state === 'recent'
+    && ((recent.source === 'srp_phat_empirical' && recent.calibrated_scope === 'front_calibration_height')
+      || (recent.source === 'cross_spectrum_fingerprint' && recent.calibrated_scope === 'horizontal_360'))
+    && Number.isFinite(recentAge) && recentAge >= 0 && recentAge <= maxAgeMs
+    && Number.isFinite(recentTtl) && recentAge <= recentTtl
+    && recent.azimuth_deg != null && Number.isFinite(Number(recent.azimuth_deg))
+    && (current.noise_profile_id == null || recent.noise_profile_id === current.noise_profile_id)
+    && (current.processing_version == null || recent.processing_version === current.processing_version)
+  const source = useRecent ? { ...current, ...recent, valid: true, calibrated: true } : current
+  const ageMs = source.age_ms == null ? null : Number(source.age_ms)
+  const azimuth = source.azimuth_deg == null ? null : Number(source.azimuth_deg)
+  const elevation = source.elevation_deg == null ? null : Number(source.elevation_deg)
+  const distance = source.distance_m == null ? null : Number(source.distance_m)
+  const confidence = source.confidence == null ? null : Number(source.confidence)
+  const quality = source.quality_score == null ? null : Number(source.quality_score)
+  const sector = source.sector_deg == null ? null : Number(source.sector_deg)
+  const sectorResolution = source.sector_resolution_deg == null ? null : Number(source.sector_resolution_deg)
+  const angularUncertainty = source.angular_uncertainty_deg == null ? null : Number(source.angular_uncertainty_deg)
+  const empirical = source.source === 'srp_phat_empirical'
+  const fingerprint = source.source === 'cross_spectrum_fingerprint'
+  const calibrated = source.calibrated === true || source.calibration?.calibrated === true
+  const scope = source.calibrated_scope ?? source.calibration?.scope ?? null
+  const calibratedDirection = calibrated && ((empirical && scope === 'front_calibration_height')
+    || (fingerprint && scope === 'horizontal_360'))
+  const dashboardValid = source.valid === true
+  const hasAge = Number.isFinite(ageMs) && ageMs >= 0
+  const freshEnough = hasAge && ageMs <= maxAgeMs
+  const valid = dashboardValid && Number.isFinite(azimuth) && freshEnough
+    && (!empirical || calibratedDirection)
+  const reason = valid
+    ? null
+    : !dashboardValid && source.reason ? source.reason
+      : !hasAge ? 'age_unavailable'
+        : !freshEnough ? 'stale'
+        : empirical && !calibratedDirection ? 'uncalibrated'
+          : Number.isFinite(azimuth) ? 'not_valid' : 'no_data'
+  const directionAvailable = valid && calibratedDirection
+  const direction = directionAvailable ? (azimuth > 15 ? 'left' : azimuth < -15 ? 'right' : 'front') : null
+  return {
+    valid,
+    reason,
+    observation_state: valid ? (useRecent ? 'recent' : 'current') : 'unavailable',
+    is_current: valid && !useRecent,
+    current_reason: current.reason ?? null,
+    observed_at: useRecent ? recent.observed_at ?? null : null,
+    source: source.source ?? null,
+    azimuth_deg: valid ? azimuth : null,
+    elevation_deg: valid && Number.isFinite(elevation) ? elevation : null,
+    distance_m: valid && !empirical && !fingerprint && Number.isFinite(distance) ? distance : null,
+    confidence: valid && !empirical && !fingerprint && Number.isFinite(confidence) ? confidence : null,
+    quality_score: Number.isFinite(quality) && quality >= 0 && quality <= 1 ? quality : null,
+    quality_is_probability: false,
+    calibrated,
+    calibrated_scope: scope,
+    template_label: (empirical || fingerprint) && valid && typeof source.label === 'string' ? source.label.slice(0, 40) : null,
+    resolution_deg: Number.isFinite(Number(source.resolution_deg)) ? Number(source.resolution_deg) : null,
+    sector_deg: valid && fingerprint && Number.isFinite(sector) ? sector : null,
+    sector_resolution_deg: fingerprint && Number.isFinite(sectorResolution) ? sectorResolution : null,
+    angular_uncertainty_deg: valid && fingerprint && Number.isFinite(angularUncertainty)
+      ? angularUncertainty : null,
+    continuous_estimate: fingerprint && source.continuous_estimate === true,
+    fingerprint_margin: fingerprint && Number.isFinite(Number(source.fingerprint_margin))
+      ? Number(source.fingerprint_margin) : null,
+    frame: source.frame || (empirical ? 'mic_array' : 'base_link'),
+    age_ms: hasAge ? ageMs : null,
+    max_age_ms: maxAgeMs,
+    angle_convention: calibratedDirection ? 'calibrated_positive_left' : source.angle_convention ?? null,
+    direction,
+    direction_available: directionAvailable,
+    interpretation: directionAvailable
+      ? `${useRecent ? `The most recent reliable sound direction was measured ${Math.round(ageMs)} ms ago; report it as a past observation with its age. ` : ''}${fingerprint ? 'A continuous horizontal estimate interpolated from 12 recorded cross-spectrum sectors is available; angular_uncertainty_deg is a score-width heuristic, not a statistical confidence interval.' : 'A calibrated coarse sound direction is available among the three front templates at the calibration height.'} Positive azimuth is robot-left. Quality is not a correctness probability. Speaker identity and distance are unknown.`
+      : valid
+        ? 'A recent vendor azimuth is available. The angle sign convention is not calibrated, so do not infer left or right.'
+        : 'No recent valid sound-source azimuth is available.',
+  }
+}
+
 export class M1RobotTools {
-  constructor({ dashboard, maxMoveMs = 3_000, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  constructor({ dashboard, speakers = null, expressions = null, textDisplay = null, maxMoveMs = 3_000,
+    delay = ms => new Promise(resolve => setTimeout(resolve, ms)), publishApproachEvent = null,
+    approachLifecycle = null } = {}) {
     if (!dashboard) throw new TypeError('dashboard is required')
     this.dashboard = dashboard
+    this.expressions = expressions
+    this.speakers = speakers
+    this.textDisplay = textDisplay
+    this.approachContext = new ApproachToolContext()
+    this.approachLifecycle = approachLifecycle || new ApproachLifecycle({ dashboard, publishEvent: publishApproachEvent })
     this.maxMoveMs = maxMoveMs
     this.delay = delay
     this.commands = []
@@ -268,6 +403,10 @@ export class M1RobotTools {
     return capabilities
   }
 
+  observeGatewayEvent(event, metadata) { this.approachContext.observe(event, metadata) }
+  resetActionContext() { this.approachContext.clear() }
+  closeApproachObservation() { this.approachLifecycle.close() }
+
   definitions({ includeBackgroundTools = false } = {}) {
     const actionSchema = {
       type: 'object',
@@ -287,7 +426,17 @@ export class M1RobotTools {
       tool('m1_get_motion_status', '查询当前运动命令、急停和运动观测。M1 可处于步态或轮式模式：步态模式下轮速不适用；“遥测未确认”不代表机器人没有移动。'),
       tool('m1_get_vehicle_status', '仅当用户明确询问小车、在车、车轮、里程、电流、故障或充电桩状态时调用。普通前进、后退、横移或转向不要先调用本工具，也不要先调用 m1_get_state；m1_move 自己完成安全预检查。'),
       tool('m1_get_vision_status', '查询 M1 视觉服务、目标检测模型和结果流是否正常。该工具不返回原始图像。'),
-      tool('m1_get_detections', '查询 M1 当前最新的人体、头部、人脸和手部检测结果。只能描述未过期的结果，不要将它当作通用图像理解。'),
+      tool('m1_locate_people', '定位 M1 当前摄像头视野中的人员；检测未运行时会按需启动。返回短时稳定的 track_id、二维画面位置、跟踪状态和运动方向。当前不提供真实距离；结果过期、目标丢失或 tentative 时不得声称人员仍被稳定定位。'),
+      tool('m1_locate_sound', '查询 M1 最近的声源定位结果。该工具只读，不启动追踪也不移动机器人。direction_available=true 时可报告机器人水平 360° 内、以自身正前方为 0°、左正右负的连续方位；该结果由 12 个实测扇区插值得到，并同时返回扇区和估计不确定度。observation_state=recent 时这是最近一次可靠观测，应说明数据年龄，不能称为此刻正在测得。quality_score 不是正确概率，也不代表已识别说话人或距离。valid=false 时没有满足年龄限制的可靠方位；direction_available=false 时角度不可用。', {
+        type: 'object',
+        properties: {
+          max_age_ms: {
+            type: 'integer', minimum: 100, maximum: 10_000, default: 2_000,
+            description: '可接受的定位结果最大年龄，毫秒。',
+          },
+        },
+        additionalProperties: false,
+      }),
       tool('m1_list_actions', '列出当前 Dashboard 已启用的机器人动作和风险、交互方式。'),
       tool('m1_stop', '立即停止 M1 当前普通运动。用户说停下、别动、停止运动时直接调用。', noArguments, 'none'),
       tool('m1_emergency_stop', '触发 M1 紧急停止。用于危险、失控、碰撞风险或用户明确要求急停的情况。', {
@@ -295,13 +444,77 @@ export class M1RobotTools {
         properties: { reason: { type: 'string', maxLength: 200 } },
         additionalProperties: false,
       }),
-      tool('m1_set_volume', '设置 M1 扬声器音量百分比。', {
+      tool('m1_set_volume', '设置 M1 扬声器音量百分比。为避免扬声器回声被误识别为用户语音，安全上限为 35%；更高音量会被拒绝并报告回声风险。', {
         type: 'object',
-        properties: { percent: { type: 'integer', minimum: 0, maximum: 100 } },
+        properties: { percent: { type: 'integer', minimum: 0, maximum: 35 } },
         required: ['percent'],
         additionalProperties: false,
       }),
     ]
+    if (this.textDisplay) definitions.push(tool(
+      'm1_show_text',
+      '用户要求在头部屏幕显示纯文字时立即调用。工具内置中文字体并直接提交屏幕，不创建后台任务。调用成功后保持语音静默，不朗读文件路径、尺寸、字体、颜色、时长或提交状态；失败时简短说明原因。',
+      {
+        type: 'object',
+        properties: {
+          text: { type: 'string', minLength: 1, maxLength: 240 },
+          duration_seconds: { type: 'integer', minimum: 5, maximum: 120, default: 30 },
+          font_size: { type: 'integer', minimum: 16, maximum: 40, default: 30 },
+          text_color: { type: 'string', pattern: '^#[0-9A-Fa-f]{6}$', default: '#FFFFFF' },
+          background_color: { type: 'string', pattern: '^#[0-9A-Fa-f]{6}$', default: '#101820' },
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      'none',
+      1,
+    ))
+    if (this.speakers) {
+      if (!includeBackgroundTools && process.env.M1_ENABLE_ASSOCIATED_APPROACH === '1') definitions.push(tool('m1_approach_person', '后续增强用的多传感器闭环靠近工具；仅在明确启用 M1_ENABLE_ASSOCIATED_APPROACH 时可用。当前实验室 MVP 使用 m1_approach_caller。', {
+        type: 'object', properties: {
+          stop_distance_m: { type: 'number', minimum: 1.2, maximum: 2, default: 1.2,
+            description: '外层目标停止距离，范围 1.2 到 2.0 米；厂商约 1.35 米进入停留，实际到达以测距及停稳为准。' },
+          reason: { type: 'string', maxLength: 200 },
+        }, additionalProperties: false,
+      }, 'auto', 1))
+      definitions.push(
+        tool('m1_bind_speaker_identity', '仅在说话人本人明确自报姓名或指定称呼时调用，例如“我叫小明”“我的名字是小明”“以后叫我小明”“My name is Alex”。display_name 使用其明确给出的姓名；默认对应当前介绍轮次，确知来源轮次时可传 turn_id。工具内部完成严格声纹核对，无需先查询身份。每轮调用一次。普通聊天、第三人姓名、转述、假设和询问姓名使用各自正常交互。bound 才表示姓名与该轮声纹已持久关联；pending 只表示声明已暂存，尚未绑定；conflict/unavailable 表示未完成。按返回状态回答，不启动enroll或要求朗读，后续自动注册沿本轮证据完成关联；绑定保留声纹ID和权限。', {
+          type: 'object',
+          properties: {
+            display_name: { type: 'string', minLength: 1, maxLength: 120, description: '本人在对应轮次明确给出的姓名或称呼。' },
+            turn_id: { type: 'string', minLength: 1, maxLength: 200, description: '可省略，使用当前轮次；指定时必须是这句自我介绍的准确轮次。' },
+          }, required: ['display_name'], additionalProperties: false,
+        }, 'auto', 1),
+        tool('m1_get_speaker', '按具体轮次查询后台声纹身份。身份问题先查本工具；普通聊天不要每轮调用。current 查询当前提问者，previous 查询上一句话（包括上一句话的分数），last_query 仅延续两分钟内的上次身份查询，turn_id 精确指定，search 按 query 原话或 subject=counting 查最近数数轮次。工具内部已限时等待；每轮调用一次，pending/unavailable 时直接说明暂时无法确认，不要轮询。verified 才确认姓名。明确问分数时报告 confidence、threshold，并核对 transcript 和时间；分数是声纹相似度，不是身份正确概率。subsequent_registrations 是该音频后来自动归档的身份，不改变原始识别结果。', {
+          type: 'object',
+          properties: {
+            target: { type: 'string', enum: ['current', 'previous', 'search', 'last_query'], default: 'current' },
+            subject: { type: 'string', enum: ['counting'], description: '查询最近数数那轮；可以定位尚无有效转写的轮次。' },
+            turn_id: { type: 'string', description: '精确轮次 ID，提供后优先于 target。' },
+            query: { type: 'string', description: 'search 时提供要找的历史原话片段；匹配不唯一时工具返回候选。' },
+          },
+          additionalProperties: false,
+        }, 'auto', 1),
+        tool('m1_get_utterance', '查询已记录的语音原话和转写有效性。回答刚才说了什么、数到多少之前先查本工具。search 配 subject=counting 查最近数数；previous 查上一轮；turn_id 精确指定。available 时只按该轮 transcript 回答；unavailable 时说明转写缺失，不能确认内容。', {
+          type: 'object', properties: {
+            target: { type: 'string', enum: ['current', 'previous', 'search', 'last_query'], default: 'previous' },
+            turn_id: { type: 'string' }, query: { type: 'string' },
+            subject: { type: 'string', enum: ['counting'] },
+          }, additionalProperties: false,
+        }, 'auto', 1),
+        tool('m1_manage_speaker', '管理声纹档案。enroll：提供 display_name 即可，系统自动生成 speaker_id；未提供名字或 ID 时先询问姓名并等待。必须等工具返回 active=true 才告诉用户采集已开始，尚不能宣称注册成功；服务收集足够人声后自动完成。参数错误应按工具详情解释并补齐参数，同样参数不要重试。cancel_enrollment 取消采集；list 列出档案；delete 按用户要求删除指定 ID。', {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['enroll', 'cancel_enrollment', 'list', 'delete'] },
+            speaker_id: { type: 'string', minLength: 1, maxLength: 80, description: '注册时可省略，由系统生成；删除时必填。明确重录旧档案时才复用旧 ID。' },
+            display_name: { type: 'string', maxLength: 120, description: '注册新说话人时提供用户给出的姓名，例如豆包。' },
+            role: { type: 'string', maxLength: 40, default: 'guest', description: '例如 owner、family 或 guest' },
+          },
+          required: ['action'],
+          additionalProperties: false,
+        }),
+      )
+    }
     const vehicleActionSchema = {
       type: 'object',
       properties: {
@@ -332,6 +545,16 @@ export class M1RobotTools {
           additionalProperties: false,
         }))
     }
+    if (this.moveDirections.includes('forward')) {
+      definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。本实验室 MVP 假定只有一名用户且用户位于机器人正前方；工具会让机器人向前移动 ${MVP_APPROACH_DURATION_MS} ms 后自动停止。它不执行声源定位、人员识别、避障或精确到达，不要先查询状态，也不要改用开放任务。`, {
+          type: 'object',
+          properties: {
+            reason: { type: 'string', maxLength: 200 },
+          },
+          additionalProperties: false,
+        }))
+    }
     if (includeBackgroundTools) {
       for (const definition of definitions) {
         if (definition.description.startsWith(ACTION_ACK)) {
@@ -349,6 +572,9 @@ export class M1RobotTools {
         additionalProperties: false,
       }))
     }
+    definitions.push(tool('m1_get_approach_status', '查询靠近指定说话人的本机闭环操作。只在 outcome 确认到达时说明已到达；blocked、needs_target、失败或取消均不能当作到达。', {
+      type: 'object', properties: { operation_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
+    }))
     return definitions
   }
 
@@ -357,26 +583,39 @@ export class M1RobotTools {
     const args = event?.arguments && typeof event.arguments === 'object' ? event.arguments : {}
     try {
       let output
-      if (name === 'm1_get_state') output = await this.dashboard.currentState()
+      if (name === 'm1_set_emotion' && this.expressions) output = this.expressions.setEmotion(args)
+      else if (name === 'm1_get_state') output = await this.dashboard.currentState()
       else if (name === 'm1_get_motion_status') output = summarizeMotionStatus(await this.dashboard.motionStatus())
       else if (name === 'm1_get_vehicle_status') output = await this.dashboard.vehicleStatus()
       else if (name === 'm1_get_vision_status') output = summarizeVisionStatus(await this.dashboard.visionStatus())
-      else if (name === 'm1_get_detections') output = summarizeDetections(await this.dashboard.visionDetections())
+      else if (name === 'm1_locate_people') output = await this.#locatePeople()
+      else if (name === 'm1_approach_person') output = await this.#approachPerson(args)
+      else if (name === 'm1_get_approach_status') output = await this.dashboard.approachStatus(args.operation_id)
+      else if (name === 'm1_locate_sound') output = summarizeSoundLocalization(
+        await this.dashboard.soundLocalization(),
+        { maxAgeMs: Math.min(10_000, Math.max(100, Number(args.max_age_ms) || 2_000)) },
+      )
+      else if (name === 'm1_get_speaker' && this.speakers) output = await (this.speakers.querySpeakerWhenReady?.(args) ?? this.speakers.querySpeaker(args))
+      else if (name === 'm1_bind_speaker_identity' && this.speakers) output = await this.speakers.bindSpeakerIdentity(args)
+      else if (name === 'm1_get_utterance' && this.speakers) output = this.speakers.queryUtterance({ target: 'previous', ...args })
+      else if (name === 'm1_manage_speaker' && this.speakers) output = await this.speakers.manage(args)
       else if (name === 'm1_list_actions') output = { commands: this.commands }
       else if (name === 'm1_execute_action') output = await this.#executeAction(args)
       else if (Object.hasOwn(VEHICLE_ACTIONS, name)) output = await this.#executeVehicleAction(name, args)
+      else if (name === 'm1_approach_caller') output = await this.#approachCaller(args)
       else if (name === 'm1_move') output = await this.#move(args)
       else if (name === 'm1_wait_for_motion') output = await this.#waitForMotion(args)
       else if (name === 'm1_stop') output = await this.stopActive('user requested stop')
       else if (name === 'm1_emergency_stop') output = await this.#emergencyStop(args)
       else if (name === 'm1_set_volume') output = await this.#setVolume(args)
+      else if (name === 'm1_show_text' && this.textDisplay) output = await this.textDisplay.show(args)
       else return { status: 'unsupported', error: { code: 'unknown_m1_tool', message: `Unknown M1 tool: ${name}` } }
       return { status: 'completed', output }
     } catch (error) {
       return {
         status: 'failed',
         error: {
-          code: error instanceof DashboardError ? error.code : 'm1_tool_failed',
+          code: error instanceof DashboardError ? error.code : error?.code || 'm1_tool_failed',
           message: error?.message || String(error),
           ...(error?.detail === undefined ? {} : { detail: error.detail }),
         },
@@ -396,6 +635,28 @@ export class M1RobotTools {
       commandId: args.action_id,
       interaction: command?.interaction || 'trigger',
     })
+  }
+
+  async #approachPerson(args) {
+    const context = this.approachContext.take(args)
+    if (!context || !this.speakers?.approachUtterance) return {
+      status: 'needs_target', reason: 'trusted_voice_turn_unavailable', started: false, completion_confirmed: false,
+    }
+    const distance = args.stop_distance_m ?? 1.2
+    if (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 1.2 || distance > 2) {
+      throw new DashboardError('invalid_stop_distance', '停止距离需在 1.2 到 2.0 米之间；实际到达以测距及停稳为准。')
+    }
+    const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
+    if (binding.status !== 'ready') return binding
+    if (!this.approachContext.isCurrent(context)) return {
+      status: 'needs_target', reason: 'voice_turn_superseded', started: false, completion_confirmed: false,
+    }
+    const operation = await this.dashboard.approachPerson({
+      client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
+      reason: String(args.reason || 'voice requested approach to the current speaker').slice(0, 200),
+      stop_distance_m: distance, utterance: binding.utterance,
+    })
+    return this.approachLifecycle.startup(operation)
   }
 
   async #executeVehicleAction(name, args) {
@@ -432,8 +693,25 @@ export class M1RobotTools {
     }
   }
 
+  async #approachCaller(args) {
+    const result = await this.#move({
+      direction: 'forward',
+      duration_ms: MVP_APPROACH_DURATION_MS,
+      reason: args.reason || 'user requested the robot to approach',
+    })
+    return {
+      ...result,
+      behavior: 'approach_caller_mvp',
+      scope: 'single_caller_directly_ahead',
+      localization_used: false,
+      precise_arrival_confirmed: false,
+    }
+  }
+
   async #assertLocomotionAllowed(direction) {
-    const state = await this.dashboard.currentState()
+    const state = typeof this.dashboard.locomotionState === 'function'
+      ? await this.dashboard.locomotionState()
+      : await this.dashboard.currentState()
     if (WHEELED_UNSUPPORTED_DIRECTIONS.has(direction)) {
       const mount = vehicleMountInterlock(state)
       if (!mount.known) {
@@ -542,14 +820,43 @@ export class M1RobotTools {
 
   async #setVolume(args) {
     const percent = Number(args.percent)
-    if (!Number.isInteger(percent) || percent < 0 || percent > 100) {
-      throw new DashboardError('invalid_volume', 'Volume percent must be an integer from 0 to 100')
+    if (!Number.isInteger(percent) || percent < 0) {
+      throw new DashboardError('invalid_volume', '音量必须是 0 到 35 的整数百分比。')
+    }
+    if (percent > 35) {
+      throw new DashboardError(
+        'echo_risk_volume_limit',
+        '请求的音量超过 35%，可能导致回声消除失效并让机器人把自己的声音识别为用户语音。',
+        { detail: { requested_percent: percent, safe_max_percent: 35 } },
+      )
     }
     return this.dashboard.setVolume(percent)
+  }
+
+  async #locatePeople() {
+    const status = await this.dashboard.visionStatus()
+    const processors = Array.isArray(status?.processors) ? status.processors : []
+    const detector = processors.find(item => item?.id === 'object_detection')
+    if (detector?.state !== 'running') await this.dashboard.startVisionDetection()
+
+    let latest = null
+    let lastError = null
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (attempt > 0 || detector?.state !== 'running') await this.delay(200)
+      try {
+        latest = await this.dashboard.visionPeople()
+        if (latest?.available === true && latest?.stale !== true) return summarizePeople(latest)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (latest) return summarizePeople(latest)
+    throw lastError || new DashboardError('vision_result_unavailable', 'No current person location is available')
   }
 }
 
 export {
-  MOVE_IDS, summarizeDetections, summarizeMotionStatus, summarizeOperation, summarizeVisionStatus,
+  MOVE_IDS, MVP_APPROACH_DURATION_MS, summarizeMotionStatus, summarizeOperation, summarizePeople, summarizeSoundLocalization,
+  summarizeVisionStatus,
   vehicleMountInterlock,
 }

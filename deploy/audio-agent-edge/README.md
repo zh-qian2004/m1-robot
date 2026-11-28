@@ -1,6 +1,6 @@
 # M1 Audio Agent 端侧基础设施
 
-> **2026-11-28 与主动靠近 Target 的关系：** Agent 在线只证明语音交互链可运行，不等于“呼叫→正确用户→安全靠近”已验收。主动靠近必须使用唯一 `call_event_id`，经视觉/LiDAR 关联与运动安全门后才可请求移动；当前端到端状态仍为“有问题”。
+> **2026-11-29 主动靠近 MVP：** 当前先实现单人位于机器人正前方时，在 Agent 交互中说“过来/靠近我”即可触发一次有限时长前进。多传感器关联、精确定位、路径规划、安全性和鲁棒性保留为后续增强，不阻塞这版实验室演示。
 
 ## 连续数字串识别（2026-11-13）
 
@@ -140,7 +140,8 @@ Dashboard Agent 状态变为 `cloud`。
 
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
 从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和
-端侧专用配置。每个发布包含 `release-manifest.json`，记录 Git commit、工作区是否
+端侧专用配置，并在打包末尾覆盖本仓库版本化的 M1 `robot-tools.mjs`、
+`dashboard-client.mjs` 和 Agent profile。每个发布包含 `release-manifest.json`，记录 Git commit、工作区是否
 有未提交改动、347 个文件的 SHA-256 和整棵源码树的 SHA-256。同步检查同时比较
 commit、工作区状态和源码树哈希。
 

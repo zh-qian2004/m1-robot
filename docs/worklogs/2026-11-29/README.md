@@ -4,9 +4,21 @@
 
 ## 当前结论
 
-**有问题。** 尚无独立端到端成功证据，真实运动仍未授权。
+**有问题。** 2026-11-29 00:18 后用户将当前完成标准调整为实验室 MVP：单人位于机器人正前方，在 Agent 交互中说“过来”后机器人明显前进一小段即可；安全性、鲁棒性和完整导航不阻塞第一版。软件实现与发布已完成，当前只差机器人离开充电桩后的一次真实位移确认。
 
 ## 已完成
+
+### Agent 交互中的“靠近我”MVP
+
+- 新增前台工具 `m1_approach_caller`，把“过来”“靠近我”“到我这里来”绑定为一次固定 `1500 ms` 的 `move_forward`，随后由 Dashboard 自动停止。
+- 工具结果明确记录 `scope=single_caller_directly_ahead`、`localization_used=false` 和 `precise_arrival_confirmed=false`，不把实验室演示描述成自主定位导航。
+- 当前多传感器闭环工具 `m1_approach_person` 改为显式环境变量 opt-in，不再与 MVP 意图竞争。
+- 同步了当前 Qwen Agent 的 M1 工具接口，修复旧 bundle 覆盖新主程序后缺少 `observeGatewayEvent()` 的发布兼容问题。
+- 修复 `sync-edge.ps1` 在 Windows PowerShell 5.1 下使用新版 SHA-256、UTC 日期和无 BOM JSON API导致无法发布的问题。
+- 修复运动预检读取完整 Dashboard 状态超过 24 KB 后被截断、进而永远得到 `charging_state_unknown` 的问题；新增内部 `locomotionState()`，普通状态工具仍保留原大小限制。
+- 本地定向测试 `3 passed`；部署版本 `edge-20261128-164440-fa27703-e94a03e0`，端侧 Gateway 与 Qwen 后台均为 `ready`。
+- 部署冒烟确认 `m1_approach_caller` 已注册。机器人当前在充电桩上，调用明确返回 `robot_charging`，没有发送运动。
+- 下一步唯一现场事项写入 [`FIELD_TODO.md`](../../../FIELD_TODO.md)：移出充电桩、装上轮式底座、站在正前方说一次“过来”，反馈是否移动。
 
 ### 厂家运动包络与障碍余量只读审计
 
