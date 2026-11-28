@@ -281,6 +281,23 @@ class CameraHeaderBindingTests(unittest.TestCase):
             "max_ms": 14.0,
         })
 
+    def test_status_reports_anchor_offset_candidate_without_authorizing_extrapolation(self):
+        runtime = self.runtime()
+        runtime.sequence_mapping_anchors.update({100: 179, 200: 279, 300: 379})
+        diagnostic = runtime.status()["camera_sequence_mapping_diagnostics"]
+        self.assertTrue(diagnostic["constant_offset_candidate"])
+        self.assertEqual(diagnostic["candidate_offset"], 79)
+        self.assertEqual(diagnostic["offset_candidates"], [79])
+        self.assertTrue(diagnostic["all_adjacent_gaps_match"])
+        self.assertFalse(diagnostic["extrapolation_authorized"])
+        self.assertEqual(len(diagnostic["recent_anchors"]), 3)
+
+        runtime.sequence_mapping_anchors[300] = 380
+        diagnostic = runtime.status()["camera_sequence_mapping_diagnostics"]
+        self.assertFalse(diagnostic["constant_offset_candidate"])
+        self.assertIsNone(diagnostic["candidate_offset"])
+        self.assertEqual(diagnostic["offset_candidates"], [79, 80])
+
     def test_status_reports_deduplicated_exact_binding_latency_distribution(self):
         runtime = self.runtime()
         for internal, camera, latency in ((100, 200, 160.0), (200, 300, 180.0),

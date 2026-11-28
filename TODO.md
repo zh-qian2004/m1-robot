@@ -1,6 +1,6 @@
 # M1 主动靠近用户：工程 TODO
 
-更新于：2026-11-29 00:11（Asia/Shanghai）
+更新于：2026-11-29 00:18（Asia/Shanghai）
 
 ## Target 与完成定义
 
@@ -65,6 +65,8 @@
 - 先只输出“选中了谁、为什么、证据多新”，不移动机器人。
 
 当前进度：已实现并部署稳定 `call_event_id`、只读 `POST /api/approach/resolve` 和显式呼叫绑定的 `POST /api/approach/route-audit`；后者要求 `call_event_id`、讲话绑定和目标锁属于同一轮。旧 GET 只保留最近快照诊断，因没有显式 `call_event_id` 永远不能成为 ready 路线。负向实机 smoke 返回 `needs_target`/`call_event_binding_unverified`，且 `movement_requested=false`、`movement_started=false`。已纠正视觉序号域误绑定：只有厂商日志明确记录的内部计数/相机序号锚点才传递采集时间，其余帧失败关闭；服务重连后的旧结果回放也已消除。Vision Service 现保存最近 100 个精确锚点的延迟统计；本轮只读审计为 `79.0–206.4 ms`、中位数 `92.6 ms`，但尚未冻结为跨重启独立安全上界。当前因非锚点帧尚无已验收的接收延迟上界且 profile 缺失，正向唯一目标尚未通过。
+
+2026-11-29 又对三份轮转厂家日志执行跨 epoch 审计：2578 个锚点覆盖 5 个 epoch，固定偏移曾为 `+34`、`+82`，最新 epoch 内也出现 `+76/+78/+79` 和 2 次相邻间隔不一致。当前尾部虽连续 756 个锚点为 `+79`，仍不能安全推广到非锚点。已增加可复用审计脚本和运行时诊断，明确保持 `extrapolation_authorized=false`。
 
 新增安全门：`ApproachPerception.status()` 明确输出 `deployable`、`motion_allowed` 和二者合取的 `motion_authorized`；`ApproachController.start()` 在任何原生感知准备或 FullPlan 请求之前拒绝 `motion_authorized!=true`。相关方法测试为 `78 passed`（另含 13 个 subtests），实机只读 smoke 保持 `movement_requested=false`、`movement_started=false`。
 
@@ -195,6 +197,7 @@
 - 只读 LiDAR/视觉时序审计与实时负载修复：[`artifacts/approach-timing-audit-20261128T2206Z/report.md`](artifacts/approach-timing-audit-20261128T2206Z/report.md)
 - 外部手机双路音频时序汇总：[`artifacts/audio-pipeline-timing-sessions/20261128T144115.608153Z/report.md`](artifacts/audio-pipeline-timing-sessions/20261128T144115.608153Z/report.md)
 - 厂商人物极坐标只读审计与准备接口竞态修复：[`artifacts/native-target-readonly-audit-20261128T2250Z/report.md`](artifacts/native-target-readonly-audit-20261128T2250Z/report.md)
+- 视觉序列映射跨 epoch 审计：[`artifacts/vision-sequence-mapping-audit-20261129/report.md`](artifacts/vision-sequence-mapping-audit-20261129/report.md)
 - 自有几何路线只读审计：[`docs/architecture/geometric-route-audit.md`](docs/architecture/geometric-route-audit.md)
 - 2026-11-28 工作日志：[`docs/worklogs/2026-11-28/README.md`](docs/worklogs/2026-11-28/README.md)
 

@@ -319,6 +319,7 @@ class VisionRosRuntime:
                                       and not isinstance(value, bool) and math.isfinite(value))
             latest_header = copy.deepcopy(self.camera_headers[-1]) if self.camera_headers else None
             capture_latency_samples = copy.deepcopy(list(self.capture_latency_samples))
+            mapping_anchors = sorted(self.sequence_mapping_anchors.items())
         header_latency = None
         if header_latencies:
             middle = len(header_latencies)//2
@@ -331,6 +332,38 @@ class VisionRosRuntime:
                 "median_ms": median,
                 "max_ms": header_latencies[-1],
             }
+        offsets = [camera-internal for internal, camera in mapping_anchors]
+        gap_pairs = [
+            {
+                "internal_gap": mapping_anchors[index][0]-mapping_anchors[index-1][0],
+                "camera_gap": mapping_anchors[index][1]-mapping_anchors[index-1][1],
+            }
+            for index in range(1, len(mapping_anchors))
+        ]
+        unique_offsets = sorted(set(offsets))
+        constant_offset_candidate = (
+            len(mapping_anchors) >= 3 and len(unique_offsets) == 1
+            and all(item["internal_gap"] > 0
+                    and item["internal_gap"] == item["camera_gap"] for item in gap_pairs)
+        )
+        mapping_diagnostics = {
+            "anchor_count": len(mapping_anchors),
+            "offset_candidates": unique_offsets,
+            "constant_offset_candidate": constant_offset_candidate,
+            "candidate_offset": unique_offsets[0] if constant_offset_candidate else None,
+            "all_adjacent_gaps_match": bool(gap_pairs) and all(
+                item["internal_gap"] > 0 and item["internal_gap"] == item["camera_gap"]
+                for item in gap_pairs
+            ),
+            "recent_anchors": [
+                {"vendor_internal_frame_sequence": internal,
+                 "camera_notify_sequence": camera,
+                 "offset": camera-internal}
+                for internal, camera in mapping_anchors[-20:]
+            ],
+            "extrapolation_authorized": False,
+            "note": "Anchor consistency is diagnostic evidence only; non-anchor capture binding remains disabled.",
+        }
         return {
             "available": self.available,
             "node": self.ros_config.get("node_name", "vision_service"),
@@ -351,6 +384,7 @@ class VisionRosRuntime:
                  ]}
                 if self.sequence_mapping_anchors else None
             ),
+            "camera_sequence_mapping_diagnostics": mapping_diagnostics,
             "camera_sequence_mapping_last_error": self.sequence_mapping_last_error,
             "last_successful_capture_binding": copy.deepcopy(
                 self.last_successful_capture_binding

@@ -29,3 +29,15 @@
 - Dashboard 完整回归：`341 passed, 8 skipped, 31 subtests passed in 23.04s`。
 - 控制器保持 `idle`，左右轮速度均为 0。
 
+### 视觉序列偏移跨 epoch 审计
+
+- Vision Service 新增锚点偏移、相邻间隔和最近锚点诊断，但固定输出 `extrapolation_authorized=false`。
+- 部署 SHA-256：`ros_runtime.py=af27cddc033af48a05d6238a441fbdeaacbb8e8c302cc9b4e1662f77adeaf9b5`；Vision PID `16684`。
+- 当前运行时尾部 18 个锚点均为 `+79`，相邻间隔一致；没有因此启用外推。
+- 新增可复用 `audit-sequence-mapping.py`，跨三份轮转日志解析 2578 个锚点和 5 个 epoch。
+- 审计发现偏移跨 epoch 为 `+34/+82/+76/+78/+79`，部分重置阶段出现数百个不同偏移；最新 epoch 也有 2 次间隔不一致。
+- 结论：继续只接受厂家精确锚点，保留 `vision_capture_timing_unverified`。
+- Vision Service 回归：`37 passed`。
+
+证据：[视觉序列映射跨 epoch 审计](../../../artifacts/vision-sequence-mapping-audit-20261129/report.md)
+
