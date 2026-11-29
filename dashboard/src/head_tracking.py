@@ -21,13 +21,14 @@ class HeadTrackingController:
     def __init__(self, transport, observe, localization, *, preference_path=None,
                  playback_url="http://127.0.0.1:8091/api/audio/status",
                  playback_reader=None, visual_target=None, interval=0.25, release_delay=0.8,
-                 head_move=None, search_vision=None, search_pitch=0., search_feedback_pitch=None,
+                 head_move=None, search_vision=None, visual_aim=None, search_pitch=0., search_feedback_pitch=None,
                  search_feedback_pitch_tolerance_deg=.5, clock=None, sleep=None):
         self.transport = transport
         self.observe = observe
         self.localization = localization
         self.visual_target = visual_target or (lambda: {})
         self.head_move, self.search_vision = head_move, search_vision
+        self.visual_aim = visual_aim
         self.search_pitch = search_pitch
         if search_feedback_pitch is not None and not finite(search_feedback_pitch):
             raise ValueError("expected head feedback pitch must be finite")
@@ -172,11 +173,13 @@ class HeadTrackingController:
             visual_playback_checked = float('-inf')
             visual_probes = {}
             post_stop_correction = None
+            visual_centering = None
 
             def save_result(result, owned):
                 result["timings"] = {**timings, "total_ms":result["elapsed_ms"]}
                 result["visual_checks"] = {name:probe.diagnostics() for name,probe in visual_probes.items()}
                 result["post_stop_correction"] = post_stop_correction
+                result["visual_centering"] = visual_centering
                 with self.lock:
                     self.last_search = copy.deepcopy(result)
                 if owned:
@@ -218,6 +221,186 @@ class HeadTrackingController:
                 if self.transport.snapshot().get("full_tracking_active"):
                     raise RuntimeError("Vendor Full tracking owns head control")
 
+            def calibrated_aim(evidence):
+                value = self.visual_aim(evidence)
+                if not isinstance(value, dict) or value.get("available") is not True:
+                    reason = value.get("reason") if isinstance(value, dict) else "invalid_callback_result"
+                    raise RuntimeError(f"Visual centering unavailable: {reason}")
+                if any(value.get(key) != evidence.get(key) for key in ("track_id", "tracking_epoch")):
+                    raise RuntimeError("Visual centering target identity mismatch")
+                if (not all(finite(value.get(key)) for key in
+                            ("bearing_deg", "target_yaw_deg", "unclamped_yaw_deg", "tolerance_deg"))
+                        or not -38 <= value["target_yaw_deg"] <= 38
+                        or not 0 < value["tolerance_deg"] <= 5
+                        or not 0 < value.get("direction_consistency_tolerance_deg", value["tolerance_deg"]) <= 15
+                        or not value.get("profile_id") or not value.get("profile_fingerprint")
+                        or value.get("within_tolerance") != (abs(value["bearing_deg"]) <= value["tolerance_deg"])):
+                    raise RuntimeError("Visual centering calibration result invalid")
+                return value
+
+            def center_visual(evidence, *, aim=None, after_stop=None):
+                """One calibrated head request, then a fresh frame of the same person.
+
+                The concurrent path computes its aim before native Stop changes
+                the pose. Recovery and yaw centering are a single command. No
+                second scan, second command or new person may repair a failure.
+                """
+                nonlocal visual_centering, post_stop_correction
+                began = clock()
+                end = min(deadline, began+5.)
+                visual_centering = {"attempted":False, "commanded":False, "confirmed":False,
+                    "initial_evidence":copy.deepcopy(evidence), "original_bearing_deg":None,
+                    "final_bearing_deg":None, "command":None}
+                try:
+                    visual_quiet(force=True)
+                    if not idle(self.transport.snapshot()):
+                        raise RuntimeError("HeadOnly ownership changed before visual centering")
+                    aim = aim if aim is not None else calibrated_aim(evidence)
+                    visual_centering.update(original_bearing_deg=aim["bearing_deg"],
+                        target_yaw_deg=aim["target_yaw_deg"], unclamped_yaw_deg=aim["unclamped_yaw_deg"],
+                        clamped=aim.get("clamped"), tolerance_deg=aim["tolerance_deg"],
+                        profile_id=aim["profile_id"], profile_fingerprint=aim["profile_fingerprint"])
+                    pose = self.observe()
+                    if after_stop is not None:
+                        # An ACK precedes the native pitch reset on this firmware.
+                        # Observe fresh stable feedback before any correction.
+                        stable_since = stable_pose = None
+                        while clock() < end:
+                            visual_quiet()
+                            if not idle(self.transport.snapshot()):
+                                raise RuntimeError("HeadOnly ownership changed during visual centering")
+                            pose, now = self.observe(), clock()
+                            actual = (pose.get("head_yaw"), pose.get("head_pitch"))
+                            age = (pose.get("ages") or {}).get("head")
+                            if not (finite(age) and 0 <= age <= .5 and now-age > after_stop
+                                    and all(finite(value) for value in actual)):
+                                stable_since = stable_pose = None
+                            elif stable_pose is None or max(abs(a-b) for a,b in zip(actual,stable_pose)) > 1:
+                                stable_since, stable_pose = now, actual
+                            elif now-stable_since >= .25:
+                                break
+                            sleep(min(.05, max(0., end-clock())))
+                        else:
+                            raise RuntimeError("Visual centering head did not settle after stopping")
+                    restore = (not finite(pose.get("head_pitch"))
+                        or abs(pose["head_pitch"]-self.search_feedback_pitch) > self.search_feedback_pitch_tolerance_deg
+                        or not finite(pose.get("head_yaw"))
+                        or abs(pose["head_yaw"]-evidence["head_yaw_deg"]) > 1)
+                    need_move = not aim["within_tolerance"] or restore
+                    if after_stop is not None:
+                        post_stop_correction = {"attempted":False, "confirmed":False,
+                            "reason":"native_stop_changed_head_pose" if restore else "visual_centering",
+                            "target_yaw_deg":aim["target_yaw_deg"], "target_pitch_deg":self.search_pitch,
+                            "head_before":{"yaw":pose.get("head_yaw"),"pitch":pose.get("head_pitch")}}
+                    if need_move:
+                        if not self.head_move:
+                            raise RuntimeError("Visual centering head command unavailable")
+                        visual_quiet(force=True)
+                        if not idle(self.transport.snapshot()):
+                            raise RuntimeError("HeadOnly ownership changed before visual centering command")
+                        if clock()+.5 >= end:
+                            raise RuntimeError("Visual centering budget exhausted")
+                        visual_centering.update(attempted=True, sent_mono=clock())
+                        receipt = self.head_move(yaw=aim["target_yaw_deg"], pitch=self.search_pitch,
+                            timeout=min(2., end-clock()-.5), cancelled=cancelled)
+                        visual_centering.update(commanded=bool(isinstance(receipt,dict)
+                            and receipt.get("submitted") is True), command=copy.deepcopy(receipt))
+                        if not visual_centering["commanded"]:
+                            raise RuntimeError("Visual centering head publication unconfirmed")
+                        if post_stop_correction is not None:
+                            post_stop_correction.update(attempted=True, sent_mono=visual_centering["sent_mono"])
+                    if not need_move and after_stop is None:
+                        final, final_aim = evidence, aim
+                    else:
+                        probe = visual_probe(clock(), "centering")
+                        if probe is None:
+                            raise RuntimeError("Visual centering observation unavailable")
+                        final = None
+                        while clock() < end:
+                            visual_quiet()
+                            if not idle(self.transport.snapshot()):
+                                raise RuntimeError("HeadOnly ownership changed during visual centering")
+                            candidate = probe.poll()
+                            if candidate:
+                                if candidate.get("tracking_epoch") != evidence.get("tracking_epoch"):
+                                    raise RuntimeError("Visual centering target identity changed")
+                                if (need_move and abs(candidate["head_yaw_deg"]-aim["target_yaw_deg"]) > 3):
+                                    # Publication is not physical completion. A
+                                    # servo may remain briefly at its old pose
+                                    # before travel starts; keep the same budget.
+                                    sleep(min(.05, max(0., end-clock())))
+                                    continue
+                                final_aim = calibrated_aim(candidate)
+                                if any(final_aim[key] != aim[key] for key in ("profile_id","profile_fingerprint")):
+                                    raise RuntimeError("Visual centering calibration changed")
+                                direction_error = abs((final_aim["unclamped_yaw_deg"]
+                                    - aim["unclamped_yaw_deg"] + 180) % 360 - 180)
+                                direction_tolerance = aim.get("direction_consistency_tolerance_deg",
+                                                              aim["tolerance_deg"])
+                                limited = (aim.get("clamped") is True and final_aim.get("clamped") is True
+                                    and final_aim["target_yaw_deg"] == aim["target_yaw_deg"]
+                                    and final_aim["bearing_deg"] * aim["bearing_deg"] > 0
+                                    and direction_error <= direction_tolerance)
+                                if not final_aim["within_tolerance"] and not limited:
+                                    raise RuntimeError("Visual centering residual exceeds tolerance")
+                                if candidate.get("track_id") != evidence.get("track_id"):
+                                    # The detector may assign a new short-lived
+                                    # track when a large controlled camera turn
+                                    # moves the person across the image. In the
+                                    # single-person V2 scope, accept exactly one
+                                    # transition only when the calibrated base
+                                    # direction before/after the owned command
+                                    # remains the same.
+                                    horizontal_command_deg = abs((aim["target_yaw_deg"]
+                                        - evidence["head_yaw_deg"] + 180) % 360 - 180)
+                                    if (not need_move or not visual_centering["commanded"]
+                                            or horizontal_command_deg <= aim["tolerance_deg"]
+                                            or direction_error > direction_tolerance):
+                                        raise RuntimeError("Visual centering target identity changed")
+                                    visual_centering["identity_transition"] = {
+                                        "confirmed": True,
+                                        "basis": "controlled_single_person_direction_consistency",
+                                        "tracking_epoch": evidence["tracking_epoch"],
+                                        "from_track_id": evidence["track_id"],
+                                        "to_track_id": candidate["track_id"],
+                                        "direction_error_deg": direction_error,
+                                        "horizontal_command_deg": horizontal_command_deg,
+                                        "tolerance_deg": direction_tolerance,
+                                    }
+                                final = candidate
+                                break
+                            sleep(min(.05, max(0., end-clock())))
+                        if final is None:
+                            raise RuntimeError("Visual centering fresh same-person frame unavailable")
+                    visual_quiet(force=True)
+                    last_pose = self.observe()
+                    last_age = (last_pose.get("ages") or {}).get("head")
+                    if (clock() >= deadline or not idle(self.transport.snapshot())
+                            or clock()-final["received_monotonic"] > .75
+                            or not finite(last_age) or not 0 <= last_age <= .5
+                            or not all(finite(last_pose.get(key)) for key in ("head_yaw","head_pitch"))
+                            or abs(last_pose["head_yaw"]-final["head_yaw_deg"]) > 1
+                            or abs(last_pose["head_pitch"]-final["head_pitch_deg"]) > 1):
+                        raise RuntimeError("Visual centering final observation invalid")
+                    visual_centering.update(confirmed=True, final_bearing_deg=final_aim["bearing_deg"],
+                        final_unclamped_yaw_deg=final_aim["unclamped_yaw_deg"],
+                        limited_by_head_range=not final_aim["within_tolerance"],
+                        direction_consistency_error_deg=direction_error if need_move else 0.,
+                        direction_consistency_tolerance_deg=(aim.get(
+                            "direction_consistency_tolerance_deg", aim["tolerance_deg"])),
+                        final_evidence=copy.deepcopy(final))
+                    if post_stop_correction is not None:
+                        post_stop_correction.update(confirmed=True,
+                            head_after={"yaw":final["head_yaw_deg"],"pitch":final["head_pitch_deg"]})
+                    return final
+                except Exception as error:
+                    visual_centering["error"] = str(error)
+                    raise
+                finally:
+                    visual_centering["elapsed_ms"] = round((clock()-began)*1000,1)
+                    if post_stop_correction is not None:
+                        post_stop_correction["elapsed_ms"] = visual_centering["elapsed_ms"]
+
             guard()
 
             initial_status = self.transport.snapshot()
@@ -258,19 +441,32 @@ class HeadTrackingController:
                 status = self.transport.snapshot()
             if (current_person and idle(status) and current_probe._pose_matches(current_person)
                     and clock()-current_person["received_monotonic"] <= .75):
+                current_error = None
+                if self.visual_aim is not None:
+                    try:
+                        current_person = center_visual(current_person)
+                    except Exception as error:
+                        current_error = error
                 after = self.observe()
-                return save_result({
-                    "completed":True, "person_observed":True, "reason":"person_observed",
+                result = save_result({
+                    "completed":current_error is None, "person_observed":current_error is None,
+                    "reason": "cancelled" if isinstance(current_error,HeadSearchCancelled) else
+                              str(current_error) if current_error else "person_observed",
                     "feedback":status.get("feedback"), "vendor_person_observed":False,
                     "vendor_started":False, "pitch_correction_required":False,
                     "expected_feedback_pitch_deg":self.search_feedback_pitch,
                     "feedback_pitch_tolerance_deg":self.search_feedback_pitch_tolerance_deg,
-                    "evidence_source":"current_view_visual", "visual_evidence":current_person,
+                    "evidence_source":"calibrated_visual_centering" if visual_centering and
+                                      visual_centering["commanded"] else "current_view_visual",
+                    "visual_evidence":current_person if current_error is None else None,
                     "sweep":None, "borrowed_session":False, "stop_confirmed":True, "stop_error":None,
                     "head_before":{"yaw":before.get("head_yaw"),"pitch":before.get("head_pitch")},
                     "head_after":{"yaw":after.get("head_yaw"),"pitch":after.get("head_pitch")},
                     "started_mono":started, "completed_mono":clock(),
                     "elapsed_ms":round((clock()-started)*1000,1), "observed_at":time.time()},True)
+                if current_error:
+                    raise current_error
+                return result
             if status.get("full_tracking_active"):
                 raise RuntimeError("Vendor Full tracking owns head control")
             if status.get("last_error"):
@@ -285,6 +481,7 @@ class HeadTrackingController:
             goal_id = status.get("goal_id")
             sweep = None
             visual_candidate = visual_evidence = None
+            candidate_aim = None
             vendor_started = False
             vendor_started_at = clock()
             concurrent_probe = None
@@ -307,12 +504,17 @@ class HeadTrackingController:
                     if (not status.get("active") and not status.get("pending_start")
                             and not status.get("owns_session")):
                         raise RuntimeError("Vendor HeadOnly session ended during search")
-                    if observed_feedback == 5 and (status.get("feedback_age_ms") or 0) <= 1000:
+                    if (self.visual_aim is None and observed_feedback == 5
+                            and (status.get("feedback_age_ms") or 0) <= 1000):
                         found = True
                         break
                     visual_candidate = concurrent_probe.poll() if concurrent_probe else None
                     if visual_candidate:
                         visual_quiet(force=True)
+                        if self.visual_aim is not None:
+                            # Stop may move the head; calculate from the actual
+                            # candidate pose while that pose is still current.
+                            candidate_aim = calibrated_aim(visual_candidate)
                         break
                     sleep(min(.1, max(0., vendor_deadline-clock())))
             except Exception as error:
@@ -332,7 +534,16 @@ class HeadTrackingController:
                         stop_error = str(error)
 
             timings["vendor_ms"] = round((clock()-vendor_started_at)*1000,1)
-            if visual_candidate and not search_error and not stop_error:
+            if visual_candidate and not search_error and not stop_error and self.visual_aim is not None:
+                recheck_started = clock()
+                try:
+                    visual_evidence = center_visual(visual_candidate, aim=candidate_aim,
+                                                    after_stop=recheck_started)
+                    found = True
+                except Exception as error:
+                    found, search_error = False, error
+                timings["post_stop_visual_ms"] = round((clock()-recheck_started)*1000,1)
+            if visual_candidate and not search_error and not stop_error and self.visual_aim is None:
                 recheck_started = clock()
                 recheck_deadline = min(deadline, recheck_started+1.5)
                 stopped_probe = visual_probe(recheck_started,"post_stop")
@@ -402,10 +613,11 @@ class HeadTrackingController:
                     post_stop_correction["elapsed_ms"] = round((clock()-correction_started)*1000,1)
                 timings["post_stop_visual_ms"] = round((clock()-recheck_started)*1000,1)
 
-            vendor_person_observed = found and visual_evidence is None
+            vendor_person_observed = (observed_feedback == 5 if self.visual_aim is not None else
+                                      found and visual_evidence is None)
             after_vendor = self.observe()
             actual_pitch = after_vendor.get("head_pitch")
-            pitch_correction = found and self.search_feedback_pitch is not None and (
+            pitch_correction = (found or self.visual_aim is not None and observed_feedback == 5) and self.search_feedback_pitch is not None and (
                 not finite(actual_pitch) or abs(actual_pitch-self.search_feedback_pitch)
                 > self.search_feedback_pitch_tolerance_deg)
             if pitch_correction:
@@ -413,8 +625,11 @@ class HeadTrackingController:
                 # arrival at this project's calibrated camera pitch.
                 if visual_evidence is not None:
                     search_error = RuntimeError("Head pose changed after visual recheck")
-                    post_stop_correction["confirmed"] = False
-                    post_stop_correction["error"] = str(search_error)
+                    if post_stop_correction is not None:
+                        post_stop_correction["confirmed"] = False
+                        post_stop_correction["error"] = str(search_error)
+                    if visual_centering is not None:
+                        visual_centering.update(confirmed=False, error=str(search_error))
                 found = False
                 visual_evidence = None
             if not search_error and not stop_error and not found and owned_here and self.head_move and self.search_vision:
@@ -442,10 +657,14 @@ class HeadTrackingController:
                 try:
                     sweep_started = clock()
                     sweep = sweep_runner.run(deadline, cancelled,
-                        initial_yaw=after_vendor.get("head_yaw") if pitch_correction else None)
+                        initial_yaw=after_vendor.get("head_yaw") if pitch_correction or
+                            self.visual_aim is not None and observed_feedback == 5 else None)
                     found = sweep["person_observed"]
+                    if found and self.visual_aim is not None:
+                        visual_evidence = center_visual(sweep["visual_evidence"])
                 except Exception as error:
                     sweep = getattr(sweep_runner, 'result', None)
+                    found = False
                     search_error = error
                 finally:
                     timings["sweep_ms"] = round((clock()-sweep_started)*1000,1)
@@ -463,8 +682,11 @@ class HeadTrackingController:
                 "pitch_correction_required": pitch_correction,
                 "expected_feedback_pitch_deg": self.search_feedback_pitch,
                 "feedback_pitch_tolerance_deg": self.search_feedback_pitch_tolerance_deg,
-                "evidence_source": "vendor_concurrent_visual" if visual_evidence and found else
-                                   "bounded_head_sweep" if sweep and found else "vendor_headonly",
+                "evidence_source": "calibrated_visual_centering" if visual_centering and
+                                   visual_centering["commanded"] else
+                                   "bounded_head_sweep" if sweep and found else
+                                   "vendor_concurrent_visual" if visual_evidence and found else
+                                   "vendor_headonly",
                 "visual_evidence": visual_evidence if found else None,
                 "vendor_started": vendor_started,
                 "sweep": sweep,

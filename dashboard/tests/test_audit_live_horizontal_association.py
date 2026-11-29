@@ -75,10 +75,46 @@ class ProductionGeometryAuditTest(unittest.TestCase):
         self.sources = ExternalSources(self.bridge)
         self.calls, self.token = [], None
         self.fault = None
+        self.provider = MODULE.ApproachPerception(None,None,None,None,config={**self.config,"profile":self.profile})
+        self.records, self.next_frame = [], 100.
+        self.snapshot_count = 0
+
+    def produce_records(self):
+        """Synthetic continuously sampled production history, not extra HTTP head feedback."""
+        current = self.clock()
+        while self.next_frame <= current:
+            self.clock.value = self.next_frame
+            self.next_frame = round(self.next_frame+.05,9)
+            if self.fault == "pre_enable_only" and self.snapshot_count > 0:
+                continue
+            if self.fault == "producer_stopped" and self.clock() > 100.8:
+                continue
+            self.sources.frame()
+            if self.fault=="target_changed" and self.sources.sequence > 15:
+                self.sources.vision["result"]["tracks"][0]["track_id"] = 9
+            if self.fault=="epoch_changed" and self.sources.sequence > 15:
+                self.sources.vision["result"]["tracking_epoch"] = "new-epoch"
+                self.sources.vision["result"]["tracks"][0]["tracking_epoch"] = "new-epoch"
+            if self.fault=="polar_mismatch": self.sources.native["raw"]["angle"] += 60.
+            if self.fault=="late_polar_loss" and self.sources.sequence > 15: self.sources.native["valid"] = False
+            if self.fault=="head_pitch": self.sources.sensors["head"]["pitch_deg"] = 0.
+            if self.fault=="stale_scan": self.sources.sensors["scan"]["received_mono"] -= 5.
+            if self.fault=="stale_vision": self.sources.vision["result"]["received_monotonic"] -= 1.
+            if self.fault=="two_people": self.sources.vision["result"]["tracks"] *= 2
+            if self.fault=="sparse_head" and self.records and self.sources.sequence % 8:
+                self.sources.sensors["head"] = copy.deepcopy(self.records[-1]["sensors"]["head"])
+            if self.fault=="frame_restart" and self.sources.sequence > 15:
+                self.sources.vision["result"]["source_frame_sequence"] -= 15
+            self.records.append({"collected_mono":self.clock(),"errors":{},
+                "vision":self.provider._metadata_only("vision",self.sources.vision),
+                "sensors":self.provider._metadata_only("sensors",self.sources.sensors),
+                "native":self.provider._metadata_only("native",self.sources.native)})
+        self.clock.value = current
 
     def request(self, path, payload=None, timeout=3):
         self.calls.append((path,copy.deepcopy(payload)))
         self.clock.value += .035
+        self.produce_records()
         if path == "/api/approach/preflight":
             active = self.fault == "foreign_fullplan"
             return {"controller":{"active":False}, "perception":{"profile_id":self.profile["profile_id"]},
@@ -96,45 +132,25 @@ class ProductionGeometryAuditTest(unittest.TestCase):
                 self.token = None
             return {"preparation_id":self.token,"preparation_owned":bool(self.token),
                 "preparation":{"ready":True,"pending":False,"borrowed":self.fault=="borrowed"}}
-        if path != "/api/approach/calibration/sample":
+        if path != MODULE.OBSERVATIONS_PATH:
             raise AssertionError("Unexpected endpoint: "+path)
         if self.fault == "sample_error":
             raise RuntimeError("sample connection interrupted")
-        self.sources.frame()
-        if self.fault=="target_changed" and self.sources.sequence > 4:
-            self.sources.vision["result"]["tracks"][0]["track_id"] = 9
-        if self.fault=="epoch_changed" and self.sources.sequence > 4:
-            self.sources.vision["result"]["tracking_epoch"] = "new-epoch"
-            self.sources.vision["result"]["tracks"][0]["tracking_epoch"] = "new-epoch"
-        if self.fault=="polar_mismatch": self.sources.native["raw"]["angle"] += 60.
-        if self.fault=="late_polar_loss" and self.sources.sequence > 4: self.sources.native["valid"] = False
-        if self.fault=="head_pitch": self.sources.sensors["head"]["pitch_deg"] = 0.
-        if self.fault=="stale_scan": self.sources.sensors["scan"]["received_mono"] -= 5.
-        if self.fault=="two_people": self.sources.vision["result"]["tracks"] *= 2
-        return {"server_mono":self.clock(),"vision":copy.deepcopy(self.sources.vision),
-            "sensors":copy.deepcopy(self.sources.sensors),"native_target":copy.deepcopy(self.sources.native),
-            "sound":{"fake_secret":"must not be retained"},"image":"must not be retained"}
+        self.snapshot_count += 1
+        rows = copy.deepcopy([row for row in self.records if self.clock()-2 <= row["collected_mono"] <= self.clock()])
+        value = {"schema":"m1-perception-observations/v1","server_mono":self.clock(),
+            "profile_id":self.profile["profile_id"],"profile_fingerprint":self.provider.profile_fingerprint,
+            "records":rows,"sound":{"fake_secret":"must not be retained"},"image":"must not be retained"}
+        if self.fault=="invalid_schema": value["schema"]="unknown/v1"
+        if self.fault=="profile_changed": value["profile_fingerprint"]="other-profile"
+        if self.fault=="future_record": rows[-1]["collected_mono"]=self.clock()+.1
+        if self.fault=="reordered_records": rows.reverse()
+        if self.fault=="clock_restart" and self.snapshot_count>2: value["server_mono"]=100.
+        return value
 
     def run_audit(self, **kwargs):
-        test = self
-        class FakeMonitor:
-            errors=[]
-            def __init__(self,request): self.started=test.clock(); self.samples=[]
-            def start(self): pass
-            def stop(self): pass
-            def snapshot(self):
-                if test.fault=="sparse_head": return []
-                # Model real high-rate topic feedback independently of the
-                # slower joint snapshot transport. This is synthetic input.
-                while self.started < test.clock():
-                    self.started += .05
-                    self.samples.append({"sequence":10000+len(self.samples),"received_mono":self.started,
-                        "yaw_deg":test.bridge.bearing+test.profile["transforms"]["head_reference"]["yaw_deg"],
-                        "pitch_deg":0. if test.fault=="head_pitch" else test.profile["transforms"]["head_reference"]["pitch_deg"]})
-                return copy.deepcopy(self.samples)
         return MODULE.production_audit("http://not-called",self.profile,self.config,
             request=self.request,clock=self.clock,sleep=lambda n:setattr(self.clock,"value",self.clock()+n),
-            head_monitor_factory=FakeMonitor,
             **kwargs)
 
     def test_default_plan_does_not_call_robot(self):
@@ -156,13 +172,19 @@ class ProductionGeometryAuditTest(unittest.TestCase):
                 self.assertTrue(result["cleanup_confirmed"])
                 self.assertNotIn("lock_context",json.dumps(result))
                 self.assertNotIn("must not be retained",json.dumps(result))
+                self.assertFalse(hasattr(MODULE,"HeadMonitor"))
+                self.assertNotIn("/api/approach/calibration/sample",[path for path,_ in self.calls])
+                self.assertNotIn("/api/approach/sensors",[path for path,_ in self.calls])
+                self.assertTrue(all(row["collected_mono"] > result["post_preparation_anchor_mono"]
+                                    for row in result["samples"]))
+                self.assertLess(result["samples"][-1]["collected_mono"],last["evaluated_robot_mono"])
                 writes=[row for row in self.calls if row[1] is not None]
                 self.assertEqual(writes,[("/api/approach/calibration/preparation",{"enabled":True}),
                     ("/api/approach/calibration/preparation",{"enabled":False,"preparation_id":"our-token"})])
 
     def test_changed_identity_or_invalid_geometry_cannot_pass(self):
         for fault in ("target_changed","epoch_changed","polar_mismatch","late_polar_loss",
-                      "head_pitch","stale_scan","two_people","sparse_head"):
+                      "head_pitch","stale_scan","stale_vision","two_people","sparse_head"):
             with self.subTest(fault=fault):
                 self.setUp(); self.fault=fault
                 result=self.run_audit(execute=True,seconds=2.)
@@ -188,7 +210,7 @@ class ProductionGeometryAuditTest(unittest.TestCase):
     def test_final_normal_response_can_finish_after_sampling_deadline(self):
         original = self.request
         def ordinary_latency(path,payload=None,timeout=3):
-            if path == "/api/approach/calibration/sample":
+            if path == MODULE.OBSERVATIONS_PATH:
                 latency = .15
                 if timeout < latency:
                     self.clock.value += timeout
@@ -202,6 +224,36 @@ class ProductionGeometryAuditTest(unittest.TestCase):
         self.assertGreater(result["sampling_elapsed_seconds"],2.)
         self.assertLessEqual(result["sampling_elapsed_seconds"],2.15)
         self.assertGreater(result["elapsed_seconds"],result["sampling_elapsed_seconds"])
+        self.assertTrue(result["cleanup_confirmed"])
+
+    def test_invalid_cache_contract_rejected_and_own_preparation_released(self):
+        for fault in ("invalid_schema","profile_changed","future_record","reordered_records",
+                      "clock_restart","frame_restart"):
+            with self.subTest(fault=fault):
+                self.setUp(); self.fault=fault
+                result=self.run_audit(execute=True,seconds=2.)
+                self.assertFalse(result["passed"])
+                self.assertIn("error",result)
+                self.assertTrue(result["cleanup_confirmed"])
+                self.assertIsNone(self.token)
+
+    def test_pre_enable_records_are_not_used_as_fresh_prepared_polar(self):
+        self.fault="pre_enable_only"
+        result=self.run_audit(execute=True,seconds=1.)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["samples"],[])
+        self.assertTrue(result["observations"])
+        self.assertTrue(all(row["reason"]=="no_post_preparation_records" for row in result["observations"]))
+        self.assertTrue(result["cleanup_confirmed"])
+
+    def test_stopped_producer_is_evaluated_at_server_time_without_restamping(self):
+        self.fault="producer_stopped"
+        result=self.run_audit(execute=True,seconds=2.)
+        self.assertGreater(result["matching_observations"],0)
+        self.assertFalse(result["passed"])
+        self.assertIn("vision_stale",result["observations"][-1]["blocking_reasons"])
+        self.assertGreater(result["observations"][-1]["evaluated_robot_mono"]-
+                           result["samples"][-1]["collected_mono"],1.)
         self.assertTrue(result["cleanup_confirmed"])
 
     def test_lost_enable_reply_cannot_claim_cleanup_or_guess_owner(self):

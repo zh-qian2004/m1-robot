@@ -133,7 +133,9 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 replay = bridge.report()["search_replays"][0]
                 search = replay["result"]
                 correction = search["post_stop_correction"]
-                self.assertEqual(search["evidence_source"], "vendor_concurrent_visual")
+                self.assertEqual(search["evidence_source"], "calibrated_visual_centering")
+                self.assertTrue(search["visual_centering"]["commanded"])
+                self.assertTrue(search["visual_centering"]["confirmed"])
                 self.assertEqual(search["feedback"], 6)
                 self.assertTrue(correction["attempted"] and correction["confirmed"])
                 self.assertEqual(correction["head_before"]["pitch"], -4.21)
@@ -165,7 +167,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 "discontinuity":False, "timing_source":"ros_arrival_rechunked",
                 "audio_rechunk_uncertainty_ms":20.}})
         self.assertEqual(status, 409, result)
-        self.assertIn("target changed after stopping", result["error"]["message"])
+        self.assertIn("Visual centering target identity changed", result["error"]["message"])
         self.assertFalse(bridge.head.controller.last_search["completed"])
         self.assertEqual([row["action"] for row in bridge.head.calls],
                          ["HeadOnly.start", "HeadOnly.stop", "head_move"])

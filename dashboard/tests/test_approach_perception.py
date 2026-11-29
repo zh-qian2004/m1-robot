@@ -566,7 +566,8 @@ class ApproachPerceptionTest(unittest.TestCase):
         provider,source,_=self.build()
         source.set_frame(9.5)
         provider.poll_once()
-        self.assertEqual(source.sensor_snapshot_options, {"include_histories": False})
+        self.assertEqual(source.sensor_snapshot_options, {"include_histories": False,
+            "include_geometry_history": True, "include_transforms": False})
 
     def test_recent_observation_with_original_window_is_used_once_and_reports_history_state(self):
         provider,source,_=self.build()

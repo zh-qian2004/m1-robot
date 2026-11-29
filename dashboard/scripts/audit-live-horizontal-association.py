@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read-only live audit of a saved horizontal-bearing component and fresh LiDAR.
 
-The endpoint used is the joint calibration snapshot.  The script does not start
-recording and does not call any head/base action.  Candidate LiDAR clusters are
-diagnostic only and never become a verified range association automatically.
+Production mode consumes cached perception metadata, preserving its timestamps.
+Legacy component mode uses the joint calibration snapshot. Neither mode starts
+recording or calls head/base actions; diagnostic geometry never grants a lock.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import math
 from pathlib import Path
 import statistics
 import sys
-import threading
 import time
 import urllib.request
 
@@ -168,11 +167,11 @@ def _api(base_url, path, payload=None, timeout=3):
         return json.load(response)
 
 
-def _idle(preflight, head, preparation_id=None):
+def _idle(preflight, head, preparation_id=None, *, allow_charging_metadata_only=False):
     """Inspect ownership and physical state; never cancel somebody else's work."""
     robot = (preflight.get("motion") or {}).get("robot") or {}
-    if (robot.get("is_on_car") != 1 or robot.get("is_on_charger") != 0
-            or robot.get("is_charging") not in (False, 0)
+    charging = (robot.get("is_on_charger") != 0 or robot.get("is_charging") not in (False, 0))
+    if (robot.get("is_on_car") != 1 or charging and not allow_charging_metadata_only
             or any(robot.get(k) != 0 for k in ("left_wheel_speed", "right_wheel_speed"))):
         raise ValueError("robot_must_be_mounted_off_charger_and_stopped")
     if (preflight.get("controller", {}).get("active") is not False
@@ -191,48 +190,77 @@ def _idle(preflight, head, preparation_id=None):
                                     "left_wheel_speed", "right_wheel_speed")}
 
 
-class HeadMonitor:
-    """Read current head feedback independently of slower joint snapshots."""
-    def __init__(self, request):
-        self.request, self.samples, self.errors = request, [], []
-        self.done, self.lock = threading.Event(), threading.Lock()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self):
-        self.thread.start()
-
-    def _run(self):
-        while not self.done.is_set():
-            try:
-                value = self.request("/api/approach/sensors", timeout=.7)
-                head = (value.get("sensors") or {}).get("head") or {}
-                item = {k:head.get(k) for k in ("yaw_deg","pitch_deg","sequence","received_mono")}
-                with self.lock:
-                    if len(self.samples) < 1000:
-                        self.samples.append(item)
-            except Exception as error:
-                with self.lock:
-                    if len(self.errors) < 30:
-                        self.errors.append(str(error))
-            self.done.wait(.04)
-
-    def snapshot(self):
-        with self.lock:
-            return copy.deepcopy(self.samples)
-
-    def stop(self):
-        self.done.set()
-        self.thread.join(timeout=1.)
+# Half a second is enough because each record carries bounded 1 s scan and
+# 1.5 s head callback histories. A larger JSON window delays evaluation until
+# otherwise fresh evidence has expired on the robot clock.
+OBSERVATIONS_PATH = "/api/approach/diagnostics/observations?seconds=0.5&latest_only=true"
 
 
-def geometry_observation(provider, records, identity=None, head_samples=()):
+def _cached_observations(provider, value, previous_server_mono=None):
+    """Validate the server clock/profile without freshening cached source data."""
+    if not isinstance(value, dict) or value.get("schema") != "m1-perception-observations/v1":
+        raise ValueError("cached_observations_schema_invalid")
+    if (value.get("profile_id") != provider.profile.get("profile_id") or
+            value.get("profile_fingerprint") != provider.profile_fingerprint):
+        raise ValueError("runtime_profile_does_not_match_local_profile")
+    stamp = value.get("server_mono")
+    if not _finite(stamp) or previous_server_mono is not None and stamp <= previous_server_mono:
+        raise ValueError("robot_sample_clock_invalid_or_restarted")
+    rows = value.get("records")
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ValueError("cached_observations_records_invalid")
+    records, previous = [], None
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("cached_observations_record_invalid")
+        collected = row.get("collected_mono")
+        if (not _finite(collected) or collected > stamp or collected < stamp-2.001 or
+                previous is not None and collected <= previous):
+            raise ValueError("cached_observations_record_clock_invalid")
+        previous = collected
+        if any(not isinstance(row.get(name), dict) for name in ("vision", "sensors", "native", "errors")):
+            raise ValueError("cached_observations_metadata_invalid")
+        records.append({"collected_mono":collected,
+            **{name:provider._metadata_only(name,row[name]) for name in ("vision","sensors","native")},
+            "errors":{key:error for key,error in row["errors"].items() if isinstance(error,str)}})
+    return stamp, records
+
+
+def _append_unique_records(saved, records):
+    """Overlapping windows may repeat a frame, but cannot change its history."""
+    known = {row["collected_mono"]:row for row in saved}
+    for row in records:
+        stamp = row["collected_mono"]
+        if stamp in known:
+            if row != known[stamp]:
+                raise ValueError("cached_observations_record_changed")
+            continue
+        if saved:
+            if stamp <= saved[-1]["collected_mono"]:
+                raise ValueError("cached_observations_history_reordered")
+            before = saved[-1]["vision"].get("result") or {}
+            after = row["vision"].get("result") or {}
+            if before.get("tracking_epoch") == after.get("tracking_epoch"):
+                for key in ("source_frame_sequence", "received_monotonic", "source_capture_mono"):
+                    old, new = before.get(key), after.get(key)
+                    if _finite(old) and _finite(new) and new < old:
+                        raise ValueError("cached_observations_frame_clock_restarted")
+        saved.append(row)
+        known[stamp] = row
+
+
+def geometry_observation(provider, records, identity=None, *, now=None):
     """Reuse production geometry without inventing a sound or caller context.
 
     Production fusion intentionally computes candidates before refusing a new
     caller lock. Only those candidates are inspected; no lock is manufactured.
-    The last captured robot time is the evaluation clock, never the PC clock.
+    Evaluation uses the snapshot's current robot clock, never the PC clock or
+    the time of a potentially stale cached record.
     """
-    now = records[-1]["collected_mono"]
+    if not records:
+        return {"geometry_available":False,"reason":"no_post_preparation_records"}, identity
+    if not _finite(now) or now < records[-1]["collected_mono"]:
+        raise ValueError("geometry_evaluation_clock_invalid")
     latest = records[-1].get("vision", {}).get("result", {})
     people = [p for p in latest.get("tracks", []) if p.get("label") == "person"]
     if (len(people) != 1 or people[0].get("track_state") != "confirmed"
@@ -246,9 +274,6 @@ def geometry_observation(provider, records, identity=None, head_samples=()):
     identity = seen
     result = {"geometry_available":False, "reason":"geometry_unavailable", "observed_identity":identity}
     failures = []
-    fusion_records = records + [{"collected_mono":h["received_mono"],"sensors":{"head":h}}
-        for h in head_samples if _finite(h.get("received_mono")) and h["received_mono"] <= now+.001]
-    fusion_records.sort(key=lambda r:r["collected_mono"])
     # A newer pose sample may cover an earlier frame's receipt uncertainty.
     # Use only records already captured by this evaluation time.
     for record in reversed(records):
@@ -257,7 +282,7 @@ def geometry_observation(provider, records, identity=None, head_samples=()):
         if (frame.get("tracking_epoch") != identity["tracking_epoch"] or len(tracks) != 1
                 or tracks[0].get("track_id") != identity["track_id"]):
             continue
-        fused = provider._resolve_record(record, fusion_records, sound=None, now=now,
+        fused = provider._resolve_record(record, records, sound=None, now=now,
             development=True, association_mode="post_vendor_head_aim")
         result["expected_call_gate"] = "current_utterance_sound_unavailable"
         if fused.get("reason") != "current_utterance_sound_unavailable":
@@ -293,7 +318,8 @@ def geometry_observation(provider, records, identity=None, head_samples=()):
 
 
 def production_audit(base_url, profile, config, *, execute=False, seconds=6,
-                     request=None, clock=time.monotonic, sleep=time.sleep, head_monitor_factory=HeadMonitor):
+                     request=None, clock=time.monotonic, sleep=time.sleep,
+                     allow_charging_metadata_only=False):
     """Bounded metadata-only diagnostic; the only writes own a polar producer."""
     audit_started = clock()
     report = {"schema":"m1-person-geometry-diagnostic/v1", "scope":"person_geometry_only", "metadata_only":True,
@@ -301,25 +327,26 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
         "caller_binding_verified":False, "motion_ready":False, "movement_requested":False,
         "identity_verified":False, "target_lock_verified":False,
         "head_actions_sent":0, "base_actions_sent":0, "audio_recorded":False, "images_recorded":False,
-        "sample_seconds":max(.5,min(15.,float(seconds))), "samples":[], "observations":[],
+        "sample_seconds":max(.5,min(15.,float(seconds))), "samples":[], "observations":[], "snapshots":[],
+        "observation_source":"cached_production_perception",
         "preparation_attempted":False, "cleanup_confirmed":True, "passed":False,
         "sampling_elapsed_seconds":None, "elapsed_seconds":0.,
+        "charging_metadata_only_exception":bool(allow_charging_metadata_only),
         "note":"Checks person geometry and polar agreement only; no utterance, sound direction or caller lock is created."}
     if not execute:
         return report
     request = request or (lambda path,payload=None,timeout=3:_api(base_url,path,payload,timeout))
     provider = ApproachPerception(None,None,None,None,config={**config,"profile":profile})
     report.update(profile_id=profile.get("profile_id"), profile_fingerprint=provider.profile_fingerprint)
-    token = monitor = None
+    token = None
     sampling_started = None
     identity = None
     try:
         before, head = request("/api/approach/preflight"), request("/api/audio/head-tracking")
-        report["robot_before"] = _idle(before,head)
+        report["robot_before"] = _idle(before,head,
+            allow_charging_metadata_only=allow_charging_metadata_only)
         if before.get("perception",{}).get("profile_id") != profile.get("profile_id"):
             raise ValueError("runtime_profile_id_does_not_match_local_profile")
-        monitor = head_monitor_factory(request)
-        monitor.start()
         # The server may enable the producer even if its HTTP reply is lost.
         # Without the returned token we cannot claim ownership or clean it up.
         report.update(preparation_attempted=True, cleanup_confirmed=False)
@@ -336,43 +363,40 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
             report["cleanup_confirmed"] = True  # Explicitly borrowed; no producer to release.
         if prep.get("ready") is not True or prep.get("pending"):
             raise ValueError("polar_preparation_not_ready")
+        # Anchor on the robot clock after enable completes. Earlier records
+        # may contain another producer's polar, so they are never evaluated.
+        anchor, _ = _cached_observations(provider,request(OBSERVATIONS_PATH,timeout=3.))
+        report["post_preparation_anchor_mono"] = anchor
+        previous_server_mono = anchor
         sampling_started = clock()
         deadline = sampling_started+report["sample_seconds"]
         while clock() < deadline:
-            # The deadline limits new requests, not the timeout of an already
-            # started request. A final healthy response may arrive just after
-            # it; shrinking its timeout to a few ms creates a false failure.
-            preflight = request("/api/approach/preflight", timeout=3.)
-            if clock() >= deadline:
-                break
-            head = request("/api/audio/head-tracking", timeout=3.)
-            _idle(preflight,head,token)
-            if clock() >= deadline:
-                break
-            sample = request("/api/approach/calibration/sample", timeout=3.)
-            stamp = sample.get("server_mono")
-            if not _finite(stamp) or (report["samples"] and stamp <= report["samples"][-1]["collected_mono"]):
-                raise ValueError("robot_sample_clock_invalid_or_restarted")
-            record = {"collected_mono":stamp,
-                "vision":provider._metadata_only("vision",sample.get("vision") or {}),
-                "sensors":provider._metadata_only("sensors",sample.get("sensors") or {}),
-                "native":provider._metadata_only("native",sample.get("native_target") or {})}
-            report["samples"].append(record)
-            recent = [r for r in report["samples"] if stamp-r["collected_mono"] <= 2]
-            observation, identity = geometry_observation(provider,recent,identity,monitor.snapshot())
+            # The audit is metadata-only: it never commands the head or base,
+            # and preparation ownership is checked before this loop. Repeating
+            # the comprehensive preflight here takes seconds on the robot and
+            # makes otherwise fresh sensor evidence expire. The final guard
+            # below still rejects any state/owner change before a pass.
+            stamp, records = _cached_observations(provider,request(OBSERVATIONS_PATH,timeout=3.),previous_server_mono)
+            previous_server_mono = stamp
+            recent = [r for r in records if r["collected_mono"] > anchor]
+            _append_unique_records(report["samples"],recent)
+            report["snapshots"].append({"server_mono":stamp,"records_received":len(records),
+                "post_preparation_records":len(recent)})
+            # ``latest_only`` keeps each HTTP payload small.  Preserve the
+            # bounded post-preparation records locally so a later head/scan
+            # callback can close the timing window of an earlier vision frame,
+            # exactly as the production perception history does.
+            observation, identity = geometry_observation(
+                provider, report["samples"], identity, now=stamp)
             report["observations"].append({"evaluated_robot_mono":stamp,**observation})
             if observation.get("reason") == "observed_person_changed":
                 raise ValueError("observed_person_changed")
-            sleep(max(0.,min(.1,deadline-clock())))
+            sleep(max(0.,min(.05,deadline-clock())))
     except Exception as error:
         report["error"] = str(error)
     finally:
         if sampling_started is not None:
             report["sampling_elapsed_seconds"] = round(clock()-sampling_started, 3)
-        if monitor:
-            monitor.stop()
-            report["head_samples"] = monitor.snapshot()
-            report["head_sampling_errors"] = monitor.errors
         if token:
             try:
                 released = request("/api/approach/calibration/preparation",{"enabled":False,"preparation_id":token})
@@ -382,7 +406,8 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
                 report["cleanup_error"] = str(error)
         try:
             after, head = request("/api/approach/preflight"), request("/api/audio/head-tracking")
-            report["robot_after"] = _idle(after,head)
+            report["robot_after"] = _idle(after,head,
+                allow_charging_metadata_only=allow_charging_metadata_only)
         except Exception as error:
             report["final_state_error"] = str(error)
         report["elapsed_seconds"] = round(clock()-audit_started, 3)
@@ -399,6 +424,8 @@ def main(argv=None):
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--production-geometry", action="store_true", help="Use production geometry with no caller context; default is plan only")
     parser.add_argument("--execute", action="store_true", help="Collect bounded metadata in production-geometry mode")
+    parser.add_argument("--allow-charging-metadata-only", action="store_true",
+        help="Permit polar metadata diagnostics while charging; no head or base action is sent")
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--config", type=Path, default=ROOT/"dashboard/config/dashboard.json")
     parser.add_argument("--output", type=Path, required=True)
@@ -410,7 +437,8 @@ def main(argv=None):
             profile_path = args.profile or ROOT/"dashboard/data/approach-calibration.json"
             result = production_audit(args.base_url,
                 _load(profile_path),
-                _load(args.config)["person_approach"], execute=args.execute, seconds=args.seconds)
+                _load(args.config)["person_approach"], execute=args.execute, seconds=args.seconds,
+                allow_charging_metadata_only=args.allow_charging_metadata_only)
             result["input_files"] = {name:{"path":str(path.resolve()),"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
                 for name,path in (("profile",profile_path),("config",args.config))}
         else:

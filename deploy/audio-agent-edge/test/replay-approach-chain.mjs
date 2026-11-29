@@ -150,10 +150,14 @@ try {
         if (scenario === 'head_not_found') assert.equal(final.started, false)
       }
       if (/^(current_view|vendor_concurrent)_visual/.test(scenario)) {
-        const source = scenario.startsWith('current_view') ? 'current_view_visual' : 'vendor_concurrent_visual'
         const stopReset = scenario.includes('_stop_reset')
+        const source = stopReset ? 'calibrated_visual_centering' :
+          scenario.startsWith('current_view') ? 'current_view_visual' : 'vendor_concurrent_visual'
         const replay = details.search_replays[0]
         assert.equal(replay.result.evidence_source, source)
+        // The public lifecycle status intentionally projects a smaller
+        // head-search summary; the full centering receipt remains in the
+        // replay diagnostic only.
         for (const field of ['visual_evidence', 'vendor_started', 'timings', 'post_stop_correction', 'visual_checks']) {
           assert.deepEqual(final.head_search[field], replay.result[field])
         }
@@ -163,6 +167,8 @@ try {
         assert.equal(headMoves.length, stopReset ? 1 : 0)
         if (stopReset) {
           const correction = replay.result.post_stop_correction
+          assert.equal(replay.result.visual_centering.commanded, true)
+          assert.equal(replay.result.visual_centering.confirmed, true)
           assert.equal(correction.attempted, true)
           assert.equal(correction.confirmed, true)
           assert.equal(correction.head_before.pitch, -4.21)
@@ -172,7 +178,7 @@ try {
           assert.equal(replay.result.visual_evidence.track_id, 7)
         }
         const actionCalls = details.head_calls.filter(call => /HeadOnly\.(start|stop)/.test(call.action))
-        if (source === 'current_view_visual') {
+        if (scenario.startsWith('current_view')) {
           assert.equal(actionCalls.length, 0)
           assert.ok(replay.simulated_duration_ms < 2000)
         } else {

@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 
-from person_fusion import PersonFusion, _bearing_interval, FusionUnavailable
+from person_fusion import PersonFusion, _bearing_center, FusionUnavailable
 
 
 SCHEMA = "m1-approach-perception-profile/v1"
@@ -189,8 +189,11 @@ class ApproachPerception:
 
     def _loop(self):
         while not self.stop_event.is_set():
+            started = self.clock()
             self.poll_once()
-            self.stop_event.wait(self.interval)
+            # The configured period includes upstream work. Adding a full
+            # period after each HTTP read needlessly drops sensor observations.
+            self.stop_event.wait(max(0., self.interval-(self.clock()-started)))
 
     def poll_once(self):
         """Read-only sample of upstream snapshots, also usable without a thread."""
@@ -206,7 +209,9 @@ class ApproachPerception:
                      # sample route.  Copying up to 600 camera headers at the
                      # 10 Hz perception rate can saturate the dashboard CPU
                      # and delay the current sensor data that fusion needs.
-                     "sensors": lambda: self.ros.sensor_snapshot(include_histories=False),
+                     "sensors": lambda: self.ros.sensor_snapshot(include_histories=False,
+                         include_geometry_history=True,
+                         include_transforms=(self.profile.get("transforms") or {}).get("use_runtime_tf") is True),
                      "native": self.native_target_provider}
             raw_sensors = None
             for name, call in calls.items():
@@ -266,12 +271,22 @@ class ApproachPerception:
                     "uncertainty_calibrated", "uncertainty_kind", "fingerprint_margin"))
             return result
         if name == "sensors":
-            return {"scan":_select(value.get("scan") or {}, ("frame_id", "ranges", "angle_min", "angle_increment",
+            scan_keys = ("frame_id", "ranges", "angle_min", "angle_increment",
                         "range_min", "range_max", "sequence", "captured_mono", "received_mono", "timestamp_valid",
                         "timestamp_source", "header_stamp_seconds", "source_capture_mono", "stamp_mono",
-                        "timestamp_kind", "time_uncertainty_ms", "source_timestamp_kind", "source_time_uncertainty_ms")),
+                        "timestamp_kind", "time_uncertainty_ms", "source_timestamp_kind", "source_time_uncertainty_ms")
+            head_keys = ("yaw_deg", "pitch_deg", "sequence", "received_mono")
+            return {"scan":_select(value.get("scan") or {}, scan_keys),
+                    # Current plus two prior scans are sufficient for the
+                    # temporal range check. Retaining eight full arrays in
+                    # every 10 Hz record caused the perception worker itself
+                    # to fall below sensor rate and made fresh evidence stale.
+                    "scan_history":[_select(item, scan_keys) for item in (value.get("scan_history") or [])[-2:]
+                        if isinstance(item, dict)],
+                    "head_history":[_select(item, head_keys) for item in (value.get("head_history") or [])[-16:]
+                        if isinstance(item, dict)],
                     "camera":_select(value.get("camera") or {}, ("frame_id", "width", "height", "k", "d", "K", "D", "distortion_model")),
-                    "head":_select(value.get("head") or {}, ("yaw_deg", "pitch_deg", "sequence", "received_mono")),
+                    "head":_select(value.get("head") or {}, head_keys),
                     "transforms":_select(value.get("transforms") or {}, ("base_from_camera", "base_from_scan"))}
         mapping = self.profile.get("native_target_mapping") or {}
         result = _select(value, ("valid", "age_ms", "source", "frame", "azimuth_deg", "distance_m", "reason"))
@@ -372,7 +387,55 @@ class ApproachPerception:
             self.last_result = copy.deepcopy(result)
         return result
 
-    def _records(self, recent_seconds=None):
+    def diagnostic_observations(self, recent_seconds=2., latest_only=False):
+        """Export bounded production metadata without polling or changing state.
+
+        Capture timestamps, missing values and stale flags are preserved.  The
+        normal tracking path's old-snapshot fallback is excluded here so an
+        expired cache cannot be mistaken for a new diagnostic observation.
+        """
+        if not _finite(recent_seconds) or not .5 <= recent_seconds <= 3.:
+            raise ValueError("seconds must be finite and between 0.5 and 3")
+        with self.lock:
+            now = self.clock()
+            # Records are immutable after append. Select references while
+            # holding the lock, then copy the large bounded LaserScan payloads
+            # outside it so diagnostics cannot stall the production poller.
+            selected = [record for record in self.history
+                        if now-recent_seconds <= record["collected_mono"] <= now][-100:]
+            if latest_only and selected:
+                selected = selected[-1:]
+        records = []
+        for record in selected:
+            exported = {key: copy.deepcopy(record[key]) for key in (
+                "collected_mono", "vision", "native", "errors") if key in record}
+            if "sensors" in record:
+                sensors = record.get("sensors") or {}
+                if latest_only:
+                    # A current scan plus two predecessors is sufficient for
+                    # temporal consistency, while eight complete LaserScan
+                    # arrays make this read-only endpoint expensive enough to
+                    # invalidate the evidence it is exporting.  Keep a wider
+                    # head window because those records are tiny and may close
+                    # the scan uncertainty interval on the next request.
+                    exported_sensors = {key: copy.deepcopy(value)
+                        for key, value in sensors.items()
+                        if key not in ("scan_history", "head_history")}
+                    exported_sensors["scan_history"] = copy.deepcopy(
+                        (sensors.get("scan_history") or [])[-2:])
+                    exported_sensors["head_history"] = copy.deepcopy(
+                        (sensors.get("head_history") or [])[-8:])
+                    exported["sensors"] = exported_sensors
+                else:
+                    exported["sensors"] = copy.deepcopy(sensors)
+            records.append(exported)
+        return {"schema": "m1-perception-observations/v1", "server_mono": now,
+                "profile_id": self.profile.get("profile_id"),
+                "profile_fingerprint": self.profile_fingerprint,
+                "latest_only": bool(latest_only),
+                "records": records}
+
+    def _records(self, recent_seconds=None, *, max_records=None):
         with self.lock:
             if recent_seconds is None:
                 selected = list(self.history)
@@ -389,6 +452,8 @@ class ApproachPerception:
                     selected = [self.history[-1]]
                 else:
                     selected.reverse()
+            if max_records is not None:
+                selected = selected[-max_records:]
             return copy.deepcopy(selected)
 
     def _sound_records(self):
@@ -501,8 +566,7 @@ class ApproachPerception:
         # recent history instead of treating request co-location as temporal
         # synchronization.
         scans, seen = [], set()
-        for old in reversed(records):
-            previous = (old.get("sensors") or {}).get("scan") or {}
+        for previous in self._sensor_samples(reversed(records), "scan"):
             key = previous.get("sequence", previous.get("captured_mono"))
             if key in seen:
                 continue
@@ -559,6 +623,8 @@ class ApproachPerception:
                     raise ValueError("runtime_camera_calibration_mismatch")
         transforms = copy.deepcopy(self.profile.get("transforms") or {})
         pitch_tolerance = (self.config.get("development_perception") or {}).get("head_pitch_tolerance_deg")
+        range_history_age = (self.config.get("development_perception") or {}).get(
+            "range_history_max_age_seconds")
         if development and pitch_tolerance is not None:
             if not _finite(pitch_tolerance) or not .5 <= pitch_tolerance <= 2:
                 raise ValueError("invalid_development_head_pitch_tolerance")
@@ -566,6 +632,11 @@ class ApproachPerception:
             # the calibrated reference angle and strict profile stay unchanged.
             transforms["head_reference"]["pitch_tolerance_deg"] = pitch_tolerance
             transforms["development_head_pitch_tolerance_deg"] = pitch_tolerance
+        if development and range_history_age is not None:
+            if (not _finite(range_history_age) or
+                    not self.fusion.max_age <= range_history_age <= 1.0):
+                raise ValueError("invalid_development_range_history_max_age")
+            transforms["development_range_history_max_age_seconds"] = float(range_history_age)
         if transforms.get("use_runtime_tf") is True:
             tf = sensors.get("transforms") or {}
             camera_tf, scan_tf = tf.get("base_from_camera") or {}, tf.get("base_from_scan") or {}
@@ -575,6 +646,16 @@ class ApproachPerception:
             transforms["T_camera_from_base"] = _invert(_tf_matrix(camera_tf))
             transforms["T_base_from_lidar"] = _tf_matrix(scan_tf)
         return vision, scan, camera, transforms
+
+    @staticmethod
+    def _sensor_samples(records, kind):
+        """Use original ROS callbacks between HTTP polls, without interpolation."""
+        for observation in records:
+            sensors = observation.get("sensors") or {}
+            yield sensors.get(kind) or {}
+            for sample in sensors.get(kind+"_history") or []:
+                if isinstance(sample, dict):
+                    yield sample
 
     def _sound_observation(self, payload, utterance_id, corrected_window=None):
         if (payload.get("valid") is not True or payload.get("calibrated", (payload.get("calibration") or {}).get("calibrated")) is not True
@@ -625,6 +706,82 @@ class ApproachPerception:
         payload.setdefault("pid", parent.get("pid"))
         return payload
 
+    def visual_aim(self, evidence):
+        """Compute a yaw-only aim from one exact cached person observation."""
+        result = {"available": False, "reason": None, "track_id": None,
+                  "tracking_epoch": None, "bearing_deg": None, "target_yaw_deg": None,
+                  "unclamped_yaw_deg": None, "clamped": False, "within_tolerance": False,
+                  "tolerance_deg": 5., "profile_id": self.profile.get("profile_id"),
+                  "profile_fingerprint": self.profile_fingerprint}
+        def fail(reason):
+            return {**result, "reason": reason}
+        if self.closed:
+            return fail("perception_closed")
+        if not isinstance(evidence, dict):
+            return fail("visual_aim_evidence_invalid")
+        result.update(track_id=evidence.get("track_id"), tracking_epoch=evidence.get("tracking_epoch"))
+        now = self.clock()
+        received, settled = evidence.get("received_monotonic"), evidence.get("head_settled_mono")
+        captured = evidence.get("source_capture_mono")
+        yaw, pitch = evidence.get("head_yaw_deg"), evidence.get("head_pitch_deg")
+        if (evidence.get("track_id") is None or not evidence.get("tracking_epoch")
+                or evidence.get("source_frame_sequence") is None
+                or not all(_finite(value) for value in (received, settled, yaw, pitch))
+                or not 0 <= settled < received <= now+.001 or now-received > .8
+                or captured is not None and (not _finite(captured) or not settled < captured <= received+.001)):
+            return fail("visual_aim_evidence_invalid")
+        with self.lock:
+            # Copy only metadata needed for this operation, not LiDAR histories.
+            latest = self.history[-1] if self.history else {}
+            latest_vision = copy.deepcopy(latest.get("vision") or {})
+            latest_head = copy.deepcopy((latest.get("sensors") or {}).get("head") or {})
+            matched = None
+            for row in reversed(self.history):
+                frame = _frame(row.get("vision") or {})
+                if (frame.get("source_frame_sequence") == evidence["source_frame_sequence"]
+                        and frame.get("received_monotonic") == received
+                        and frame.get("source_capture_mono") == captured
+                        and frame.get("tracking_epoch") == evidence["tracking_epoch"]):
+                    matched = (copy.deepcopy(row.get("vision") or {}),
+                               copy.deepcopy((row.get("sensors") or {}).get("head") or {}))
+                    break
+        if matched is None:
+            return fail("visual_aim_frame_unavailable")
+        vision, head = matched
+        people, latest_people = _people(vision), _people(latest_vision)
+        for candidate_vision, candidates in ((vision, people), (latest_vision, latest_people)):
+            if (candidate_vision.get("available") is not True or candidate_vision.get("stale") is True
+                    or len(candidates) != 1 or candidates[0].get("track_id") != evidence["track_id"]
+                    or candidates[0].get("tracking_epoch") != evidence["tracking_epoch"]
+                    or _frame(candidate_vision).get("tracking_epoch") != evidence["tracking_epoch"]):
+                return fail("visual_aim_target_changed")
+        for pose, anchor in ((head, received), (latest_head, now)):
+            stamp = pose.get("received_mono")
+            if (not all(_finite(pose.get(key)) for key in ("received_mono", "yaw_deg", "pitch_deg"))
+                    or stamp > now+.001 or abs(anchor-stamp) > .5
+                    or abs(pose["yaw_deg"]-yaw) > 1 or abs(pose["pitch_deg"]-pitch) > 1):
+                return fail("visual_aim_head_pose_mismatch")
+        transforms = self.profile.get("transforms") or {}
+        compensation = transforms.get("head_yaw_compensation") or {}
+        sign = compensation.get("yaw_sign")
+        if (compensation.get("enabled") is not True
+                or compensation.get("scope") != "single_person_development"
+                or not _finite(sign) or sign not in (-1, 1)):
+            return fail("head_yaw_compensation_unverified")
+        try:
+            bearing = _bearing_center(people[0], _frame(vision), self.profile.get("camera") or {})
+        except (FusionUnavailable, ValueError, KeyError, TypeError) as error:
+            return fail(str(error))
+        unclamped = yaw + bearing/sign
+        target = max(-38., min(38., unclamped))
+        native_tolerance = (self.profile.get("native_target_mapping") or {}).get("bearing_tolerance_deg")
+        direction_tolerance = (float(native_tolerance) if _finite(native_tolerance)
+                               and 5 <= native_tolerance <= 15 else 5.)
+        return {**result, "available": True, "bearing_deg": bearing,
+                "target_yaw_deg": target, "unclamped_yaw_deg": unclamped,
+                "clamped": target != unclamped, "within_tolerance": abs(bearing) <= 5.,
+                "direction_consistency_tolerance_deg": direction_tolerance}
+
     def _vendor_head_direction(self, utterance, search, base):
         """Bind a local visual observation or HeadOnly result to this call.
 
@@ -638,9 +795,10 @@ class ApproachPerception:
             return None
         source = search.get("evidence_source") or "vendor_headonly"
         sweep = source == "bounded_head_sweep"
-        direct_visual = source in ("current_view_visual", "vendor_concurrent_visual")
+        centered = source == "calibrated_visual_centering"
+        direct_visual = source in ("current_view_visual", "vendor_concurrent_visual", "calibrated_visual_centering")
         visual = sweep or direct_visual
-        if source not in ("vendor_headonly", "bounded_head_sweep", "current_view_visual", "vendor_concurrent_visual"):
+        if source not in ("vendor_headonly", "bounded_head_sweep", "current_view_visual", "vendor_concurrent_visual", "calibrated_visual_centering"):
             return None
         if not visual and search.get("feedback") != 5:
             return None
@@ -678,12 +836,37 @@ class ApproachPerception:
                         or received <= settled
                         or captured is not None and (not _finite(captured) or not settled < captured <= received+.001)):
                     return None
+            if centered:
+                centering = search.get("visual_centering") or {}
+                initial = centering.get("initial_evidence") or {}
+                transition = centering.get("identity_transition")
+                identity_changed = initial.get("track_id") != evidence.get("track_id")
+                transition_valid = (isinstance(transition, dict)
+                    and transition.get("confirmed") is True
+                    and transition.get("basis") == "controlled_single_person_direction_consistency"
+                    and transition.get("tracking_epoch") == evidence.get("tracking_epoch")
+                    and transition.get("from_track_id") == initial.get("track_id")
+                    and transition.get("to_track_id") == evidence.get("track_id")
+                    and _finite(transition.get("direction_error_deg"))
+                    and _finite(transition.get("tolerance_deg"))
+                    and 0 <= transition["direction_error_deg"] <= transition["tolerance_deg"] <= 5)
+                if (centering.get("confirmed") is not True
+                        or not isinstance(centering.get("commanded"), bool)
+                        or centering.get("profile_id") != self.profile.get("profile_id")
+                        or centering.get("profile_fingerprint") != self.profile_fingerprint
+                        or centering.get("final_evidence") != evidence
+                        or initial.get("tracking_epoch") != evidence.get("tracking_epoch")
+                        or identity_changed != transition_valid
+                        or transition is not None and not transition_valid):
+                    return None
             # Reuse the calibrated camera bearing, including the person offset
             # within the image. A visible person need not be on the head axis.
             with self.lock:
-                frames = [copy.deepcopy(item.get("vision", {})) for item in self.history]
+                frames = [(copy.deepcopy(item.get("vision", {})),
+                           copy.deepcopy((item.get("sensors") or {}).get("head") or {}) if centered else None)
+                          for item in self.history]
             matched = None
-            for vision in reversed(frames):
+            for vision, historical_head in reversed(frames):
                 frame = _frame(vision)
                 people = _people(vision)
                 if (vision.get("available") is True and vision.get("stale") is not True
@@ -695,6 +878,16 @@ class ApproachPerception:
                             people[0].get("tracking_epoch") != evidence["tracking_epoch"]
                             or frame.get("source_capture_mono") != evidence.get("source_capture_mono")):
                         continue
+                    # A completed search is a historical identity anchor. Its
+                    # original frame/pose must be genuine, but preparation may
+                    # take longer than the live aiming callback's .8s window.
+                    # prelock_call separately checks fresh same-person fusion.
+                    if centered and (not all(_finite(historical_head.get(key)) for key in
+                            ("received_mono", "yaw_deg", "pitch_deg"))
+                            or abs(historical_head["received_mono"]-received) > .5
+                            or abs(historical_head["yaw_deg"]-evidence["head_yaw_deg"]) > 1
+                            or abs(historical_head["pitch_deg"]-evidence["head_pitch_deg"]) > 1):
+                        continue
                     matched = (frame, people[0])
                     break
             if matched is None:
@@ -703,11 +896,22 @@ class ApproachPerception:
             if not _finite(reference.get("yaw_deg")):
                 return None
             try:
-                bounds = _bearing_interval(matched[1], matched[0], self.profile.get("camera", {}),
+                residual = _bearing_center(matched[1], matched[0], self.profile.get("camera", {}))
+                if centered:
+                    limited = centering.get("limited_by_head_range") is True
+                    recorded = centering.get("final_bearing_deg")
+                    direction_error = centering.get("direction_consistency_error_deg")
+                    direction_tolerance = centering.get("direction_consistency_tolerance_deg")
+                    if (not _finite(recorded) or abs(recorded-residual) > .001
+                            or limited and (abs(residual) <= 5 or not centering.get("clamped")
+                                or not _finite(direction_error) or not _finite(direction_tolerance)
+                                or not 0 <= direction_error <= direction_tolerance <= 15)
+                            or not limited and abs(residual) > 5):
+                        return None
+                angle = _bearing_center(matched[1], matched[0], self.profile.get("camera", {}),
                     (yaw-reference["yaw_deg"])*sign)
             except (FusionUnavailable, ValueError, KeyError):
                 return None
-            angle = sum(bounds)/2
             identity = {"track_id": evidence["track_id"], "tracking_epoch": evidence["tracking_epoch"]}
         direction_source = (source if direct_visual else "bounded_head_sweep_visual" if sweep
                             else "vendor_head_person_observed")
@@ -727,11 +931,13 @@ class ApproachPerception:
                                  else "local_vendor_headonly_single_person_development"),
                 "vendor_head_aim": {
                     "owner": "current_view_observation" if source == "current_view_visual" else
+                             "calibrated_visual_centering" if centered else
                              "bounded_head_sweep" if sweep else "vendor_headonly_action",
                     "action": None if source == "current_view_visual" else
-                              "/ControlHeadMotion_topic" if sweep else "AudioLocationHeadControl",
+                              "/ControlHeadMotion_topic" if sweep or centered else "AudioLocationHeadControl",
                     "expected_yaw_deg": angle,
-                    "commanded_by_repository": source != "current_view_visual",
+                    "commanded_by_repository": (search["visual_centering"]["commanded"] if centered
+                                                else source != "current_view_visual"),
                     "person_observed": True,
                     "feedback": search.get("feedback"),
                 }}
@@ -879,7 +1085,7 @@ class ApproachPerception:
                     "commanded_by_repository": False,
                 }}
         if (isinstance(vendor_head_search, dict) and vendor_head_search.get("evidence_source")
-                in ("current_view_visual", "vendor_concurrent_visual")):
+                in ("current_view_visual", "vendor_concurrent_visual", "calibrated_visual_centering")):
             # The acoustic bearing remains authoritative when available, but
             # it must not erase the visual identity already selected locally.
             visual_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
@@ -1012,8 +1218,7 @@ class ApproachPerception:
             if not _finite(padding) or padding < 0:
                 padding = self.fusion.max_skew*1000
             samples = {}
-            for observation in records:
-                head = (observation.get("sensors") or {}).get("head") or {}
+            for head in self._sensor_samples(records, "head"):
                 received = head.get("received_mono")
                 if _finite(received) and earliest-padding/1000 <= received <= evaluation_time+.001:
                     # Preserve contradictory duplicate-sequence feedback for

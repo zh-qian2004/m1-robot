@@ -219,6 +219,10 @@ class ApproachRosTransport:
         self.cache = {}
         self.sequences = {}
         self.vehicle_history = deque(maxlen=100)
+        # Preserve actual ROS callbacks between perception polls. These short
+        # geometry windows are independent of the larger diagnostic histories.
+        self.head_history = deque(maxlen=16)
+        self.scan_history = deque(maxlen=8)
         camera_history = self.config.get("camera_header_history_size", 100)
         if not isinstance(camera_history, int) or isinstance(camera_history, bool):
             camera_history = 100
@@ -270,6 +274,8 @@ class ApproachRosTransport:
 
     def _put(self, key, value):
         with self.lock:
+            if self.closed:
+                return False
             self.sequences[key] = self.sequences.get(key, 0) + 1
             value["sequence"] = self.sequences[key]
             self.cache[key] = value
@@ -277,7 +283,17 @@ class ApproachRosTransport:
                 self.vehicle_history.append(copy.deepcopy(value))
             elif key == "camera_source_header":
                 self.camera_source_headers.append(copy.deepcopy(value))
+            elif key in ("head", "scan"):
+                history = self.head_history if key == "head" else self.scan_history
+                history.append(copy.deepcopy(value))
+                self._trim_geometry_history(self.clock())
         return True
+
+    def _trim_geometry_history(self, now):
+        """Caller holds self.lock; expiration never synthesizes fresh samples."""
+        for history, seconds in ((self.head_history, 1.5), (self.scan_history, 1.)):
+            while history and history[0]["received_mono"] < now-seconds:
+                history.popleft()
 
     def observe_scan(self, ranges, *, frame_id, angle_min, angle_increment, range_min, range_max,
                      stamp_seconds=None, ros_now_seconds=None):
@@ -426,12 +442,19 @@ class ApproachRosTransport:
             return {"available": False, "reason": "ros_unavailable"}
         return self.backend.lookup_transform(target_frame, source_frame, stamp_seconds)
 
-    def sensor_snapshot(self, *, include_transforms=True, include_histories=True):
-        now = self.clock()
+    def sensor_snapshot(self, *, include_transforms=True, include_histories=True,
+                        include_geometry_history=False):
         with self.lock:
+            now = self.clock()
             result = copy.deepcopy(self.cache)
             vehicle_history = copy.deepcopy(list(self.vehicle_history)) if include_histories else None
             camera_headers = copy.deepcopy(list(self.camera_source_headers)) if include_histories else None
+            if include_geometry_history:
+                self._trim_geometry_history(now)
+                geometry_history = {
+                    name:copy.deepcopy([item for item in history if now-seconds <= item["received_mono"] <= now])
+                    for name,history,seconds in (("head_history",self.head_history,1.5),
+                                                ("scan_history",self.scan_history,1.))}
         for item in result.values():
             item["received_age_ms"] = max(0, (now-item["received_mono"])*1000)
             captured = item.get("captured_mono")
@@ -447,7 +470,11 @@ class ApproachRosTransport:
         if include_histories:
             result["vehicle_history"] = vehicle_history
             result["camera_source_headers"] = camera_headers
+        if include_geometry_history:
+            result.update(geometry_history)
         result["snapshot_scope"] = (
+            "current_cache_with_geometry_history_without_tf_lookup"
+            if not include_transforms and not include_histories and include_geometry_history else
             "current_cache_without_tf_lookup_or_histories"
             if not include_transforms and not include_histories else "full"
         )

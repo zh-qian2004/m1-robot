@@ -364,6 +364,7 @@ LiDAR 目标、实时头姿和厂家 polar 同时一致；任一证据缺失都�
 | `GET /api/approach/status?operation_id=...` | 查询 `acquiring/warming/starting/approaching/stopping/arrived/blocked/failed` 等真实状态 |
 | `POST /api/approach/cancel` | 按本任务ID取消，仍等待真实停稳反馈 |
 | `GET /api/approach/sensors` | 诊断用当前原始扫描、内参、TF、车辆反馈及帧头元数据；仅在显式传入 `include_histories=true` 时返回有界历史 |
+| `GET /api/approach/diagnostics/observations` | 只读导出生产感知缓存；`latest_only=true`只返回最新记录、两个前序scan和八个头部反馈，不轮询或控制硬件 |
 
 Dashboard 的 Approach ROS transport 会监测 scan 新鲜度。启动后或运行中超过 0.8 秒没有新
 scan 时，它以最多每 5 秒一次的频率调用厂家幂等服务 `/lidar_enable`
@@ -376,6 +377,13 @@ Audio Service 页面提供“靠近交互者”的状态、就绪检查和停止
 
 当前现场仍缺少产品级跨传感器时序和原生目标角距标定；实验室开发门使用已有单人几何证据与
 厂家契约，但仍需前左/正前/前右实测。
+开发门的静止单人后瞄模式允许最多1秒的前序scan用于距离一致性，并允许头姿在已验证反馈间隔内
+做有记录的短时保持；当前视觉/scan同步、新鲜度、唯一人物、厂家polar和运动前置门不放宽。
+生产记录只保留两个前序完整LaserScan，避免历史复制拖慢感知线程。
+
+厂家polar由`/vision`生成人脸目标。`has_face=false/head_pose_valid=false/distance=-1`表示厂家没有可供
+FullPlan消费的人员目标，即使仓库body detector仍看到person；历史实机日志也存在`1.80m/27.2°`
+正向目标，因此无脸失败样本不能单独证明FullPlan不可用。
 标定文件保存在 `/userdata/developer/dashboard/data/approach-calibration.json`；缺失时明确返回
 `blocked`（除非显式启用上述有界开发门），不会把默认参考外参、最新路人或过期声源当作本轮交互者。此状态下尚不能声称
 “实机已走到人并停稳”的验收完成。

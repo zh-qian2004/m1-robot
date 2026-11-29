@@ -16,6 +16,7 @@
 - [前半球呼叫者预锁、厂家执行与完整软件回放](architecture/caller-prelock-v2.md)
 - [搜索链路提速与部署验证（2026-11-29）](../artifacts/search-latency-20261129/report.md)
 - [装车后实机复测与厂家Stop头姿恢复（2026-11-29）](../artifacts/search-fastpath-live-20261129/report.md)
+- [人物几何缓存、校准居中与厂家人脸polar诊断（2026-11-30）](../artifacts/person-geometry-live-20261129/report.md)
 - [几何路线只读审计](architecture/geometric-route-audit.md)
 - [控制接口清单](../control-interface-inventory.md)
 - [运动控制集成](../motion-control-integration.md)
@@ -29,6 +30,7 @@
 - [工作日志说明](worklogs/README.md)
 - [2026-11-28](worklogs/2026-11-28/README.md)
 - [2026-11-29](worklogs/2026-11-29/README.md)
+- [2026-11-30](worklogs/2026-11-30/README.md)
 
 ## 历史记录
 

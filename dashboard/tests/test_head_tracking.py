@@ -1063,5 +1063,232 @@ class VisualFastPathTest(unittest.TestCase):
         self.assertIsNone(self.f.controller.last_search["visual_evidence"])
 
 
+class VisualCenteringTest(unittest.TestCase):
+    def setUp(self):
+        self.v = VisualFastPathTest()
+        self.v.setUp()
+        self.f = self.v.f
+        self.target_yaw = -25.
+        self.fault = None
+        self.aim_calls = []
+        original_vision = self.v.vision
+        def vision():
+            self.f.visible_yaw = self.f.pose["head_yaw"]
+            result = original_vision()
+            if self.f.moves:
+                if self.fault in ("identity", "identity_consistent"):
+                    result["result"]["tracks"][0]["track_id"] = "other"
+                if self.fault == "epoch":
+                    result["result"]["tracking_epoch"] = "new-epoch"
+                    result["result"]["tracks"][0]["tracking_epoch"] = "new-epoch"
+                if self.fault == "stale":
+                    result["result"]["received_monotonic"] = 100.1
+                if self.fault == "capture":
+                    result["result"]["source_capture_mono"] = 100.1
+            return result
+        self.vision = self.v.vision = vision
+        self.f.controller.search_vision = vision
+        def move(**kwargs):
+            self.f.move(**kwargs)
+            self.f.pose["head_pitch"] = -28.2
+            return {"submitted":True,"accepted":True,"submitted_mono":self.f.now,
+                    "target_yaw_deg":kwargs["yaw"],"target_pitch_deg":kwargs["pitch"]}
+        self.f.controller.head_move = move
+        def aim(evidence):
+            self.aim_calls.append((dict(evidence), dict(self.f.pose)))
+            if self.fault == "calibration":
+                return {"available":False,"reason":"horizontal_bearing_model_unverified"}
+            bearing = self.target_yaw-evidence["head_yaw_deg"]
+            historical_direction = (self.target_yaw+10 if self.fault == "identity"
+                                    and self.f.moves else self.target_yaw)
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":max(-38., min(38., self.target_yaw)),
+                    "unclamped_yaw_deg":historical_direction,"clamped":abs(self.target_yaw)>38,
+                    "within_tolerance":abs(bearing)<=5, "tolerance_deg":5,
+                    "profile_id":"camera", "profile_fingerprint":"changed" if self.f.moves
+                        and self.fault == "profile" else "profile-a"}
+        self.aim = aim
+        self.f.controller.visual_aim = aim
+
+    def test_current_visual_centering_uses_signed_target_and_confirms_new_frame(self):
+        for initial, target, commanded in ((.6,-40.579,-38.),(-10.,25.,25.)):
+            with self.subTest(target=target):
+                self.setUp()
+                self.f.pose["head_yaw"], self.target_yaw = initial, target
+                result = self.f.search()
+                self.assertEqual(result["evidence_source"],"calibrated_visual_centering")
+                self.assertEqual([item[:2] for item in self.f.moves],[(commanded,25.)])
+                self.assertEqual(self.f.transport.calls,[])
+                center = result["visual_centering"]
+                self.assertTrue(center["commanded"] and center["confirmed"])
+                self.assertAlmostEqual(center["original_bearing_deg"],target-initial)
+                self.assertAlmostEqual(center["final_bearing_deg"],target-commanded)
+                self.assertEqual(center["final_evidence"],result["visual_evidence"])
+                self.assertGreater(result["visual_evidence"]["head_settled_mono"],self.f.moves[0][2])
+                self.assertGreater(result["visual_evidence"]["source_frame_sequence"],
+                                   center["initial_evidence"]["source_frame_sequence"])
+
+    def test_already_centered_preserves_observation_source_without_command(self):
+        self.target_yaw = 3.
+        result = self.f.search()
+        self.assertEqual(result["evidence_source"],"current_view_visual")
+        self.assertEqual(self.f.moves,[])
+        self.assertFalse(result["visual_centering"]["commanded"])
+        self.assertTrue(result["visual_centering"]["confirmed"])
+
+    def test_native_stop_pitch_recovery_and_yaw_centering_share_one_command(self):
+        self.v.concurrent()
+        stop = self.f.transport.stop_tracking
+        def reset(timeout):
+            stop(timeout)
+            self.f.pose["head_pitch"] = -4.21
+        self.f.transport.stop_tracking = reset
+        result = self.f.search()
+        self.assertEqual(self.f.transport.calls,["start","stop"])
+        self.assertEqual([item[:2] for item in self.f.moves],[(-25.,25.)])
+        self.assertEqual(self.aim_calls[0][1]["head_pitch"],-28.2)
+        self.assertEqual(result["head_after"]["pitch"],-28.2)
+        self.assertTrue(result["post_stop_correction"]["confirmed"])
+        self.assertTrue(result["visual_centering"]["confirmed"])
+
+    def test_sweep_person_is_centered_before_search_returns(self):
+        def after_sweep():
+            result = self.vision()
+            if not self.f.moves:
+                result["result"]["tracks"] = []
+            return result
+        self.f.controller.search_vision = after_sweep
+        result = self.f.search()
+        self.assertEqual([item[:2] for item in self.f.moves],[(-38.,25.),(-25.,25.)])
+        self.assertEqual(result["evidence_source"],"calibrated_visual_centering")
+        self.assertEqual(result["sweep"]["visual_evidence"]["head_yaw_deg"],-38.)
+        self.assertEqual(result["visual_evidence"]["head_yaw_deg"],-25.)
+        self.assertLessEqual(self.f.now,115.)
+
+    def test_vendor_feedback_five_requires_actual_visual_person(self):
+        self.f.vendor_finds_person()
+        self.f.people = 0
+        result = self.f.search()
+        self.assertEqual(result["feedback"],5)
+        self.assertFalse(result["person_observed"])
+        self.assertIsNone(result["visual_evidence"])
+        self.assertEqual(self.aim_calls,[])
+        self.assertLessEqual(self.f.now,115.)
+
+    def test_borrowed_head_session_is_not_stopped_or_centered_even_with_feedback_five(self):
+        self.f.transport.data.update(active=True,owns_session=True,feedback=5,goal_id="policy-goal")
+        result = self.f.search()
+        self.assertFalse(result["person_observed"])
+        self.assertTrue(result["borrowed_session"])
+        self.assertFalse(result["stop_confirmed"])
+        self.assertEqual(self.f.moves,[])
+        self.assertEqual(self.f.transport.calls,[])
+
+    def test_missing_calibration_fails_without_head_command(self):
+        self.fault = "calibration"
+        with self.assertRaisesRegex(RuntimeError,"horizontal_bearing_model_unverified"):
+            self.f.search()
+        self.assertEqual(self.f.moves,[])
+        self.assertFalse(self.f.controller.last_search["completed"])
+
+    def test_changed_identity_profile_or_old_frame_never_retries_or_rebinds(self):
+        for fault, error in (("identity","identity changed"),("epoch","identity changed"),
+                             ("profile","calibration changed"),("stale","frame unavailable"),
+                             ("capture","frame unavailable")):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.fault = fault
+                with self.assertRaisesRegex(RuntimeError,error):
+                    self.f.search()
+                self.assertEqual(len(self.f.moves),1)
+                self.assertFalse(self.f.controller.last_search["visual_centering"]["confirmed"])
+                self.assertIsNone(self.f.controller.last_search["sweep"])
+                self.assertLessEqual(self.f.now,115.)
+
+    def test_controlled_turn_can_reassociate_one_unique_track_by_base_direction(self):
+        self.fault = "identity_consistent"
+        result = self.f.search()
+        transition = result["visual_centering"]["identity_transition"]
+        self.assertEqual(transition["from_track_id"], "0")
+        self.assertEqual(transition["to_track_id"], "other")
+        self.assertEqual(transition["tracking_epoch"], "epoch")
+        self.assertLessEqual(transition["direction_error_deg"], transition["tolerance_deg"])
+        self.assertEqual(result["visual_evidence"]["track_id"], "other")
+
+    def test_clamped_target_accepts_unique_person_at_verified_mechanical_limit(self):
+        self.target_yaw = -55.
+        result = self.f.search()
+        self.assertEqual([item[:2] for item in self.f.moves],[(-38.,25.)])
+        self.assertTrue(result["person_observed"])
+        self.assertTrue(result["visual_centering"]["limited_by_head_range"])
+        self.assertEqual(result["visual_centering"]["final_bearing_deg"], -17.)
+        self.assertEqual(len(self.f.moves), 1)
+
+    def test_stop_or_foreign_owner_before_publication_prevents_motion(self):
+        for fault in ("stop","owner"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                def change(evidence):
+                    result = self.aim(evidence)
+                    if fault == "stop": self.f.cancelled = True
+                    else: self.f.transport.data.update(active=True,owns_session=False)
+                    return result
+                self.f.controller.visual_aim = change
+                with self.assertRaisesRegex(RuntimeError,"cancelled|ownership changed"):
+                    self.f.search()
+                self.assertEqual(self.f.moves,[])
+
+    def test_stop_playback_or_unreached_pose_after_command_cannot_return_success(self):
+        for fault, error in (("stop","cancelled"),("playback","Playback resumed"),
+                             ("pose","frame unavailable")):
+            with self.subTest(fault=fault):
+                self.setUp()
+                move = self.f.controller.head_move
+                def change(**kwargs):
+                    receipt = move(**kwargs)
+                    if fault == "stop": self.f.cancelled = True
+                    elif fault == "playback": self.f.controller.playback_reader = lambda:True
+                    else: self.f.pose["head_pitch"] = -4.21
+                    return receipt
+                self.f.controller.head_move = change
+                with self.assertRaisesRegex(RuntimeError,error):
+                    self.f.search(timeout=3)
+                self.assertEqual(len(self.f.moves),1)
+                self.assertFalse(self.f.controller.last_search["person_observed"])
+                self.assertLessEqual(self.f.now,103.)
+
+    def test_missing_publication_receipt_cannot_claim_commanded_or_confirmed(self):
+        move = self.f.controller.head_move
+        def no_receipt(**kwargs):
+            move(**kwargs)
+        self.f.controller.head_move = no_receipt
+        with self.assertRaisesRegex(RuntimeError,"publication unconfirmed"):
+            self.f.search()
+        center = self.f.controller.last_search["visual_centering"]
+        self.assertTrue(center["attempted"])
+        self.assertFalse(center["commanded"] or center["confirmed"])
+
+    def test_delayed_servo_travel_waits_for_actual_target_and_new_stable_frame(self):
+        move = self.f.controller.head_move
+        pending = {}
+        def delayed(**kwargs):
+            prior = self.f.pose["head_yaw"]
+            receipt = move(**kwargs)
+            pending.update(yaw=kwargs["yaw"],at=self.f.now+.7)
+            self.f.pose["head_yaw"] = prior
+            return receipt
+        def observe():
+            if pending and self.f.now >= pending["at"]:
+                self.f.pose["head_yaw"] = pending["yaw"]
+            return self.f.pose
+        self.f.controller.head_move, self.f.controller.observe = delayed, observe
+        result = self.f.search()
+        self.assertTrue(result["visual_centering"]["confirmed"])
+        self.assertEqual(len(self.f.moves),1)
+        self.assertGreaterEqual(result["visual_evidence"]["head_settled_mono"],
+                                self.f.moves[0][2]+.7+.25)
+
+
 if __name__ == "__main__":
     unittest.main()

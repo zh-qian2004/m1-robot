@@ -104,6 +104,20 @@ class PersonFusionTest(unittest.TestCase):
                          "post_vendor_head_aim_single_person")
         self.assertEqual(result["target"]["evidence"]["scan_times_mono"], [9.67, 9.91])
 
+    def test_post_aim_development_history_age_is_explicit_and_bounded(self):
+        values = fixture()
+        values[2]["history"][0]["stamp_mono"] = 9.49
+        values[4]["head_pose_samples"].insert(0,
+            {"yaw_deg":0., "pitch_deg":0., "received_mono":9.48, "sequence":0})
+        self.assertEqual(self.resolve(values, association_mode="post_vendor_head_aim")["reason"],
+                         "range_history_unavailable")
+        values[4]["development_range_history_max_age_seconds"] = .6
+        result = self.resolve(values, association_mode="post_vendor_head_aim")
+        self.assertTrue(result["available"], result)
+        values[4]["development_range_history_max_age_seconds"] = 1.01
+        self.assertEqual(self.resolve(values, association_mode="post_vendor_head_aim")["reason"],
+                         "invalid_development_range_history_age")
+
     def test_empirical_horizontal_bearing_path_avoids_unverified_optical_axes(self):
         values = fixture()
         config, frame, scan, camera, transforms, _ = values
@@ -317,6 +331,19 @@ class PersonFusionTest(unittest.TestCase):
         conflicting=copy.deepcopy(values[4]["head_pose_samples"][-1]);conflicting["yaw_deg"]=1.
         values[4]["head_pose_samples"].append(conflicting)
         self.assertEqual(self.resolve(values)["reason"],"head_feedback_sequence_reused")
+
+    def test_development_head_hold_is_bounded_by_verified_feedback_gap(self):
+        values=fixture();values[4]["head_pose_samples"].pop()
+        self.assertEqual(self.resolve(values)["reason"],"head_pose_window_uncovered")
+        values[4]["development_head_pitch_tolerance_deg"]=1.
+        result=self.resolve(values)
+        self.assertTrue(result["available"],result)
+        evidence=result["head_pose_evidence"]
+        self.assertEqual(evidence["coverage_kind"],"bounded_development_hold")
+        self.assertAlmostEqual(evidence["coverage_extrapolation_ms"],10.,places=6)
+        for sample in values[4]["head_pose_samples"]:
+            sample["received_mono"]-=.2
+        self.assertEqual(self.resolve(values)["reason"],"head_pose_window_uncovered")
 
     def test_real_eight_coefficient_rational_model_matches_high_precision_oracle(self):
         camera={"K":ROBOT_K,"D":ROBOT_D,"distortion_model":"rational_polynomial"}

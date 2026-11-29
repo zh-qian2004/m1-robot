@@ -189,7 +189,7 @@ class Motion:
 
     def emergency_stop(self, **kwargs):
         self.calls.append({"action": "EMERGENCY_STOP", **kwargs})
-        return {"accepted": True}
+        return {"accepted": True, "completion_confirmed": False}
 
 
 class Head:
@@ -298,7 +298,8 @@ class VisualSearchHead(Head):
         # virtual hardware clock advances through the movement duration.
         self.bridge.pending_head_pose = {"at": self.bridge.clock()+.6,
             "yaw": kwargs["yaw"], "pitch": self.controller.search_feedback_pitch}
-        return {"accepted": True}
+        return {"accepted": True, "submitted": True,
+                "yaw_deg": kwargs["yaw"], "pitch_command_deg": kwargs["pitch"]}
 
     def search_once(self, timeout, vendor_timeout=6, cancelled=None):
         started = self.bridge.clock()
@@ -326,6 +327,11 @@ class ReplayBridge:
         self.head = VisualSearchHead(self) if scenario in VISUAL_SEARCH_SCENARIOS else Head(self)
         self.perception = ApproachPerception(self.sources, self.sources, self.sources,
             self.sources.native_target, config={**self.config, "profile": self.profile}, clock=self.clock)
+        if isinstance(self.head, VisualSearchHead):
+            # Production main.py injects this exact callback. Keep the replay
+            # on the calibrated centering branch rather than its legacy
+            # no-callback compatibility path.
+            self.head.controller.visual_aim = self.perception.visual_aim
         self.controller = ApproachController(self.perception, self.session, self.sources,
             self.motion, config=self.config, clock=self.clock, auto_run=False)
         self.trace = []

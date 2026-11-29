@@ -124,6 +124,16 @@ def _bearing_interval(track, frame, camera, base_yaw_offset_deg=0.0):
     return [min(values), max(values)]
 
 
+def _bearing_center(track, frame, camera, base_yaw_offset_deg=0.0):
+    """Project the pixel midpoint, not the mean of nonlinear edge angles."""
+    _bearing_interval(track, frame, camera, base_yaw_offset_deg)
+    box = track["bbox_normalized"]
+    model = camera["horizontal_bearing_model"]
+    u = (box["x1"] + box["x2"]) * frame["source_width"] / 2
+    return base_yaw_offset_deg + model["robot_bearing_sign"] * math.degrees(
+        math.atan(model["tan_slope_per_pixel"] * u + model["tan_intercept"]))
+
+
 class PersonFusion:
     """Stateless resolution; a returned lock_context must be retained by its caller.
 
@@ -146,7 +156,7 @@ class PersonFusion:
         self.max_speed = float(self.config.get("max_relative_speed_m_s", 1.5))
         self.max_uncertainty = float(self.config.get("max_uncertainty_m", .35))
 
-    def _time(self, value, now, name, camera=None):
+    def _time(self, value, now, name, camera=None, max_age=None):
         stamp = value.get("source_capture_mono", value.get("stamp_mono"))
         uncertainty_ms = value.get("source_time_uncertainty_ms", value.get("time_uncertainty_ms", 0))
         basis = value.get("source_timestamp_kind", value.get("timestamp_kind"))
@@ -161,7 +171,10 @@ class PersonFusion:
         _require(isinstance(basis, str) and basis and "unavailable" not in basis, name+"_timestamp_basis_unavailable")
         _require(_number(uncertainty_ms) and 0 <= uncertainty_ms <= self.max_skew*1000, name+"_time_uncertainty_unavailable")
         uncertainty = uncertainty_ms/1000
-        _require(stamp <= now+.001 and now-stamp+uncertainty <= self.max_age, name+"_stale")
+        age_limit = self.max_age if max_age is None else max_age
+        _require(_number(age_limit) and self.max_age <= age_limit <= 1.0,
+                 name+"_age_limit_invalid")
+        _require(stamp <= now+.001 and now-stamp+uncertainty <= age_limit, name+"_stale")
         return float(stamp), uncertainty
 
     def _geometry(self, frame, camera, transforms):
@@ -230,10 +243,14 @@ class PersonFusion:
         latest = ordered[-1]["received_mono"]
         _require(now-latest <= reference["max_age_ms"]/1000, "head_pose_stale")
         before = [index for index, sample in enumerate(ordered) if sample["received_mono"] <= start]
-        _require(before and latest >= end, "head_pose_window_uncovered")
-        window = ordered[before[-1]:]
         max_gap = reference["max_sample_gap_ms"]/1000
-        _require(now-latest <= max_gap and all(0 < right["received_mono"]-left["received_mono"] <= max_gap+1e-9
+        development_hold = "development_head_pitch_tolerance_deg" in transforms
+        extrapolation = max(0., end-latest)
+        _require(before and (latest >= end or development_hold and extrapolation <= max_gap),
+                 "head_pose_window_uncovered")
+        window = ordered[before[-1]:]
+        latest_age_limit = (reference["max_age_ms"]/1000 if development_hold else max_gap)
+        _require(now-latest <= latest_age_limit and all(0 < right["received_mono"]-left["received_mono"] <= max_gap+1e-9
             for left, right in zip(window, window[1:])), "head_pose_feedback_gap")
         compensation = transforms.get("head_yaw_compensation") or {}
         dynamic = compensation.get("enabled") is True
@@ -272,6 +289,8 @@ class PersonFusion:
             "latest_pitch_deg":ordered[-1]["pitch_deg"], "feedback_age_ms":max(0.,now-latest)*1000,
             "samples":len(window), "coverage_start_mono":window[0]["received_mono"],
             "coverage_end_mono":latest, "timing_basis":"profile_verified_receipt_time_feedback",
+            "coverage_extrapolation_ms":extrapolation*1000,
+            "coverage_kind":"bounded_development_hold" if extrapolation else "measured_feedback",
             "dynamic_head_extrinsics_supported":dynamic,
             "base_yaw_offset_deg":base_yaw_offset,
             "compensation_scope":compensation.get("scope") if dynamic else None}
@@ -418,9 +437,14 @@ class PersonFusion:
                      and policy.get("transform_calibration_id") == transforms["calibration_id"], "range_association_unverified")
             post_aim = association_mode == "post_vendor_head_aim"
             previous = []
+            history_age = self.max_age
+            if post_aim and _number(transforms.get("development_range_history_max_age_seconds")):
+                history_age = float(transforms["development_range_history_max_age_seconds"])
+                _require(self.max_age <= history_age <= 1.0,
+                         "invalid_development_range_history_age")
             for old in scan.get("history", []):
                 try:
-                    ot, ou = self._time(old, now, "lidar_history")
+                    ot, ou = self._time(old, now, "lidar_history", max_age=history_age)
                     # The previous scan establishes short-term range
                     # consistency; it is not another projection of this exact
                     # camera frame.  In the single-static-caller post-aim mode,

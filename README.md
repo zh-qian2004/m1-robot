@@ -6,7 +6,7 @@
 
 声音方向、讲话事件、视觉人员、2D LiDAR、呼叫者关联和运动控制都是服务于该 Target 的子能力。声音方向只提供粗方向线索，不能单独决定身份、距离或直接驱动运动。
 
-## 当前状态（2026-11-29）
+## 当前状态（2026-11-30）
 
 **有问题：前半球 V2 尚未形成独立的端到端成功证据。**
 
@@ -17,7 +17,11 @@
 随后增加两条视觉快速路径以减少串行等待；同人锁定、LiDAR和厂家目标一致性继续执行。新路径的验证与部署见[链路提速报告](artifacts/search-latency-20261129/report.md)，模拟耗时不代表实机耗时。
 
 装车复测后补齐厂家Stop复位头姿的适配，并行视觉实机5.664秒确认原人物、无补扫；这是寻人组件结果。
-随后断电，22:29通电后连接与服务已恢复，代码和参数保持；当前充电、未装车，人物几何与实际靠近验证待离桩装车。见[装车复测报告](artifacts/search-fastpath-live-20261129/report.md)和[恢复核验](artifacts/power-recovery-runtime-20261129/report.md)。
+11月30日继续部署了校准视觉居中、受控track重编号、原始LiDAR/头姿回调历史和轻量诊断接口。
+现场无底盘诊断证明厂家polar依赖人脸：失败帧为`has_face=false/head_pose_valid=false/distance=-1`；
+历史日志同时保留一次厂家在约200ms内取得`1.80m/27.2°`人物目标的正向记录，所以尚不能判定FullPlan不可用。
+当前遥测为已装车但仍在充电，控制器空闲、双轮`0/0`；实际靠近测试仍需离开充电状态并让呼叫者面向机器人。
+见[人物几何诊断](artifacts/person-geometry-live-20261129/report.md)。
 
 ## 仓库结构
 
@@ -57,6 +61,7 @@ node deploy/audio-agent-edge/test/replay-approach-chain.mjs
 - [现场 TODO](FIELD_TODO.md)
 - [2026-11-28 工作日志](docs/worklogs/2026-11-28/README.md)
 - [2026-11-29 工作日志](docs/worklogs/2026-11-29/README.md)
+- [2026-11-30 工作日志](docs/worklogs/2026-11-30/README.md)
 - [前半球厂家接近链路](docs/architecture/caller-prelock-v2.md)
 - [几何路线只读审计](docs/architecture/geometric-route-audit.md)
 

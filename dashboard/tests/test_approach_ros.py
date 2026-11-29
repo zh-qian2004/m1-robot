@@ -230,6 +230,94 @@ class ApproachRosTest(unittest.TestCase):
         self.assertEqual(result["scan"]["ranges"], [1, 2, 3])
         self.assertEqual(result["vehicle"]["left_mileage_raw"], 100)
 
+    def geometry_snapshot(self):
+        return self.transport.sensor_snapshot(include_transforms=False,include_histories=False,
+                                              include_geometry_history=True)
+
+    def geometry_scan(self, index=0):
+        return self.transport.observe_scan([1.+index/100,2.,3.],frame_id="laser_frame",
+            angle_min=-1,angle_increment=1,range_min=.01,range_max=15,
+            stamp_seconds=1000+index/100,ros_now_seconds=1000+index/100+.1)
+
+    def test_geometry_histories_are_bounded_detached_and_keep_callback_timestamps(self):
+        for index in range(30):
+            self.clock.value=100.+index*.02
+            self.transport.observe_head([index,0,-2820,0])
+            self.geometry_scan(index)
+        value=self.geometry_snapshot()
+        heads,scans=value["head_history"],value["scan_history"]
+        self.assertEqual([item["sequence"] for item in heads],list(range(15,31)))
+        self.assertEqual([item["sequence"] for item in scans],list(range(23,31)))
+        self.assertEqual(heads[-1]["received_mono"],100.58)
+        self.assertEqual(scans[-1]["received_mono"],100.58)
+        self.assertAlmostEqual(scans[-1]["captured_mono"],100.48)
+        self.assertEqual(scans[-1]["header_stamp_seconds"],1000.29)
+        self.assertNotIn("age_ms",heads[-1])
+        self.assertNotIn("age_ms",scans[-1])
+        heads[-1]["raw"][0]=-999
+        scans[-1]["ranges"][0]=-999
+        again=self.geometry_snapshot()
+        self.assertEqual(again["head_history"][-1]["raw"][0],29)
+        self.assertEqual(again["scan_history"][-1]["ranges"][0],1.29)
+        self.assertEqual(again["scan"]["ranges"][0],1.29)
+
+    def test_geometry_history_expiration_and_missing_callbacks_do_not_fill_gaps(self):
+        stamps=[100.,100.15,100.55,101.,101.5]
+        for stamp in stamps:
+            self.clock.value=stamp
+            self.transport.observe_head([0,0,-2820,0])
+            self.geometry_scan()
+        value=self.geometry_snapshot()
+        self.assertEqual([item["received_mono"] for item in value["head_history"]],stamps)
+        self.assertEqual([item["received_mono"] for item in value["scan_history"]],stamps[2:])
+        self.assertAlmostEqual(value["head_history"][2]["received_mono"]-
+                               value["head_history"][1]["received_mono"],.4)
+        self.clock.value=103.01
+        expired=self.geometry_snapshot()
+        self.assertEqual(expired["head_history"],[])
+        self.assertEqual(expired["scan_history"],[])
+        # The latest cache remains explicitly old; history is never padded
+        # from it or stamped with this snapshot's newer time.
+        self.assertEqual(expired["head"]["received_mono"],101.5)
+        self.transport.observe_head([0,0,-2820,0])
+        fresh=self.geometry_snapshot()
+        self.assertEqual([(item["sequence"],item["received_mono"]) for item in fresh["head_history"]],[(6,103.01)])
+        self.assertEqual(fresh["scan_history"],[])
+
+    def test_geometry_history_option_avoids_camera_vehicle_histories_and_tf_work(self):
+        self.transport.observe_head([0,0,-2820,0])
+        self.geometry_scan()
+        default=self.transport.sensor_snapshot(include_transforms=False,include_histories=False)
+        self.assertNotIn("head_history",default)
+        self.assertNotIn("scan_history",default)
+        class Uncopyable:
+            def __deepcopy__(self,memo):
+                raise AssertionError("Unrelated diagnostic history was copied")
+        self.transport.vehicle_history.append(Uncopyable())
+        self.transport.camera_source_headers.append(Uncopyable())
+        before=list(self.transport.backend.lookups)
+        value=self.geometry_snapshot()
+        self.assertEqual(len(value["head_history"]),1)
+        self.assertEqual(len(value["scan_history"]),1)
+        self.assertNotIn("vehicle_history",value)
+        self.assertNotIn("camera_source_headers",value)
+        self.assertEqual(self.transport.backend.lookups,before)
+        self.assertEqual(value["snapshot_scope"],"current_cache_with_geometry_history_without_tf_lookup")
+
+    def test_closed_transport_does_not_accept_or_retimestamp_geometry_callbacks(self):
+        self.transport.observe_head([0,0,-2820,0])
+        self.geometry_scan()
+        before=self.geometry_snapshot()
+        self.transport.close()
+        self.clock.value+=.2
+        self.assertFalse(self.transport.observe_head([100,0,-2820,0]))
+        self.assertFalse(self.geometry_scan(1))
+        after=self.geometry_snapshot()
+        self.assertEqual(after["head_history"],before["head_history"])
+        self.assertEqual(after["scan_history"],before["scan_history"])
+        self.assertEqual(self.transport.sequences["head"],1)
+        self.assertEqual(self.transport.sequences["scan"],1)
+
     def test_head_feedback_scales_yaw_and_pitch_independently_and_rejects_partial(self):
         self.assertTrue(self.transport.observe_head([1234, 5, -2567, 9]))
         head = self.transport.sensor_snapshot()["head"]

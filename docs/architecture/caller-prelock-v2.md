@@ -215,3 +215,25 @@ HTTP预算23秒、Client Action预算28秒；内部姿态、扫描、传感器�
 加`--execute`才短时启用厂家polar生产者并保存视觉框、LiDAR与头姿元数据，结束释放自己的准备token；
 复用生产融合和厂家匹配函数，始终标记`caller_binding_verified=false`、`motion_ready=false`。
 独立头姿采样避免慢联合HTTP快照造成假反馈缺口；原200ms间隔门保持，超出就报告未知，不能宣称预锁通过。
+
+## 生产缓存与校准视觉居中（2026-11-30）
+
+感知后台保存ROS回调的原始时间戳和序列，不在HTTP读取时重打时间。每个生产记录保留当前scan、
+两个前序scan和最多16个头部反馈；两个前序scan足以验证静止目标的短时距离一致性，避免八份完整
+LaserScan数组在10Hz记录中持续复制。诊断接口`/api/approach/diagnostics/observations`可用
+`latest_only=true`只返回最新记录、两个scan历史和八个头部反馈。它不轮询传感器、不建立锁、
+不取图、不录音，也不授权运动。
+
+开发范围的`post_vendor_head_aim`允许前序scan最多保留1秒，但当前scan、视觉和厂家目标仍使用原来的
+新鲜度/同步门。头部在无其他控制者且反馈值保持稳定时，可以在已验证的最大反馈间隔内做短时零阶保持；
+输出记录`coverage_extrapolation_ms`和`coverage_kind`。严格产品路径不启用这两个开发字段。
+
+视觉人员出现但未居中时，使用经验水平角模型计算目标yaw并只下发一次厂家高层头部命令。确认条件包括
+命令提交、实际yaw/pitch、同profile、新帧和身份。机械限位处允许残差保留，但初末未裁剪方向必须一致。
+大水平转头可能使detector重建track；仅当水平命令幅度超过居中容差、同epoch唯一人物且标定机身方向
+保持一致时，允许一次受控track迁移。纯俯仰恢复、未实际发命令或方向变化时，track变化一律拒绝。
+
+厂家polar生产者位于`/vision`并依赖人脸。现场失败帧明确为`has_face=false`、
+`head_pose_valid=false`、`distance=-1`；历史正向帧为`1.80m/27.2°`。因此body detector看到人不等于
+厂家FullPlan已有目标。首次V2现场验收要求呼叫者面向机器人，同时通过仓库人物/LiDAR和厂家人脸polar；
+不能因无脸样本的`target_lost`直接切换Navigation或自研控制器。

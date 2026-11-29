@@ -84,6 +84,7 @@ HEAD_TRACKING = HeadTrackingController(
     STORE.audio_source_localization,
     visual_target=STORE.audio_visual_target,
     search_vision=lambda: APPROACH_PERCEPTION.search_vision(),
+    visual_aim=lambda evidence: APPROACH_PERCEPTION.visual_aim(evidence),
     head_move=lambda **kwargs: HEAD_COMMAND.move(**kwargs),
     search_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("pitch_command_deg", 0.),
     search_feedback_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("expected_feedback_pitch_deg"),
@@ -494,6 +495,17 @@ async def approach_status(operation_id: str | None = None):
         return APPROACH.snapshot(operation_id)
     except ApproachError as error:
         return _control_error(error)
+
+
+@app.get("/api/approach/diagnostics/observations")
+async def approach_diagnostic_observations(seconds: float = 2., latest_only: bool = False):
+    """Read existing perception metadata; never polls or prepares hardware."""
+    try:
+        return await asyncio.to_thread(
+            APPROACH_PERCEPTION.diagnostic_observations,
+            recent_seconds=seconds, latest_only=latest_only)
+    except ValueError as error:
+        return JSONResponse(status_code=422, content={"error": str(error)})
 
 
 @app.post("/api/approach/resolve")

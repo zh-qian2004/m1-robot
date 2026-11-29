@@ -32,6 +32,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--allow-charging-head-only", action="store_true",
+        help="Permit this no-base head diagnostic while charging; wheel motion remains impossible")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     report = {"schema": "m1-caller-search-check/v1",
@@ -54,10 +56,11 @@ def main(argv=None):
                     or any((head.get("vendor") or {}).get(k) for k in
                            ("active", "pending_start", "owns_session", "full_tracking_active"))):
                 raise RuntimeError("another head or approach owner is active")
-            if (robot.get("is_on_car") != 1 or robot.get("is_charging")
-                    or robot.get("is_on_charger") or
+            charging = bool(robot.get("is_charging") or robot.get("is_on_charger"))
+            if (robot.get("is_on_car") != 1 or charging and not args.allow_charging_head_only or
                     any(robot.get(k) != 0 for k in ("left_wheel_speed", "right_wheel_speed"))):
                 raise RuntimeError("robot must be mounted, off charger and stopped")
+            report["charging_head_only_exception"] = bool(charging and args.allow_charging_head_only)
             anchor = request(args.base_url, "/api/approach/sensors").get("server_mono")
             if not isinstance(anchor, (int, float)):
                 raise RuntimeError("robot monotonic clock unavailable")
@@ -89,6 +92,7 @@ def main(argv=None):
             report["evidence_source"] = search.get("evidence_source")
             report["search_timings"] = search.get("timings")
             report["post_stop_correction"] = search.get("post_stop_correction")
+            report["visual_centering"] = search.get("visual_centering")
             report["restore_confirmed"] = (sweep.get("restoration") or {}).get("confirmed")
             report["base_stopped_after"] = all(robot_after.get(key) == 0 for key in
                 ("left_wheel_speed", "right_wheel_speed"))
@@ -107,7 +111,7 @@ def main(argv=None):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
     print(json.dumps({key: report.get(key) for key in ("executed", "search_completed",
-        "search_requested", "person_observed", "evidence_source", "search_timings", "post_stop_correction",
+        "search_requested", "person_observed", "evidence_source", "search_timings", "post_stop_correction", "visual_centering",
         "search_coverage_complete", "search_objective_met", "restore_confirmed", "base_stopped_after",
         "cleanup_confirmed", "passed", "prelock_reason", "error")}, ensure_ascii=False))
     return 1 if report.get("error") or report.get("passed") is False else 0
