@@ -39,6 +39,17 @@ receipt-time 代替尚未独立标定的产品级采集延迟，但不会跳过�
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；
 结束时释放自己启用的生产者，不停止外部已有生产者。
 
+## Agent 工具边界
+
+端侧 `m1_approach_caller` 只接受与当前 tool-call 精确匹配的 turn 上下文，再从 speaker/utterance
+服务取得该轮讲话时间窗。上下文缺失、讲话尚未就绪或调用期间被新轮次覆盖时直接返回
+`needs_target`，不会退回旧的固定向前动作。Dashboard 的完整 prelock 响应在工具层压缩为
+`call_event_id`、方向证据、目标位置、锁定门和失败原因，避免厂家准备细节或大对象占满实时工具结果。
+
+发布 `edge-20261129-045830-fa27703-fc435986` 已完成这一切换；部署冒烟只验证无上下文的
+fail-closed 路径，机器人保持 `idle`、轮速 `0/0`。该版本尚不启动 FullPlan，因此它完成的是
+V2 的呼叫绑定与预锁入口，不是主动靠近 Target。
+
 ## LiDAR 自恢复
 
 Approach ROS transport 为 `/lidar_enable`（`std_srvs/srv/Trigger`）维护无重叠、带超时的恢复器。

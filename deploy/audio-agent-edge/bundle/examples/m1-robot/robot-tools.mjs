@@ -23,8 +23,6 @@ const TERMINAL_MOTION_PHASES = new Set([
   'state_mismatch', 'cancelled',
 ])
 
-const MVP_APPROACH_DURATION_MS = 1_500
-
 const VEHICLE_ACTIONS = Object.freeze({
   m1_mount_cart: {
     commandId: 'visual_get_on_car',
@@ -365,6 +363,49 @@ function summarizeSoundLocalization(payload, { maxAgeMs = 2_000 } = {}) {
   }
 }
 
+function summarizeCallerPrelock(result) {
+  const direction = result?.direction && typeof result.direction === 'object'
+    ? result.direction : {}
+  const target = result?.target && typeof result.target === 'object'
+    ? result.target : null
+  const position = target?.position_base_m && typeof target.position_base_m === 'object'
+    ? target.position_base_m : null
+  return {
+    schema: result?.schema ?? 'm1-caller-prelock/v1',
+    call_event_id: result?.call_event_id ?? direction.call_event_id ?? null,
+    status: result?.status ?? 'not_found',
+    reason: result?.reason ?? null,
+    blocking_reasons: Array.isArray(result?.blocking_reasons)
+      ? result.blocking_reasons.slice(0, 12) : [],
+    direction: {
+      available: direction.available === true,
+      reason: direction.reason ?? null,
+      utterance_id: direction.utterance_id ?? null,
+      azimuth_deg: Number.isFinite(Number(direction.azimuth_deg))
+        ? Number(direction.azimuth_deg) : null,
+      sector: direction.sector ?? null,
+      frame: direction.frame ?? null,
+      analysis_interval_mono: Array.isArray(direction.analysis_interval_mono)
+        ? direction.analysis_interval_mono.slice(0, 2) : null,
+    },
+    target_lock_verified: result?.target_lock_verified === true,
+    native_target_lock_verified: result?.native_target_lock_verified === true,
+    motion_ready: result?.motion_ready === true,
+    movement_requested: result?.movement_requested === true,
+    movement_started: result?.movement_started === true,
+    target: target ? {
+      track_id: target.track_id ?? null,
+      bearing_deg: Number.isFinite(Number(target.bearing_deg)) ? Number(target.bearing_deg) : null,
+      distance_m: Number.isFinite(Number(target.distance_m)) ? Number(target.distance_m) : null,
+      position_base_m: position ? {
+        x: Number.isFinite(Number(position.x)) ? Number(position.x) : null,
+        y: Number.isFinite(Number(position.y)) ? Number(position.y) : null,
+      } : null,
+      sequence: target.sequence ?? null,
+    } : null,
+  }
+}
+
 export class M1RobotTools {
   constructor({ dashboard, speakers = null, expressions = null, textDisplay = null, maxMoveMs = 3_000,
     delay = ms => new Promise(resolve => setTimeout(resolve, ms)), publishApproachEvent = null,
@@ -545,9 +586,9 @@ export class M1RobotTools {
           additionalProperties: false,
         }))
     }
-    if (this.moveDirections.includes('forward')) {
+    if (this.speakers) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。本实验室 MVP 假定只有一名用户且用户位于机器人正前方；工具会让机器人向前移动 ${MVP_APPROACH_DURATION_MS} ms 后自动停止。它不执行声源定位、人员识别、避障或精确到达，不要先查询状态，也不要改用开放任务。`, {
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具把本轮讲话绑定到声源方向，并用厂家唤醒转头后的视觉、头姿、LiDAR 和 polar 做无底盘预锁。定位或一致性未通过时保持停止，绝不静默退回固定向前。locked 只表示找到候选，不表示已经移动或到达。`, {
           type: 'object',
           properties: {
             reason: { type: 'string', maxLength: 200 },
@@ -694,53 +735,29 @@ export class M1RobotTools {
   }
 
   async #approachCaller(args) {
-    await this.#assertApproachCallerReady()
-    const result = await this.#move({
-      direction: 'forward',
-      duration_ms: MVP_APPROACH_DURATION_MS,
-      reason: args.reason || 'user requested the robot to approach',
-    })
+    const context = this.approachContext.take(args)
+    if (!context || !this.speakers?.approachUtterance) return {
+      status: 'needs_target', reason: 'trusted_voice_turn_unavailable',
+      started: false, completion_confirmed: false,
+    }
+    const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
+    if (binding.status !== 'ready') return binding
+    if (!this.approachContext.isCurrent(context)) return {
+      status: 'needs_target', reason: 'voice_turn_superseded',
+      started: false, completion_confirmed: false,
+    }
+    const result = summarizeCallerPrelock(await this.dashboard.approachPrelock(binding.utterance))
     return {
       ...result,
-      behavior: 'approach_caller_mvp',
-      scope: 'single_caller_directly_ahead',
-      localization_used: false,
+      behavior: 'caller_prelock_v2',
+      scope: 'single_static_caller_front_hemisphere',
+      localization_used: true,
+      started: result?.movement_started === true,
+      completion_confirmed: false,
       precise_arrival_confirmed: false,
-    }
-  }
-
-  async #assertApproachCallerReady() {
-    const state = typeof this.dashboard.locomotionState === 'function'
-      ? await this.dashboard.locomotionState()
-      : await this.dashboard.currentState()
-    const mount = vehicleMountInterlock(state)
-    if (!mount.known) {
-      throw new DashboardError(
-        'motion_mode_unavailable',
-        '无法确认机器人是否已正确安装在轮式底座上，未执行靠近动作。',
-        {
-          detail: {
-            executed: false,
-            blocked_by: 'mount_state_unknown',
-            user_message: '我现在无法确认轮式底座状态，所以没有移动。',
-            mount,
-          },
-        },
-      )
-    }
-    if (!mount.onVehicle) {
-      throw new DashboardError(
-        'robot_not_mounted',
-        '机器人当前未检测到轮式底座，未执行靠近动作。请确认底座已开机且机器人已压紧、锁定到位。',
-        {
-          detail: {
-            executed: false,
-            blocked_by: 'wheel_base_not_ready',
-            user_message: '我没有检测到轮式底座，所以没有移动。请检查底座电源以及卡脚和触点是否到位。',
-            mount,
-          },
-        },
-      )
+      user_message_rule: result?.status === 'locked'
+        ? 'A caller candidate was prelocked, but the robot has not moved or arrived.'
+        : 'The caller was not prelocked; say the robot stayed stopped and report the reason briefly.',
     }
   }
 
@@ -892,7 +909,8 @@ export class M1RobotTools {
 }
 
 export {
-  MOVE_IDS, MVP_APPROACH_DURATION_MS, summarizeMotionStatus, summarizeOperation, summarizePeople, summarizeSoundLocalization,
+  MOVE_IDS, summarizeMotionStatus, summarizeOperation, summarizePeople, summarizeSoundLocalization,
+  summarizeCallerPrelock,
   summarizeVisionStatus,
   vehicleMountInterlock,
 }

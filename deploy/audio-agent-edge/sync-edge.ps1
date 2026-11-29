@@ -57,6 +57,7 @@ try {
     # reproduced from the m1-robot commit that documents and tests it.
     Copy-File (Join-Path $bundle 'examples/m1-robot/robot-tools.mjs') 'examples/m1-robot/robot-tools.mjs'
     Copy-File (Join-Path $bundle 'examples/m1-robot/dashboard-client.mjs') 'examples/m1-robot/dashboard-client.mjs'
+    Copy-File (Join-Path $bundle 'examples/m1-robot/approach-context.mjs') 'examples/m1-robot/approach-context.mjs'
     Copy-File (Join-Path $bundle 'examples/m1-robot/profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $bundle 'examples/m1-robot/m1-robot.config.edge.json') 'examples/m1-robot/m1-robot.config.edge.json'
     foreach ($relative in @('package.json', 'package-lock.json', 'edge-health.mjs',

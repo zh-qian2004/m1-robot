@@ -91,3 +91,17 @@
 
 设计说明：[前半球呼叫者预锁 V2](../../architecture/caller-prelock-v2.md)
 
+### Agent “过来”入口切换到 V2 预锁
+
+- `m1_approach_caller` 不再执行正前方固定 `1500 ms` 前进；它现在精确绑定当前 tool-call 的
+  turn utterance，并调用 `/api/approach/prelock`。缺失可信上下文、方向或人员锁时保持停止，
+  不会静默退回盲目前进。
+- 工具只返回 `call_event_id`、讲话分析窗、粗方向、人员/LiDAR 目标、厂家一致性门和失败原因；
+  `locked` 明确只表示预锁候选，不表示机器人已经移动或到达。
+- 修复发布覆盖清单，确保仓库版本的 `approach-context.mjs` 与 `robot-tools.mjs` 一起进入 release，
+  避免本机测试逻辑被上游副本覆盖。
+- 本机端侧工具回归 `5/5` 通过；发布版无上下文 fail-closed 冒烟返回
+  `trusted_voice_turn_unavailable`，随后 Dashboard 确认 controller `idle`、轮速 `0/0`。
+- 已发布并激活 `edge-20261129-045830-fa27703-fc435986`；Gateway、Qwen 后台均为 `ready`，
+  上一版 `edge-20261128-175014-fa27703-3f92e620` 保留可回滚。
+

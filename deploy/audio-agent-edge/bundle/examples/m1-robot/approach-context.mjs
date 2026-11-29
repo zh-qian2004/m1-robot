@@ -34,7 +34,9 @@ export class ApproachToolContext {
   observe(event = {}, metadata = {}) {
     if (metadata.replayed) return
     if (event.type === 'turn.started') this.turnId = String(event.turnId || '')
-    if (event.type !== 'tool.call' || event.name !== 'm1_approach_person' || !event.callId) return
+    if (event.type !== 'tool.call'
+      || !['m1_approach_person', 'm1_approach_caller'].includes(event.name)
+      || !event.callId) return
     if (event.status !== 'received') { this.pending.delete(event.callId); return }
     if (!event.turnId) return
     this.pending.set(event.callId, { callId: event.callId, turnId: event.turnId,
