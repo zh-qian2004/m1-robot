@@ -188,3 +188,21 @@
 - 新 Target 仍是“有问题”：尚无前左 FullPlan 启动、真实靠近和到达停止证据。下一步仍是同一站位
   自然呼叫一次，不补采音频。
 
+### 前左第三次全链实测、异步感知配对与唤醒时延修复
+
+- operation `a4ffa5ca41c84716893b38db7f2a3146` 在 HeadOnly 后没有启动 FullPlan：第一次预锁得到
+  `lidar_stale`，有界重试后得到 `sensor_time_mismatch`；全程双轮保持停止。
+- 根因不是视觉或 LiDAR 持续离线，而是串行 HTTP snapshot 中“同一 record”被错误当作同步采样；同时
+  预锁重复深拷贝完整 30 秒 LiDAR history，两个尝试分别耗时约 4.8 秒和 3.8 秒。
+- 感知层现只复制最近窗口，按真实采集时间跨 record 选择视觉—LiDAR 同步对，保留更早同步 scan 做
+  范围时序核对；`sensor_time_mismatch/range_history_unavailable` 加入原有 8 秒静止重试集合，未降低
+  `max_skew` 或时间不确定度门。
+- 唤醒日志显示 KWS 及时命中，但冷建 Realtime 约 `830 ms`，唤醒词被送入模型后直到约 5 秒才开始
+  播报，用户后续命令与播报重叠。待机现在预热 provider；检测前的关键词缓存不再送给模型，检测后的
+  命令音频继续缓存到 `voice.ready`。
+- Dashboard 全量回归 `365 passed, 8 skipped, 37 subtests passed`；唤醒/Realtime 定向回归
+  `59/59`。Dashboard PID `13532`，备份位于
+  `/userdata/developer/dashboard/backups/20261129-approach-sync-fix/`；Agent 激活
+  `edge-20261129-082437-fa27703-29859ff2`。最终 Agent online、Gateway/Qwen ready、wake_word waiting。
+- V2 仍为“有问题”：修复已部署，但尚未取得前左 FullPlan 启动、靠近和到达停止的复测证据。
+

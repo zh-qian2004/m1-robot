@@ -23,5 +23,14 @@ for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIEN
   'robotTools.closeApproachObservation()']) {
   if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
 }
+const wakeWord = await readFile(join(root, 'examples/m1-robot/wake-word.mjs'), 'utf8')
+if (!wakeWord.includes('discarded_keyword_audio_ms: discardedAudioMs')) {
+  throw new Error('M1 local wake keyword suppression is not present in the release')
+}
+const realtimeRuntime = await readFile(join(root, 'server/src/voice/realtime-session-runtime.mjs'), 'utf8')
+if (!realtimeRuntime.includes('first local')
+  || !realtimeRuntime.includes('keyword does not pay the cold Realtime connection cost')) {
+  throw new Error('M1 sleeping Realtime prewarm is not present in the release')
+}
 console.log(JSON.stringify({ release: manifest.release, commit: manifest.sourceCommit,
   dirty: manifest.sourceDirty, files: manifest.files.length, tree }))

@@ -64,6 +64,8 @@ try {
     $stageRelative = $stageFullPath.Substring($repositoryPrefix.Length).Replace('\', '/')
     Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', "--directory=$stageRelative",
         (Join-Path $base 'overlays/m1-main-approach-lifecycle.patch'))
+    Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', "--directory=$stageRelative",
+        (Join-Path $base 'overlays/wake-latency.patch'))
     # Robot-specific behavior is versioned in this repository. Overlay these
     # files after importing the shared Qwen Agent source so a release can be
     # reproduced from the m1-robot commit that documents and tests it.

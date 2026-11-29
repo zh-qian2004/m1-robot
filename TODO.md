@@ -54,7 +54,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 | 声源定位 | 六通道采集、几何 SRP/指纹模型、四方向开发录音和 `m1_locate_sound` 已存在；运行时 discontinuity 后 DSP 能重新完成预热 | 2026-11-29 前左实测的短指令窗内没有形成两帧有效自研 DOA | 自研 DOA 可用时保留精确绑定；不足时复用本次本地执行且确认看到人的厂家 HeadOnly 头向作单人粗方向，视觉/LiDAR 仍负责目标锁定 |
 | 头部搜索 | 头部控制、姿态反馈和视觉服务均在线 | 尚无“声源角 → 头部目标角 → 有限扫描 → 恢复中位”的任务状态机 | 新增只转头不动底盘的搜索器 |
 | 视觉人员 | 人员检测/跟踪在线；经验水平角映射在留出点约 `0.05°/1.36°` 误差 | 非锚点帧精确采集时间未冻结；头部大角度下目标角转换未验收 | V2 先使用有界新鲜度与实时头姿，保留严格时序门作产品化增强 |
-| 2D LiDAR | `/lidar_enable` 后可获得约 440 个有效点；前方/左前方视觉—LiDAR 簇关联已验证 | 第二次前左实测在预锁瞬间出现一次 `lidar_stale` | 已增加最多 8 秒的有界静止重试；持续不可用仍失败关闭，用于启动前/运行中独立核对厂家人物目标和最终距离 |
+| 2D LiDAR | `/lidar_enable` 后可获得约 440 个有效点；前方/左前方视觉—LiDAR 簇关联已验证 | 第三次前左实测暴露串行 HTTP record 内视觉与 scan 不同步 | 已按真实采集时间跨 record 配对，只复制最近窗口；`lidar_stale/scan_unavailable/sensor_time_mismatch/range_history_unavailable` 在 8 秒内保持静止重试，未放宽时序门 |
 | 人员—LiDAR 融合 | 已实现 `empirical_horizontal_bearing_lidar_2d`、目标锁和不确定度输出 | 完整 profile 被产品级时序与厂家映射门阻断 | 降低到实验室开发门，用作厂家目标一致性监测与 Navigation 备选目标 |
 | 几何路线 | `/api/approach/route-audit` 已能生成“横移对齐 → 前进 → 停止”的 dry-run | 只读、`movement_authorized=false`；重复实现厂家已有规划能力 | 保留为最终兜底，不继续作为当前主线扩展 |
 | 行程观测 | 厂家车辆反馈有左右里程/速度原始字段 | 单位未验证；Dashboard 未确认刚才实际位移 | 先用于运行/停住诊断；厂家后端负责控制闭环，后续再补单位标定 |
@@ -92,6 +92,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 - [x] `m1_approach_caller` 精确取得当前 tool-call 对应的 turn utterance；Dashboard 从该讲话时间窗生成稳定 `call_event_id` 和 utterance id。缺失或被新轮次覆盖时 fail closed。
 - [x] speaker 片段关联改为必须与当前 turn 在 receive-time 上真实重叠；3 秒音频 pre-roll 只用于保留语音开头，不再把机器人上一句 TTS 尾声绑定到用户本轮“过来”。
+- [x] 唤醒词改为纯本地控制信号：待机时预热 Realtime，检测前关键词缓存不送入模型，检测后的命令音频继续缓存，避免约 5 秒问候播报与“过来”命令重叠。
 - [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
 - [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
 - [x] 短指令内自研 DOA 不足时，只允许使用本地刚执行、feedback `5`、正常 stop 且带单调时钟锚点的厂家 HeadOnly 人员结果；以实际头部 yaw 作为单人粗方向，客户端不能注入该后备证据。
@@ -188,9 +189,9 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。前左两次实测都确认讲话绑定和 HeadOnly 找人成功；首次暴露的工具超时与 DOA 错误硬门已经修复，第二次暴露的瞬时 `lidar_stale` 立即终止和 lifecycle 无发布器也已修复并发布。当前顺序为：
+Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。前三次前左实测均到达 HeadOnly/预锁阶段；首次暴露的工具超时与 DOA 硬门、第二次的瞬时 `lidar_stale` 与 lifecycle 发布缺口、第三次的异步视觉—LiDAR 配对和唤醒问候重叠均已修复并发布。当前顺序为：
 
-1. 保持前左站位再做一次自然“过来”端到端实测，验证 HeadOnly 后备方向能否进入唯一人物/LiDAR/polar 预锁并启动 FullPlan；
+1. 保持前左站位再做一次自然“过来”端到端实测，验证按时间戳配对和有界重试能否进入唯一人物/LiDAR/polar 预锁并启动 FullPlan，同时观察唤醒后命令是否不再被问候播报打断；
 2. 根据同一套日志完成正前、前右两个代表点，不再把内部状态逐项播报给用户；
 3. 若边缘点仅因目标未入视野失败，再实现有限头部补扫和任务结束中位恢复；
 4. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制；

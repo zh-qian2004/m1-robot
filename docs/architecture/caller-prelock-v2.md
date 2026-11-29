@@ -41,6 +41,11 @@
 receipt-time 代替尚未独立标定的产品级采集延迟，但不会跳过以下条件：本轮讲话绑定、前半球、
 新鲜帧、头姿在融合窗内稳定、唯一兼容人员、LiDAR 前景形状、厂家目标一致性。
 
+视觉结果与 LiDAR scan 分别异步发布，HTTP 轮询的同一 record 不代表同一采集时刻。预锁现在只复制
+最近的感知窗口，按各自 `source_capture_mono/stamp_mono` 跨 record 选择满足既有 `max_skew` 的最新
+scan，并保留更早的同步 scan 做距离时序一致性检查；没有同步对时不放宽门槛，只在 8 秒 acquisition
+期限内保持底盘停止并重试 `sensor_time_mismatch/range_history_unavailable`。
+
 `/api/approach/direction` 与 `/api/approach/prelock` 均声明
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；
 结束时释放自己启用的生产者，不停止外部已有生产者。
@@ -80,6 +85,10 @@ pre-roll 不再参与关联，因此机器人上一句 TTS 尾声不会与当前
 最长 6 秒 HeadOnly、预锁和 FullPlan 启动的有界链路。首次前左实测中 HeadOnly 已得到 feedback
 `5` 并正常停止，但旧版因工具 5 秒超时和短指令 DOA 两帧硬门没有启动 FullPlan；当前发布已修复
 这两个入口问题，仍等待同站位复测形成真实运动证据。
+
+待机唤醒链路将 Realtime provider 预先建连但保持输入静音。本地 KWS 命中时，“你好 M1”之前的缓存
+只作为本地控制证据丢弃，不再回放成模型用户轮；检测后的“过来”等命令音频仍在 `voice.ready` 前缓存。
+这消除了模型先回答唤醒词、再与真正命令重叠的约 5 秒交互路径。
 
 ## LiDAR 自恢复
 

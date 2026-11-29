@@ -231,6 +231,38 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertFalse(result["movement_requested"])
         self.assertFalse(result["movement_started"])
 
+    def test_inputs_pair_vision_with_timestamped_scans_across_poll_records(self):
+        provider,source,_=self.build()
+        # The detector publishes a delayed frame while LiDAR keeps advancing.
+        # The newest HTTP record is deliberately mismatched; two prior scans
+        # are valid for the detector capture interval.
+        for now in (9.4,9.5,9.6,9.7,9.8,9.9,10.0):
+            source.set_frame(now)
+            source.vision["result"]["source_capture_mono"]=9.72
+            source.sensors["scan"]["captured_mono"]=now
+            provider.poll_once()
+        records=provider._records(recent_seconds=1.)
+        for record in records:
+            record["vision"]["result"]["source_capture_mono"]=9.72
+
+        _,scan,_,_=provider._inputs(records[-1],records,development=True)
+
+        self.assertAlmostEqual(scan["stamp_mono"],9.9)
+        self.assertTrue(any(abs(old["stamp_mono"]-9.8)<1e-9 for old in scan["history"]))
+        self.assertNotAlmostEqual(scan["stamp_mono"],10.0)
+
+    def test_prelock_does_not_copy_old_lidar_backlog(self):
+        provider,source,_=self.build()
+        self.populate(provider,source)
+        class PoisonOldScan:
+            def __deepcopy__(self,memo):raise AssertionError("old scan copied on prelock path")
+        provider.history.appendleft({"collected_mono":-15.,"sound":{},
+                                     "sensors":{"scan":{"ranges":PoisonOldScan()}}})
+
+        result=provider.prelock_call(utterance())
+
+        self.assertTrue(result["available"],result)
+
     def test_development_prelock_uses_documented_vendor_polar_contract_without_authorizing_strict_profile(self):
         profile=make_profile()
         profile["native_target_mapping"]={"verified":False,"reason":"strict_mapping_unverified"}

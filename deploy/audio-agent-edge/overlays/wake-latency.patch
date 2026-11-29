@@ -1,0 +1,47 @@
+diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
+--- a/examples/m1-robot/wake-word.mjs
++++ b/examples/m1-robot/wake-word.mjs
+@@ -111,20 +111,19 @@ export class M1WakeWord {
+     // is queued separately, so input.unmute can overtake it and skip ensure().
+     if (!this.sendGateway({ type: 'wake' })
+       || !this.sendGateway({ type: 'input.unmute' })) return false
+-    // Extra ASR retention is a safety margin, not six seconds to replay on
+-    // every fast KWS wake. Retain only the actual phrase plus inference lag.
+-    const desiredMs = Number.isFinite(lookbackMs) ? lookbackMs : 3000 + (this.runtime.pendingAudioMs || 0)
+-    const keepBytes = Math.ceil(Math.max(1000, Math.min(6000, desiredMs))) * 32
+-    while (this.ringBytes > keepBytes && this.ring.length) {
+-      const first = this.ring[0], excess = this.ringBytes - keepBytes
+-      if (first.length <= excess) { this.ring.shift(); this.ringBytes -= first.length }
+-      else { this.ring[0] = first.subarray(excess); this.ringBytes -= excess }
+-    }
++    // The keyword is a local control signal, not a conversational user turn.
++    // Replaying it makes the model answer the greeting and speak over the
++    // command that follows. Drop only audio captured through detection;
++    // accept() buffers every subsequent command frame until voice.ready.
++    const discardedAudioMs = this.ringBytes / 32
++    this.clearRing()
+     this.sleeping = false
+     this.onWake()
+     this.lastActivity = detectedAt
+     this.runtime.reset()
+-    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好M1', source, detected_at_ms: detectedAt })
++    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好M1', source,
++      detected_at_ms: detectedAt, discarded_keyword_audio_ms: discardedAudioMs,
++      detector_lookback_ms: Number.isFinite(lookbackMs) ? lookbackMs : null })
+     this.report()
+     this.flush()
+     return true
+diff --git a/server/src/voice/realtime-session-runtime.mjs b/server/src/voice/realtime-session-runtime.mjs
+--- a/server/src/voice/realtime-session-runtime.mjs
++++ b/server/src/voice/realtime-session-runtime.mjs
+@@ -1080,6 +1080,10 @@ export function createRealtimeSessionRuntime({
+         if (event.wakeWordOnly === true) {
+           if (negotiatedCapabilities.includes('client.presence')) enterSleep()
+           else requestExplicitSleep()
++          // Presence sleep mutes upstream audio but intentionally retains a
++          // provider session. Establish it now as well, so the first local
++          // keyword does not pay the cold Realtime connection cost.
++          realtimeSession.ensure().catch(reportFrontendError)
+         } else if (inputEnabled || outputEnabled) {
+           realtimeSession.ensure().catch(reportFrontendError)
+         }

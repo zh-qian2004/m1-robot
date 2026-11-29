@@ -435,7 +435,12 @@ class ApproachController:
 
     def _retry_acquisition(self, op, reasons):
         """Keep a prepared, stationary operation alive across brief LiDAR gaps."""
-        retryable = {"scan_unavailable", "lidar_stale"}
+        # Capture sources publish independently.  These reasons describe a
+        # transient absence of a synchronized pair, not a contradictory
+        # target, so keep the robot stationary and retry within the same
+        # bounded acquisition deadline.
+        retryable = {"scan_unavailable", "lidar_stale",
+                     "sensor_time_mismatch", "range_history_unavailable"}
         reasons = [str(reason) for reason in reasons if reason]
         if not reasons or any(reason not in retryable for reason in reasons):
             return False

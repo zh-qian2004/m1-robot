@@ -386,6 +386,18 @@ class ApproachPerception:
                     selected.reverse()
             return copy.deepcopy(selected)
 
+    def _sound_records(self):
+        """Copy only the fields needed to bind an utterance to sound.
+
+        Raw LiDAR ranges dominate the perception history size.  Direction
+        binding never reads them, so copying the complete 30-second history
+        here needlessly stalls the acquisition thread just before motion.
+        """
+        with self.lock:
+            return [{"collected_mono": record["collected_mono"],
+                     "sound": copy.deepcopy(record.get("sound") or {})}
+                    for record in self.history]
+
     def _timing(self, name):
         return (self.profile.get("timing") or {}).get(name) or {}
 
@@ -464,8 +476,12 @@ class ApproachPerception:
         else:
             vision = frame
         sensors = record.get("sensors") or {}
-        scan = self._normal_time(sensors.get("scan") or {}, "lidar", development=development)
-        history, seen = [], {scan.get("sequence", scan.get("stamp_mono"))}
+        # HTTP snapshots are collected sequentially.  A detector result and a
+        # LiDAR scan from the same poll record therefore need not represent
+        # the same instant.  Pair by their capture timestamps across the
+        # recent history instead of treating request co-location as temporal
+        # synchronization.
+        scans, seen = [], set()
         for old in reversed(records):
             if old["collected_mono"] > record["collected_mono"]:
                 continue
@@ -476,12 +492,25 @@ class ApproachPerception:
             seen.add(key)
             try:
                 previous = self._normal_time(previous, "lidar", development=development)
-                if previous["stamp_mono"] < scan["stamp_mono"]:
-                    history.append(previous)
+                scans.append(previous)
             except ValueError:
                 pass
-            if len(history) >= 3:
-                break
+        if scans:
+            vision_stamp = frame["stamp_mono"]
+            vision_uncertainty = frame["time_uncertainty_ms"] / 1000
+            synchronized = [item for item in scans
+                if abs(item["stamp_mono"]-vision_stamp)
+                   + item["time_uncertainty_ms"]/1000 + vision_uncertainty
+                   <= self.fusion.max_skew]
+            # The newest synchronized scan gives the previous synchronized
+            # sample the largest useful temporal baseline.  If none exists,
+            # preserve the newest observed scan so fusion reports the precise
+            # sensor_time_mismatch reason.
+            scan = max(synchronized or scans, key=lambda item: item["stamp_mono"])
+        else:
+            scan = self._normal_time(sensors.get("scan") or {}, "lidar", development=development)
+        history = sorted((item for item in scans if item["stamp_mono"] < scan["stamp_mono"]),
+                         key=lambda item: item["stamp_mono"], reverse=True)[:8]
         scan["history"] = history
         camera = copy.deepcopy(self.profile.get("camera") or {})
         observed = sensors.get("camera") or {}
@@ -623,7 +652,7 @@ class ApproachPerception:
         }
         if self.closed:
             return {**base, "reason": "perception_closed"}
-        records = self._records()
+        records = self._sound_records()
         if not records:
             return {**base, "reason": "perception_history_unavailable"}
         if not isinstance(utterance, dict) or event_id is None:
@@ -768,7 +797,9 @@ class ApproachPerception:
         if not direction.get("available"):
             self._remember(self._unavailable(result["reason"] or "call_direction_unavailable"))
             return result
-        records = self._records()
+        recent_seconds = max(self.fusion.max_age+self.fusion.max_skew,
+                             self.fusion.max_lock_age)+2*self.interval
+        records = self._records(recent_seconds=recent_seconds)
         interval = direction.get("analysis_interval_mono") or []
         sound_end = direction.get("association_anchor_mono")
         if not _finite(sound_end):

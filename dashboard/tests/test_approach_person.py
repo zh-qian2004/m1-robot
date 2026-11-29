@@ -269,6 +269,35 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertTrue(running["started"])
         self.assertEqual(self.session.calls, [("start", 2)])
 
+    def test_development_prelock_retries_transient_sensor_pairing_gap(self):
+        for transient_reason in ("sensor_time_mismatch", "range_history_unavailable"):
+            with self.subTest(reason=transient_reason):
+                clock = Clock()
+                ros, session, motion = Ros(clock), Session(), Motion()
+                perception = DevelopmentPerception(clock)
+                original = perception.prelock_call
+                attempts = 0
+                def prelock(utterance, *, vendor_head_search=None):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 1:
+                        return {"available": False, "reason": transient_reason}
+                    return original(utterance, vendor_head_search=vendor_head_search)
+                perception.prelock_call = prelock
+                controller = ApproachController(perception, session, ros, motion, config={
+                    "development_motion": {"enabled": True, "backend": "vendor_fullplan"},
+                    "verified_max_speed_m_s": .3,
+                    "motion_profile_evidence": {"verified": False, "source": "vendor/planner_params.yaml",
+                                                "profile": "native-wheel-FullPlan"},
+                    "acquisition_retry_seconds": 8,
+                }, clock=clock, auto_run=False)
+                controller.start({"turn_id": "turn-v2", "session_id": "voice-v2"})
+                controller.tick()
+                self.assertEqual(controller.snapshot()["state"], "acquiring")
+                clock.value += .2
+                controller.tick()
+                self.assertEqual(controller.snapshot()["state"], "approaching")
+
     def test_development_prelock_blocks_if_lidar_stays_stale_past_retry_deadline(self):
         perception = DevelopmentPerception(self.clock)
         perception.prelock_call = lambda utterance, *, vendor_head_search=None: {
