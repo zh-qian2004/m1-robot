@@ -9,7 +9,14 @@ diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
  } from '../../shared/protocol/gateway-client-protocol.mjs'
  import { createLogger } from '../../shared/logger.mjs'
  import { resolveRuntimePaths } from '../../shared/runtime-paths.mjs'
-@@ -64,6 +65,11 @@ textDisplay.start()
+@@ -11,5 +12,6 @@ import { loadM1Config } from './config.mjs'
+ import { DashboardClient } from './dashboard-client.mjs'
+ import { M1RobotTools } from './robot-tools.mjs'
++import { ApproachIntentBridge } from './approach-intent.mjs'
+ import { M1TextDisplay } from './text-display.mjs'
+ import {
+   AudioInputForwarder, AudioOutputBridge, M1AudioBridge, RemoteClockEstimator,
+@@ -64,6 +66,17 @@ textDisplay.start()
    .then(() => console.info('[m1] text_display ready'))
    .catch(error => console.warn(`[m1] text_display unavailable: ${error.message}`))
 -const robotTools = new M1RobotTools({ dashboard, speakers, textDisplay })
@@ -19,14 +26,29 @@ diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
 +    return gateway.request(GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH, payload, { timeoutMs: 1_000 })
 +  },
 +})
++const approachIntent = new ApproachIntentBridge({
++  tools: robotTools,
++  onResult: ({ turnId, result, error }) => console.info(
++    `[m1] approach_intent ${error ? 'failed' : result?.status || 'completed'} turn=${turnId}`,
++  ),
++})
  
  try {
    await robotTools.initialize()
-@@ -225,6 +232,7 @@ async function close(signal) {
+@@ -176,6 +189,7 @@ gateway = new GatewayClient({
+     robotTools.observeGatewayEvent(event, metadata)
+     wakeWord.observe(event)
+     speakers.observeGatewayEvent(event)
++    approachIntent.observe(event, metadata)
+     audioBridge.handleGateway(event)
+     expressions.observeGateway(event)
+   },
+@@ -225,6 +239,8 @@ async function close(signal) {
    if (shuttingDown) return
    shuttingDown = true
    console.info(`[m1] shutting down on ${signal}`)
 +  robotTools.closeApproachObservation()
++  approachIntent.close()
    statusReporter.stop()
    vendorEvents.stop()
    speakers.stop()

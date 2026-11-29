@@ -27,9 +27,15 @@ const readReleaseFile = async path => {
 const m1Main = await readReleaseFile('examples/m1-robot/main.mjs')
 for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH',
   'robotTools.closeApproachObservation()', 'robotTools.observeGatewayEvent(event, metadata)',
-  'speakers.observeGatewayEvent(event)', 'robotTools.resetActionContext()',
+  'speakers.observeGatewayEvent(event)', 'approachIntent.observe(event, metadata)',
+  'approachIntent.close()', 'robotTools.resetActionContext()',
   'python: config.wakeWordPython', 'enabled: config.wakeWordEnabled']) {
   if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
+}
+const approachIntent = await readReleaseFile('examples/m1-robot/approach-intent.mjs')
+if (!approachIntent.includes('approachCallerForTurn')
+  || !approachIntent.includes('isExplicitApproachIntent')) {
+  throw new Error('Deterministic caller-approach intent fallback is not present in the release')
 }
 const wakeWord = await readReleaseFile('examples/m1-robot/wake-word.mjs')
 if (!wakeWord.includes('retained_command_audio_ms: this.ringBytes / 32')

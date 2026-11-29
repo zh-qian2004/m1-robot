@@ -762,10 +762,25 @@ export class M1RobotTools {
     if (binding.status !== 'ready') return callerUnavailable(
       binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
     if (!this.approachContext.isCurrent(context)) return callerUnavailable()
+    return this.#startCallerApproach(binding, `caller-turn:${context.turnId}`, args.reason)
+  }
+
+  async approachCallerForTurn({ turnId, reason } = {}) {
+    const trustedTurnId = String(turnId || '').trim()
+    if (!trustedTurnId || !this.speakers?.approachUtterance) {
+      return callerUnavailable()
+    }
+    const binding = await this.speakers.approachUtterance({ turnId: trustedTurnId })
+    if (binding.status !== 'ready') return callerUnavailable(
+      binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
+    return this.#startCallerApproach(binding, `caller-turn:${trustedTurnId}`, reason)
+  }
+
+  async #startCallerApproach(binding, requestId, reason) {
     try {
       const operation = await this.dashboard.approachPerson({
-        client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
-        reason: String(args.reason || 'voice requested approach to the current caller').slice(0, 200),
+        client_request_id: approachRequestId(binding.utterance.session_id, requestId),
+        reason: String(reason || 'voice requested approach to the current caller').slice(0, 200),
         utterance: binding.utterance,
       })
       return summarizeCallerApproach(await this.approachLifecycle.startup(operation))

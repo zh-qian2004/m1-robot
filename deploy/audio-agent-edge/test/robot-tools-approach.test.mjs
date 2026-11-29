@@ -130,6 +130,30 @@ test('approach-caller binds the current utterance and starts the vendor approach
   assert.equal(result.output.completion_confirmed, false)
 })
 
+test('deterministic intent starts the same caller-bound vendor path', async () => {
+  const dashboard = dashboardFixture()
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+
+  const result = await tools.approachCallerForTurn({
+    turnId: 'turn-deterministic',
+    reason: 'explicit voice request',
+  })
+
+  assert.equal(result.status, 'moving')
+  assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-deterministic')
+  assert.match(dashboard.calls[0].approach.client_request_id, /^approach-/u)
+
+  const args = { reason: 'model selected the same approach tool' }
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-deterministic' })
+  tools.observeGatewayEvent({ type: 'tool.call', name: 'm1_approach_caller', callId: 'late-call',
+    turnId: 'turn-deterministic', status: 'received', arguments: args })
+  await tools.handle({ name: 'm1_approach_caller', arguments: args })
+  assert.equal(dashboard.calls[1].approach.client_request_id,
+    dashboard.calls[0].approach.client_request_id)
+})
+
 test('approach-caller without an exact current tool-call binding never falls back to moving', async () => {
   const dashboard = dashboardFixture()
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })

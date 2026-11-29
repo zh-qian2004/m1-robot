@@ -73,6 +73,7 @@ try {
     Copy-File (Join-Path $bundle 'examples/m1-robot/dashboard-client.mjs') 'examples/m1-robot/dashboard-client.mjs'
     Copy-File (Join-Path $bundle 'examples/m1-robot/approach-context.mjs') 'examples/m1-robot/approach-context.mjs'
     Copy-File (Join-Path $bundle 'examples/m1-robot/approach-lifecycle.mjs') 'examples/m1-robot/approach-lifecycle.mjs'
+    Copy-File (Join-Path $bundle 'examples/m1-robot/approach-intent.mjs') 'examples/m1-robot/approach-intent.mjs'
     Copy-File (Join-Path $bundle 'examples/m1-robot/profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $bundle 'examples/m1-robot/m1-robot.config.edge.json') 'examples/m1-robot/m1-robot.config.edge.json'
     # A bounded HeadOnly + prelock + FullPlan request legitimately exceeds the

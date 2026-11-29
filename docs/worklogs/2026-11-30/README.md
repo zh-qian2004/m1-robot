@@ -23,12 +23,21 @@
   `unique_confirmed_person_required`。
 - 厂家`/vision`日志确认失败polar持续为`has_face=false/head_pose_valid=false/distance=-1`；
   历史日志保留同一链在约200ms内产生`1.80m/27.2°`的正向目标，说明FullPlan入口可用但依赖人脸。
+- 01:15前左端到端复测中，转写两次准确得到“到我这边来”，但Agent日志三轮均为
+  `hasFunctionCall=false`；Dashboard、预锁、FullPlan和底盘没有收到任务。根因收敛为实时模型只口头
+  答应而未选择工具，不是感知或厂家规划失败。
+- 新增明确召唤短语的Connector确定性后备触发：250 ms内若模型已经调用靠近工具则取消后备，否则
+  使用同一turn和speaker片段绑定直接启动原`m1_approach_caller`链；否定句、叙述句不触发。
+- 发布并激活最终版本`edge-20261129-174158-fa27703-f20c3184`。首次激活后服务曾短暂停止，端侧守护进程
+  自动恢复；最终`/readyz`返回`ready`，唤醒、音频输入、Realtime和后台模型在线。
 
 ## 验证
 
 - 最终关键Python回归：231项通过、1项跳过，另有176个subtests通过；“纯俯仰恢复换track”边界已覆盖。
 - Agent完整软件链：16个场景通过，覆盖到达、目标丢失、无人、零延迟、有限补扫、当前画面、
   厂家并行视觉、Stop复位、换人拒绝和生命周期投影。
+- 确定性召唤定向测试12项通过：覆盖“到我这边来”等正向短语、否定/叙述拒绝、模型工具调用去重，
+  以及绕过模型选择后仍走相同utterance绑定和厂家靠近路径。
 - 当前机器人遥测：`is_on_car=1`、`is_on_charger=2`、`is_charging=true`，控制器`idle`、双轮`0/0`。
 
 ## 下一步
