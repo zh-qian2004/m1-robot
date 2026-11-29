@@ -295,13 +295,15 @@ def geometry_observation(provider, records, identity=None, head_samples=()):
 def production_audit(base_url, profile, config, *, execute=False, seconds=6,
                      request=None, clock=time.monotonic, sleep=time.sleep, head_monitor_factory=HeadMonitor):
     """Bounded metadata-only diagnostic; the only writes own a polar producer."""
+    audit_started = clock()
     report = {"schema":"m1-person-geometry-diagnostic/v1", "scope":"person_geometry_only", "metadata_only":True,
         "created_at":datetime.now(timezone.utc).isoformat(), "executed":execute,
         "caller_binding_verified":False, "motion_ready":False, "movement_requested":False,
         "identity_verified":False, "target_lock_verified":False,
         "head_actions_sent":0, "base_actions_sent":0, "audio_recorded":False, "images_recorded":False,
         "sample_seconds":max(.5,min(15.,float(seconds))), "samples":[], "observations":[],
-        "cleanup_confirmed":True, "passed":False,
+        "preparation_attempted":False, "cleanup_confirmed":True, "passed":False,
+        "sampling_elapsed_seconds":None, "elapsed_seconds":0.,
         "note":"Checks person geometry and polar agreement only; no utterance, sound direction or caller lock is created."}
     if not execute:
         return report
@@ -309,6 +311,7 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
     provider = ApproachPerception(None,None,None,None,config={**config,"profile":profile})
     report.update(profile_id=profile.get("profile_id"), profile_fingerprint=provider.profile_fingerprint)
     token = monitor = None
+    sampling_started = None
     identity = None
     try:
         before, head = request("/api/approach/preflight"), request("/api/audio/head-tracking")
@@ -317,6 +320,9 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
             raise ValueError("runtime_profile_id_does_not_match_local_profile")
         monitor = head_monitor_factory(request)
         monitor.start()
+        # The server may enable the producer even if its HTTP reply is lost.
+        # Without the returned token we cannot claim ownership or clean it up.
+        report.update(preparation_attempted=True, cleanup_confirmed=False)
         prepared = request("/api/approach/calibration/preparation",{"enabled":True})
         report["preparation"] = copy.deepcopy(prepared.get("preparation"))
         prep = prepared.get("preparation") or {}
@@ -325,17 +331,25 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
             report["cleanup_confirmed"] = False
             if not token:
                 raise ValueError("owned_preparation_token_missing")
+        elif (prepared.get("preparation_owned") is False and prep.get("borrowed") is True
+                and prep.get("pending") is False):
+            report["cleanup_confirmed"] = True  # Explicitly borrowed; no producer to release.
         if prep.get("ready") is not True or prep.get("pending"):
             raise ValueError("polar_preparation_not_ready")
-        deadline = clock()+report["sample_seconds"]
+        sampling_started = clock()
+        deadline = sampling_started+report["sample_seconds"]
         while clock() < deadline:
-            remaining = deadline-clock()
-            preflight = request("/api/approach/preflight", timeout=max(.05,min(3.,remaining)))
-            head = request("/api/audio/head-tracking", timeout=max(.05,min(3.,deadline-clock())))
+            # The deadline limits new requests, not the timeout of an already
+            # started request. A final healthy response may arrive just after
+            # it; shrinking its timeout to a few ms creates a false failure.
+            preflight = request("/api/approach/preflight", timeout=3.)
+            if clock() >= deadline:
+                break
+            head = request("/api/audio/head-tracking", timeout=3.)
             _idle(preflight,head,token)
             if clock() >= deadline:
                 break
-            sample = request("/api/approach/calibration/sample", timeout=max(.05,min(3.,deadline-clock())))
+            sample = request("/api/approach/calibration/sample", timeout=3.)
             stamp = sample.get("server_mono")
             if not _finite(stamp) or (report["samples"] and stamp <= report["samples"][-1]["collected_mono"]):
                 raise ValueError("robot_sample_clock_invalid_or_restarted")
@@ -353,6 +367,8 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
     except Exception as error:
         report["error"] = str(error)
     finally:
+        if sampling_started is not None:
+            report["sampling_elapsed_seconds"] = round(clock()-sampling_started, 3)
         if monitor:
             monitor.stop()
             report["head_samples"] = monitor.snapshot()
@@ -369,6 +385,7 @@ def production_audit(base_url, profile, config, *, execute=False, seconds=6,
             report["robot_after"] = _idle(after,head)
         except Exception as error:
             report["final_state_error"] = str(error)
+        report["elapsed_seconds"] = round(clock()-audit_started, 3)
     good = [v for v in report["observations"] if v.get("geometry_available") and v.get("geometric_native_match")]
     report["matching_observations"] = len(good)
     report["passed"] = bool(good and report["observations"][-1].get("geometric_native_match")
@@ -408,7 +425,8 @@ def main(argv=None):
         return 2
     print(f"audit written to {args.output.resolve()}")
     if args.production_geometry:
-        print(json.dumps({k:result.get(k) for k in ("executed","passed","matching_observations","cleanup_confirmed","error","cleanup_error","final_state_error")},ensure_ascii=False))
+        print(json.dumps({k:result.get(k) for k in ("executed","passed","matching_observations","sampling_elapsed_seconds",
+            "elapsed_seconds","cleanup_confirmed","error","cleanup_error","final_state_error")},ensure_ascii=False))
         return 1 if args.execute and not result["passed"] else 0
     print("decision=" + result["decision"])
     print("checks=" + json.dumps(result["checks"], ensure_ascii=False, sort_keys=True))

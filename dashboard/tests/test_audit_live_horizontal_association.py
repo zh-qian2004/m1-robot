@@ -185,6 +185,42 @@ class ProductionGeometryAuditTest(unittest.TestCase):
         self.assertTrue(result["cleanup_confirmed"])
         self.assertIsNone(self.token)
 
+    def test_final_normal_response_can_finish_after_sampling_deadline(self):
+        original = self.request
+        def ordinary_latency(path,payload=None,timeout=3):
+            if path == "/api/approach/calibration/sample":
+                latency = .15
+                if timeout < latency:
+                    self.clock.value += timeout
+                    raise TimeoutError("healthy response exceeded artificially shortened timeout")
+                self.clock.value += latency-.035
+            return original(path,payload,timeout)
+        self.request = ordinary_latency
+        result = self.run_audit(execute=True,seconds=2.)
+        self.assertTrue(result["passed"],result.get("error"))
+        self.assertGreater(result["matching_observations"],0)
+        self.assertGreater(result["sampling_elapsed_seconds"],2.)
+        self.assertLessEqual(result["sampling_elapsed_seconds"],2.15)
+        self.assertGreater(result["elapsed_seconds"],result["sampling_elapsed_seconds"])
+        self.assertTrue(result["cleanup_confirmed"])
+
+    def test_lost_enable_reply_cannot_claim_cleanup_or_guess_owner(self):
+        original = self.request
+        def reply_lost(path,payload=None,timeout=3):
+            value = original(path,payload,timeout)
+            if path == "/api/approach/calibration/preparation" and payload.get("enabled"):
+                raise TimeoutError("enable reply lost after acceptance")
+            return value
+        self.request = reply_lost
+        result = self.run_audit(execute=True,seconds=2.)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["preparation_attempted"])
+        self.assertFalse(result["cleanup_confirmed"])
+        self.assertIn("enable reply lost",result["error"])
+        self.assertEqual(self.token,"our-token")
+        self.assertIsNone(result["sampling_elapsed_seconds"])
+        self.assertEqual([payload for _,payload in self.calls if payload],[{"enabled":True}])
+
     def test_borrowed_producer_is_never_disabled(self):
         self.fault="borrowed"
         result=self.run_audit(execute=True,seconds=2.)

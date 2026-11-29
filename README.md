@@ -17,7 +17,7 @@
 随后增加两条视觉快速路径以减少串行等待；同人锁定、LiDAR和厂家目标一致性继续执行。新路径的验证与部署见[链路提速报告](artifacts/search-latency-20261129/report.md)，模拟耗时不代表实机耗时。
 
 装车复测后补齐厂家Stop复位头姿的适配，并行视觉实机5.664秒确认原人物、无补扫；这是寻人组件结果。
-随后无线中断，人物几何与实际靠近验证待恢复连接。见[装车复测报告](artifacts/search-fastpath-live-20261129/report.md)。
+随后断电，22:29通电后连接与服务已恢复，代码和参数保持；当前充电、未装车，人物几何与实际靠近验证待离桩装车。见[装车复测报告](artifacts/search-fastpath-live-20261129/report.md)和[恢复核验](artifacts/power-recovery-runtime-20261129/report.md)。
 
 ## 仓库结构
 
