@@ -105,3 +105,25 @@
 - 已发布并激活 `edge-20261129-045830-fa27703-fc435986`；Gateway、Qwen 后台均为 `ready`，
   上一版 `edge-20261128-175014-fa27703-3f92e620` 保留可回滚。
 
+### 厂家 FullPlan 前半球开发适配
+
+- 结合厂家 OpenAPI、实机 FullPlan 配置、二进制字段字符串和已有单人保存帧，冻结开发范围的
+  polar 契约：角度 degree、距离 metre、左正右负；该证据只启用单人前半球开发门，不改写严格
+  `approach-calibration.json` 的未验证状态。
+- `/api/approach/start` 先运行当前讲话的无底盘预锁；只有唯一人员、LiDAR、头姿和厂家 polar
+  同时一致才调用现有 `/start_to_audio_track`，不新增自研底盘控制器。
+- FullPlan 运行中沿用人员 track/epoch 锁、厂家 polar 几何核对、Action、轮速、里程、时长和
+  外部距离监测；目标失配、丢失、取消或异常时原生 stop 与独立 `MOTION_STOP` 并行执行。
+- 厂家配置的 `0.30 m/s` 只标为 `vendor_config_time_upper_bound`；状态显示开发上界可用，但
+  `travel_limit_fallback_verified=false`，不冒充物理实测。
+- Dashboard 全量回归 `353 passed, 8 skipped, 31 subtests passed`；机器人端三份改动文件与
+  工作区哈希一致。部署前备份位于
+  `/userdata/developer/dashboard/backups/before-v2-fullplan-20261129-132304/`，新 PID `25752`。
+- 机器人当时处于充电且未装车，start 冒烟稳定返回
+  `charging_or_charger_state_unverified`/`not_on_vehicle`；FullPlan 未启动，`in_audio_track=0`，
+  双轮速度 `0/0`。
+- 当前仍未完成前左/正前/前右预锁与靠近实测，因此二元结论继续为“有问题”，Agent 工具也继续
+  停在无底盘预锁入口。
+
+证据：[FullPlan polar 契约与开发适配](../../../artifacts/vendor-fullplan-polar-contract-20261129/report.md)
+

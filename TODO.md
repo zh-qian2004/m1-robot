@@ -107,7 +107,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 新增 `/api/approach/prelock` 无底盘边界；只使用声源窗之后的新帧，头姿在融合窗内变化或服务断开均不能产生人员锁。
 - [ ] 单人场景选择与粗声源方向最一致的 `person` track，并保存 track id、epoch、框、视觉方位、头姿和证据时间。
 - [ ] 人物锁定后准备厂家 `/audio_track/follow_polar_control`，确认 `/audio_track/polar_target` 从 `target_lost` 恢复为有限角度/距离。
-- [ ] 将厂家 polar 与仓库 person + LiDAR 目标做有界几何一致性核对；不要求厂家接收外部 track id，但两条目标链必须指向同一个唯一人物。
+- [x] 已实现开发范围内的厂家 polar 与仓库 person + LiDAR 有界几何一致性核对；不要求厂家接收外部 track id，严格产品 mapping 仍保持未验证，三方向实测仍属于完成门槛。
 - [ ] 锁定后头部可继续跟踪；任务结束、取消或失败时恢复约定中位姿态。
 
 完成门槛：在前左、正前、前右三个静态位置，无底盘运动时均能锁定同一个可见人物，且厂家 polar 与仓库目标一致；找不到人或厂家目标不一致时稳定返回明确原因并保持停止。
@@ -128,11 +128,11 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 负责人：Agent；只读目标预锁通过后，实机三方向验证才转入 `FIELD_TODO.md`。
 
-- [ ] 复用现有 `/start_to_audio_track` 会话接口、取消路径、轮速/里程和任务状态监测，不新增底盘控制算法。
-- [ ] 启动条件改为：本轮 call event 有效、唯一人物已锁、厂家 polar 有效且与仓库目标一致、机器人装车离桩。
-- [ ] FullPlan 启动后持续监测厂家 polar、仓库目标、Action feedback、轮速和距离；目标不一致、丢失超时或取消时调用原生取消并补发 `MOTION_STOP`。
-- [ ] 直接使用厂家已加载的局部规划、路径跟踪、速度/加速度、障碍检查和近人减速参数；不复制同一套算法到仓库。
-- [ ] 报告区分 Action accepted、正在接近、厂家停住和外部距离验收，不把接口成功当成到达。
+- [x] 复用现有 `/start_to_audio_track` 会话接口、取消路径、轮速/里程和任务状态监测，没有新增底盘控制算法。
+- [x] 启动条件已改为：本轮 call event 有效、唯一人物已锁、厂家 polar 有效且与仓库目标一致、机器人装车离桩；开发门不修改严格产品 profile。
+- [x] FullPlan 启动后持续监测厂家 polar、仓库目标、Action feedback、轮速和距离；目标不一致、丢失超时或取消时调用原生取消并补发 `MOTION_STOP`。
+- [x] 直接使用厂家已加载的局部规划、路径跟踪、速度/加速度、障碍检查和近人减速参数；仓库未复制同一套算法。
+- [x] 状态机区分 `starting/approaching/stopping/arrived/blocked/failed`，并要求同目标外部距离与真实停稳确认，不把接口 ACK 当成到达。
 - [ ] 在前左、正前、前右各做一次受限靠近，记录 polar、路径/计划反馈、cmd_vel、轮速、里程、最终距离和停止结果。
 
 完成门槛：三个方向均能接近同一唯一人物并停住；任一方向目标丢失或取消都会停止。若失败，必须形成能区分“目标入口失败”和“规划执行失败”的证据后才能切换路线。
@@ -186,15 +186,13 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 当前可以直接推进，用户暂时没有现场 TODO：
+Agent 已完成 FullPlan 接口与运行监测适配；当前顺序为：
 
-1. 用新增只读审计脚本冻结 FullPlan 与 Navigation 的实际运行参数和接口状态；
-2. 恢复并自动守护 LiDAR 新鲜 scan，修复声源 recent observation 恢复；
-3. 把实时“过来”轮次绑定到 `call_event_id` 和粗方向；
-4. 实现只转头的前半球人员搜索，使唯一人物进入厂家视觉有效区域；
-5. 生成实验室 development profile，完成仓库目标与厂家 polar 的无运动一致性验证；
-6. 左/中/右预锁都正确后，再请求用户配合一次厂家 FullPlan 三方向受限靠近；
-7. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制。
+1. 保持 Agent 工具停在无底盘预锁，先完成前左/正前/前右三点的真实讲话预锁证据；
+2. 实现前半球边缘找不到人时的有限头部补扫和任务结束中位恢复；
+3. 三点预锁均证明厂家 polar 与仓库目标一致后，把 `m1_approach_caller` 接到 start/status/cancel；
+4. 机器人装车离桩后做前左/正前/前右三次厂家 FullPlan 受限靠近，验收到达和停止；
+5. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制。
 
 ## 7. 明确不阻塞 V2 的后续项
 

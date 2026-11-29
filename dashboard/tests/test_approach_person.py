@@ -143,6 +143,22 @@ class Perception:
         return self.result()
 
 
+class DevelopmentPerception(Perception):
+    def status(self):
+        return {"motion_authorized": False,
+                "missing_calibration": ["native_target_mapping_unverified"]}
+
+    def prelock_call(self, utterance):
+        self.calls.append(("prelock", utterance))
+        return self.result()
+
+    def track(self, context, development=False):
+        self.calls.append(("track-development", copy.deepcopy(context), development))
+        if not self.frozen:
+            self.sequence += 1
+        return self.result()
+
+
 class ApproachControllerTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
@@ -183,6 +199,36 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertEqual(self.motion.calls, [])
         self.assertEqual(self.controller.snapshot()["state"], "idle")
         self.assertEqual(self.start(stop_distance_m=1.2)["state"], "acquiring")
+
+    def test_front_hemisphere_development_mode_starts_fullplan_only_after_native_prelock(self):
+        perception=DevelopmentPerception(self.clock)
+        controller=ApproachController(perception,self.session,self.ros,self.motion,config={
+            "development_motion":{
+                "enabled":True,"scope":"single_static_caller_front_hemisphere",
+                "perception_mode":"post_vendor_head_aim_prelock","backend":"vendor_fullplan"},
+            "verified_max_speed_m_s":.3,
+            "motion_profile_evidence":{
+                "verified":False,"source":"vendor/planner_params.yaml",
+                "profile":"native-wheel-FullPlan"}},clock=self.clock,auto_run=False)
+        accepted=controller.start({"turn_id":"turn-v2","session_id":"voice-v2"})
+        self.assertTrue(accepted["accepted"],accepted)
+        self.assertEqual(accepted["execution_scope"],"single_static_caller_front_hemisphere")
+        self.assertEqual(accepted["travel_limit_method"],"vendor_config_time_upper_bound")
+        self.assertFalse(accepted["travel_limit_fallback_verified"])
+        self.assertTrue(accepted["travel_limit_fallback_available"])
+        controller.tick()
+        running=controller.snapshot()
+        self.assertEqual(running["state"],"approaching",running)
+        self.assertTrue(running["started"])
+        self.assertEqual(running["backend"],"vendor_fullplan")
+        self.assertEqual(perception.calls[0][0],"prelock")
+        self.assertEqual(self.session.calls,[('start',2)])
+        self.clock.value += .1
+        self.ros.sensors["vehicle"]["sequence"] += 1
+        self.ros.sensors["odometry"]["sequence"] += 1
+        controller.tick()
+        self.assertEqual(perception.calls[-1][0],"track-development")
+        self.assertTrue(perception.calls[-1][2])
 
     def test_motion_disabled_perception_profile_blocks_before_native_preparation(self):
         self.perception.status = lambda: {

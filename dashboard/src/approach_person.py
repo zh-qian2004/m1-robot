@@ -55,6 +55,16 @@ class ApproachController:
         """
         return self.ros.sensor_snapshot(include_transforms=False, include_histories=False)
 
+    def _development_motion(self):
+        value = self.config.get("development_motion") or {}
+        return value if value.get("enabled") is True else None
+
+    def _track_perception(self, lock_context):
+        lock_context = copy.deepcopy(lock_context)
+        if self._development_motion():
+            return self.perception.track(lock_context, development=True)
+        return self.perception.track(lock_context)
+
     def start(self, utterance, stop_distance_m=1.2, client_request_id=None, reason=None, actor="unknown"):
         if not isinstance(utterance, dict) or not utterance:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
@@ -114,21 +124,22 @@ class ApproachController:
                 return self.snapshot(identifier)
             status_method = getattr(self.perception, "status", None)
             perception_status = status_method() if callable(status_method) else {}
-            if callable(status_method) and perception_status.get("motion_authorized") is not True:
+            development = self._development_motion()
+            if callable(status_method) and perception_status.get("motion_authorized") is not True and not development:
                 with self.lock:
                     op["blocking_reasons"] = ["perception_profile_motion_not_authorized"]
                     op["perception_status"] = copy.deepcopy(perception_status)
                     self._finish(op, "blocked", "perception_profile_motion_not_authorized")
                 return self.snapshot(identifier)
             missing = perception_status.get("missing_calibration") or []
-            if missing:
+            if missing and not development:
                 with self.lock:
                     op["blocking_reasons"] = copy.deepcopy(missing)
                     op["perception_status"] = copy.deepcopy(perception_status)
                     self._finish(op, "blocked", missing[0])
                 return self.snapshot(identifier)
             odom = self._odom(sensors)
-            speed = self._verified_speed()
+            speed = self._travel_speed_bound()
             if odom is None and speed is None:
                 with self.lock:
                     self._finish(op, "blocked", "travel_limit_evidence_unavailable")
@@ -137,8 +148,15 @@ class ApproachController:
                 op["_odom"] = odom
                 op["_last_vehicle_sequence"] = sensors["vehicle"]["sequence"]
                 op["_speed_bound"] = speed
-                op["travel_limit_method"] = "verified_speed_time_upper_bound" if speed is not None else "fresh_odometry"
+                if speed is not None:
+                    op["travel_limit_method"] = ("vendor_config_time_upper_bound"
+                                                 if development else "verified_speed_time_upper_bound")
+                else:
+                    op["travel_limit_method"] = "fresh_odometry"
                 op["motion_profile_evidence"] = copy.deepcopy(self.config.get("motion_profile_evidence"))
+                op["execution_scope"] = (development or {}).get("scope", "verified")
+                op["perception_mode"] = (development or {}).get("perception_mode", "strict")
+                op["backend"] = (development or {}).get("backend", "vendor_fullplan")
                 op["accepted"] = True
         except Exception as error:
             with self.lock:
@@ -155,6 +173,7 @@ class ApproachController:
             if identifier is None:
                 return {"state": "idle", "active": False, "started": False, "completion_confirmed": False,
                         "travel_limit_fallback_verified": self._verified_speed() is not None,
+                        "travel_limit_fallback_available": self._travel_speed_bound() is not None,
                         "motion_profile_evidence": copy.deepcopy(self.config.get("motion_profile_evidence"))}
             if identifier not in self.operations:
                 raise ApproachError("operation_not_found", "Approach operation does not exist", 404)
@@ -164,6 +183,7 @@ class ApproachController:
             result["elapsed_seconds"] = max(0, self.clock() - result["created_mono"])
             result["target_distance_is_exact"] = False
             result["travel_limit_fallback_verified"] = self._verified_speed() is not None
+            result["travel_limit_fallback_available"] = self._travel_speed_bound() is not None
             result.setdefault("motion_profile_evidence", copy.deepcopy(self.config.get("motion_profile_evidence")))
             return result
 
@@ -186,6 +206,16 @@ class ApproachController:
                     and isinstance(evidence.get("evidence_id"), str)
                     and bool(evidence["evidence_id"].strip()))
         return float(speed) if finite(speed) and 0 < speed <= 1 and verified else None
+
+    def _travel_speed_bound(self):
+        verified = self._verified_speed()
+        if verified is not None:
+            return verified
+        speed = self.config.get("verified_max_speed_m_s")
+        evidence = self.config.get("motion_profile_evidence")
+        development_bound = (self._development_motion() is not None and isinstance(evidence, dict)
+                             and bool(evidence.get("source")) and evidence.get("profile") == "native-wheel-FullPlan")
+        return float(speed) if finite(speed) and 0 < speed <= 1 and development_bound else None
 
     def _safety(self, sensors):
         reasons = []
@@ -339,7 +369,9 @@ class ApproachController:
             return
         if not self._prepare(op):
             return
-        observation = self.perception.acquire(copy.deepcopy(op["utterance"]))
+        development = self._development_motion()
+        observation = (self.perception.prelock_call(copy.deepcopy(op["utterance"]))
+                       if development else self.perception.acquire(copy.deepcopy(op["utterance"])))
         sensors = self._sensor_snapshot()
         preflight = self._safety(sensors)
         native_before = self.session.snapshot()
@@ -399,7 +431,7 @@ class ApproachController:
                 return True
         status_method = getattr(self.perception, "status", None)
         profile = status_method() if callable(status_method) else {}
-        if profile.get("profile_error") or profile.get("missing_calibration"):
+        if profile.get("profile_error") or (profile.get("missing_calibration") and not self._development_motion()):
             return True  # acquire supplies the precise calibration failure without warming unused perception.
         with self.lock:
             if op["state"] != "acquiring":
@@ -498,7 +530,7 @@ class ApproachController:
         if max(op["distance_travelled_m"], op["travel_upper_bound_m"]) >= self.config.get("max_distance_m", 2):
             self._request_stop(op, "approach_distance_limit", "failed")
             return
-        observation = self.perception.track(copy.deepcopy(op["_lock_context"]))
+        observation = self._track_perception(op["_lock_context"])
         with self.lock:
             if op["state"] != "approaching":
                 return
@@ -602,7 +634,7 @@ class ApproachController:
         if op["_desired_terminal"] == "arrived":
             try:
                 preflight = self._safety(self._sensor_snapshot())
-                observation = self.perception.track(copy.deepcopy(op["_lock_context"]))
+                observation = self._track_perception(op["_lock_context"])
             except Exception as error:
                 preflight, observation = ["provider_error"], None
                 with self.lock:

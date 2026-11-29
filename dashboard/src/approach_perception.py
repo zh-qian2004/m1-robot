@@ -706,6 +706,7 @@ class ApproachPerception:
             "schema": "m1-caller-prelock/v1",
             "call_event_id": direction.get("call_event_id"),
             "status": "not_found",
+            "available": False,
             "movement_requested": False,
             "movement_started": False,
             "direction": direction,
@@ -746,12 +747,14 @@ class ApproachPerception:
                 development=True, association_mode="post_vendor_head_aim")
             if association.get("available"):
                 result.update(
-                    status="locked", reason=None, association=association,
+                    status="locked", available=True, reason=None, association=association,
                     target_lock_verified=association.get("target_lock_verified") is True,
                     native_target_lock_verified=association.get("native_target_lock_verified") is True,
                     motion_ready=association.get("native_target_lock_verified") is True,
                     target=copy.deepcopy(association.get("target")),
-                    head_pose=copy.deepcopy(association.get("head_pose_evidence")))
+                    head_pose=copy.deepcopy(association.get("head_pose_evidence")),
+                    lock_context=copy.deepcopy(association.get("lock_context")),
+                    native_target_evidence=copy.deepcopy(association.get("native_target_evidence")))
                 self._remember(association)
                 return result
             failures.append(association.get("reason"))
@@ -802,19 +805,27 @@ class ApproachPerception:
             uncertainty_kind="observed_surface_spread_and_motion_allowance_not_probability")
         result["lock_context"]["provider_profile_fingerprint"] = self.profile_fingerprint
         native_ok, evidence = self._native_match(record, target, vision, transforms,
-                                                 record["collected_mono"] if now is None else now)
+                                                 record["collected_mono"] if now is None else now,
+                                                 development=development)
         result.update(target_lock_verified=True, native_target_lock_verified=native_ok,
                       native_target_evidence=evidence, blocking_reasons=[] if native_ok else [evidence["reason"]])
         result["reason"] = None if native_ok else evidence["reason"]
         return result
 
-    def _native_match(self, record, target, vision, transforms, now):
+    def _native_match(self, record, target, vision, transforms, now, development=False):
         mapping = self.profile.get("native_target_mapping") or {}
-        evidence = {"verified": False, "reason": None, "mapping_evidence_id": mapping.get("evidence_id")}
+        timing_scope = "verified"
+        if not _verified(mapping) and development:
+            candidate = self.config.get("development_native_target") or {}
+            if candidate.get("enabled") is True and candidate.get("evidence_id"):
+                mapping = candidate
+                timing_scope = candidate.get("scope", "single_person_development")
+        evidence = {"verified": False, "reason": None, "mapping_evidence_id": mapping.get("evidence_id"),
+                    "timing_scope": timing_scope}
         def fail(reason):
             evidence["reason"] = reason
             return False, evidence
-        if not _verified(mapping):
+        if not _verified(mapping) and timing_scope == "verified":
             return fail("native_target_mapping_unverified")
         value = record.get("native") or {}
         if value.get("valid") is not True:
@@ -832,10 +843,13 @@ class ApproachPerception:
         distance *= units[mapping["distance_unit"]]
         timing = mapping.get("timing") or {}
         age = value.get("age_ms")
-        if not (_verified(timing) and _finite(timing.get("latency_bound_ms")) and timing["latency_bound_ms"] >= 0
-                and _finite(age) and age >= 0):
+        latency_bound = (mapping.get("latency_bound_ms") if timing_scope != "verified"
+                         else timing.get("latency_bound_ms"))
+        timing_ready = (_finite(latency_bound) and latency_bound >= 0 and _finite(age) and age >= 0
+                        and (timing_scope != "verified" or _verified(timing)))
+        if not timing_ready:
             return fail("native_target_capture_timing_unverified")
-        bound = timing["latency_bound_ms"]/1000
+        bound = latency_bound/1000
         captured = record["collected_mono"]-age/1000-bound/2
         max_skew = float(mapping.get("max_time_skew_ms", 250))/1000
         if now-captured+bound/2 > self.fusion.max_age or abs(captured-target["observation_mono"])+bound/2 > max_skew:
@@ -1041,7 +1055,7 @@ class ApproachPerception:
             "observed_mono": self.clock(),
         }
 
-    def track(self, lock_context):
+    def track(self, lock_context, development=False):
         if self.closed:
             return self._remember(self._unavailable("perception_closed"))
         if not isinstance(lock_context, dict) or lock_context.get("provider_profile_fingerprint") != self.profile_fingerprint:
@@ -1050,4 +1064,7 @@ class ApproachPerception:
         records = self._records(recent_seconds=recent_seconds)
         if not records:
             return self._remember(self._unavailable("perception_history_unavailable"))
-        return self._remember(self._resolve_record(records[-1], records, lock_context=lock_context, now=self.clock()))
+        return self._remember(self._resolve_record(
+            records[-1], records, lock_context=lock_context, now=self.clock(),
+            development=development,
+            association_mode="post_vendor_head_aim" if development else None))

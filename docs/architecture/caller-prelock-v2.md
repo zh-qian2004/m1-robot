@@ -39,6 +39,22 @@ receipt-time 代替尚未独立标定的产品级采集延迟，但不会跳过�
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；
 结束时释放自己启用的生产者，不停止外部已有生产者。
 
+## FullPlan 开发适配
+
+`/api/approach/start` 现已复用同一预锁链作为 FullPlan 启动门。实验室开发配置只在单人、静止、
+前半球范围启用厂家 polar 的 degree/metre 映射；严格 `approach-calibration.json` 仍保持
+`native_target_mapping.verified=false` 和 `motion_allowed=false`。预锁必须同时获得唯一人员、
+LiDAR 距离、稳定头姿和厂家 polar 几何一致性，否则任务在调用厂家 FullPlan 前结束。
+
+通过启动门后，控制器复用 `/start_to_audio_track`，不自研局部规划或底盘轨迹。运行中继续用原
+track/epoch 锁核对仓库目标与厂家 polar，监测 Action、车辆反馈、时长和行程；失配、丢失、取消
+或异常会调用原生 stop，并独立补发 `MOTION_STOP`。`starting/approaching/stopping/arrived` 分开
+报告，厂家 ACK 和 feedback 都不会单独被当作“已经到达”。
+
+厂家参数中的 `0.30 m/s` 只作为开发阶段 `vendor_config_time_upper_bound`，状态明确保留
+`travel_limit_fallback_verified=false`。部署时机器人在充电且未装车，start 冒烟被物理状态门
+拦截，FullPlan 未启动、轮速保持 `0/0`。
+
 ## Agent 工具边界
 
 端侧 `m1_approach_caller` 只接受与当前 tool-call 精确匹配的 turn 上下文，再从 speaker/utterance
@@ -60,4 +76,4 @@ scan 超过 0.8 秒未更新时触发，失败后至少等待 5 秒再试；scan
 
 - 前半球边缘的有限补扫和结束后的中位姿态恢复；
 - 前左、正前、前右三点的头部 yaw 符号、几何位置和厂家 polar 一致性实测；
-- 预锁通过后接入 FullPlan，并验证三方向接近与到达停止。
+- FullPlan 后端已接入 Dashboard；待三方向预锁实测通过后再接入 Agent 工具，并验证三方向接近与到达停止。

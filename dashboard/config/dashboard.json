@@ -21,6 +21,30 @@
       "time_uncertainty_ms": 80,
       "scope": "single_person_front_hemisphere_development"
     },
+    "development_native_target": {
+      "enabled": true,
+      "scope": "single_person_front_hemisphere_development",
+      "evidence_id": "vendor-fullplan-polar-contract:20261129",
+      "angle_field": "angle",
+      "angle_unit": "degrees",
+      "angle_sign": 1,
+      "angle_offset_deg": 0,
+      "distance_field": "distance",
+      "distance_unit": "m",
+      "frame": "base_link",
+      "bearing_tolerance_deg": 15,
+      "distance_tolerance_m": 0.5,
+      "max_time_skew_ms": 300,
+      "latency_bound_ms": 120,
+      "basis": "installed FullPlan config uses metre thresholds; vendor binary logs dist in m and angle in deg; saved single-person frame confirms positive angle is robot-left"
+    },
+    "development_motion": {
+      "enabled": true,
+      "scope": "single_static_caller_front_hemisphere",
+      "perception_mode": "post_vendor_head_aim_prelock",
+      "backend": "vendor_fullplan",
+      "requires_native_target_lock": true
+    },
     "motion_profile_evidence": {
       "verified": false,
       "evidence_id": null,

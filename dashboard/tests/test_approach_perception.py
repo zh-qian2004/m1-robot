@@ -191,6 +191,35 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertFalse(result["movement_requested"])
         self.assertFalse(result["movement_started"])
 
+    def test_development_prelock_uses_documented_vendor_polar_contract_without_authorizing_strict_profile(self):
+        profile=make_profile()
+        profile["native_target_mapping"]={"verified":False,"reason":"strict_mapping_unverified"}
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development",
+            "yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        clock=Clock();source=Sources(clock)
+        provider=ApproachPerception(source,source,source,source.native_target,config={
+            "profile":profile,
+            "development_native_target":{
+                "enabled":True,"scope":"single_person_front_hemisphere_development",
+                "evidence_id":"vendor-fullplan-polar-contract:test",
+                "angle_field":"angle","angle_unit":"degrees","angle_sign":1,
+                "angle_offset_deg":0.,"distance_field":"distance","distance_unit":"m",
+                "frame":"base_link","bearing_tolerance_deg":15.,"distance_tolerance_m":.5,
+                "max_time_skew_ms":300.,"latency_bound_ms":120.,
+            }},clock=clock)
+        self.populate(provider,source)
+        result=provider.prelock_call(utterance())
+        self.assertTrue(result["available"],result)
+        self.assertTrue(result["native_target_lock_verified"],result)
+        self.assertEqual(result["native_target_evidence"]["mapping_evidence_id"],
+                         "vendor-fullplan-polar-contract:test")
+        self.assertEqual(result["native_target_evidence"]["timing_scope"],
+                         "single_person_front_hemisphere_development")
+        self.assertIsInstance(result["lock_context"],dict)
+        self.assertFalse(provider.status()["motion_authorized"])
+
     def test_call_event_id_is_stable_and_requires_bound_turn(self):
         first={**utterance(),"audio_instance_id":"audio-a","audio_start_sequence":100,"audio_end_sequence":130}
         self.assertEqual(call_event_id(first),call_event_id(dict(reversed(list(first.items())))))
