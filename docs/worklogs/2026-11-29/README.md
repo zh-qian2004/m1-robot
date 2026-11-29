@@ -127,3 +127,28 @@
 
 证据：[FullPlan polar 契约与开发适配](../../../artifacts/vendor-fullplan-polar-contract-20261129/report.md)
 
+### Agent 全链入口、讲话绑定修复与精简交互
+
+- 从 13:54 左侧实测日志复现到 `ambiguous_utterance_audio`：旧关联使用 3 秒 pre-roll，机器人上一句
+  TTS 尾声和用户本轮“到我这边来”同时成为候选。现改为 speaker 片段必须与目标 turn 在同一
+  receive-time 时钟上真实重叠；跨两个 turn 的合并片段仍 fail closed。
+- 接入厂家 `/start_to_control_head` HeadOnly action，新增最长 6 秒的单次搜索；等待 Agent 播报和
+  0.8 秒回声尾后再启动，只停止本请求拥有的精确 goal。机器人端无人冒烟得到 feedback `6`，
+  stop 确认，搜索前后没有底盘命令，HeadOnly 未遗留所有权。
+- `/api/approach/start` 在装车离桩时先执行 HeadOnly，再进入既有唯一人物、LiDAR 和厂家 polar
+  一致性门，门通过后才提交 FullPlan。HeadOnly 在 base-control lock 外运行，搜索期间收到 Stop
+  会改变 epoch，随后 FullPlan 启动被拒绝；充电/未装车时不产生转头副作用。
+- `m1_approach_caller` 已从无底盘预锁入口切到完整 `/api/approach/start` 与既有 lifecycle。
+  Dashboard 继续保留完整诊断，但实时模型只收到 `searching / moving / arrived / not_found`、
+  是否开始/到达和必要的可操作原因；生命周期通知也不再注入传感器、track、规划器、内部状态名
+  或任务 ID。
+- Dashboard 全量回归 `366 passed, 8 skipped`；端侧定向测试 `11/11`。Dashboard 发布 PID `25172`；
+  Agent 激活 `edge-20261129-064137-fa27703-3789f563`，manifest 373 文件校验通过。无上下文部署
+  冒烟返回精简 `not_found/current_call_unavailable`，没有调用 Dashboard 或运动。
+- 前一候选 release 的首个 worker 在部署会话收尾时收到 SIGTERM；最终 release 的首个 worker
+  也因 Gateway/backend 启动就绪跨过监督窗口而被常驻 supervisor 重启。恢复后的 PID `8321`、
+  supervisor `healthy`、Gateway 与 Qwen backend 均为 ready，部署冒烟随后通过。机器人仍在充电桩
+  上，尚未做本版本 FullPlan 物理运动；下一步只需一次前左自然呼叫来区分目标入口与规划执行结果。
+
+设计说明：[前半球呼叫者主动靠近 V2](../../architecture/caller-prelock-v2.md)
+

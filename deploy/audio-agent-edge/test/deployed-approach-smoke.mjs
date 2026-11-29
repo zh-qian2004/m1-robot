@@ -24,7 +24,7 @@ try {
     name: 'm1_approach_caller',
     arguments: { reason: 'deployment smoke' },
   })
-  if (result?.output?.reason !== 'trusted_voice_turn_unavailable') {
+  if (result?.output?.reason !== 'current_call_unavailable') {
     throw new Error(`unexpected fail-closed result: ${JSON.stringify(result)}`)
   }
   console.log(JSON.stringify({

@@ -364,45 +364,65 @@ function summarizeSoundLocalization(payload, { maxAgeMs = 2_000 } = {}) {
 }
 
 function summarizeCallerPrelock(result) {
-  const direction = result?.direction && typeof result.direction === 'object'
-    ? result.direction : {}
-  const target = result?.target && typeof result.target === 'object'
-    ? result.target : null
-  const position = target?.position_base_m && typeof target.position_base_m === 'object'
-    ? target.position_base_m : null
+  const status = result?.status ?? 'not_found'
+  const detailedReason = typeof result?.reason === 'string' ? result.reason : null
+  const publicReason = detailedReason === 'approach_busy'
+    ? 'already_handling_approach'
+    : detailedReason?.startsWith('vendor_')
+      ? 'search_temporarily_unavailable'
+      : detailedReason === 'caller_behind_not_supported'
+        ? 'caller_behind_not_supported'
+        : detailedReason
+          ? 'caller_not_found'
+          : null
   return {
-    schema: result?.schema ?? 'm1-caller-prelock/v1',
-    call_event_id: result?.call_event_id ?? direction.call_event_id ?? null,
-    status: result?.status ?? 'not_found',
-    reason: result?.reason ?? null,
-    blocking_reasons: Array.isArray(result?.blocking_reasons)
-      ? result.blocking_reasons.slice(0, 12) : [],
-    direction: {
-      available: direction.available === true,
-      reason: direction.reason ?? null,
-      utterance_id: direction.utterance_id ?? null,
-      azimuth_deg: Number.isFinite(Number(direction.azimuth_deg))
-        ? Number(direction.azimuth_deg) : null,
-      sector: direction.sector ?? null,
-      frame: direction.frame ?? null,
-      analysis_interval_mono: Array.isArray(direction.analysis_interval_mono)
-        ? direction.analysis_interval_mono.slice(0, 2) : null,
-    },
-    target_lock_verified: result?.target_lock_verified === true,
-    native_target_lock_verified: result?.native_target_lock_verified === true,
-    motion_ready: result?.motion_ready === true,
-    movement_requested: result?.movement_requested === true,
+    status,
+    caller_found: status === 'locked',
+    reason: publicReason,
     movement_started: result?.movement_started === true,
-    target: target ? {
-      track_id: target.track_id ?? null,
-      bearing_deg: Number.isFinite(Number(target.bearing_deg)) ? Number(target.bearing_deg) : null,
-      distance_m: Number.isFinite(Number(target.distance_m)) ? Number(target.distance_m) : null,
-      position_base_m: position ? {
-        x: Number.isFinite(Number(position.x)) ? Number(position.x) : null,
-        y: Number.isFinite(Number(position.y)) ? Number(position.y) : null,
-      } : null,
-      sequence: target.sequence ?? null,
-    } : null,
+  }
+}
+
+function publicApproachReason(reason) {
+  if (!reason) return null
+  if (['not_on_vehicle', 'vehicle_state_unavailable'].includes(reason)) return 'robot_not_on_vehicle'
+  if (['on_charger', 'robot_charging', 'charging_state_unknown',
+    'charging_or_charger_state_unverified'].includes(reason)) return 'robot_on_charger'
+  if (reason === 'caller_behind_not_supported') return reason
+  if (reason === 'approach_busy') return 'already_handling_approach'
+  if (String(reason).startsWith('vendor_') || String(reason).includes('unavailable')) {
+    return 'approach_temporarily_unavailable'
+  }
+  return 'caller_not_found'
+}
+
+function callerUnavailable(reason = 'current_call_unavailable') {
+  return {
+    status: 'not_found', caller_found: false, started: false,
+    completion_confirmed: false, reason,
+    user_message_rule: 'Say only that you could not use the current call and stayed stopped. Do not narrate internal state.',
+  }
+}
+
+function summarizeCallerApproach(result) {
+  const state = result?.state
+  const arrived = state === 'arrived' && result?.completion_confirmed === true
+  const moving = result?.started === true && !arrived
+  const terminalFailure = ['blocked', 'failed', 'cancelled', 'stop_unconfirmed'].includes(state)
+  const status = arrived ? 'arrived' : moving ? 'moving' : terminalFailure ? 'not_found' : 'searching'
+  return {
+    status,
+    caller_found: arrived || moving || ['starting', 'approaching'].includes(state),
+    started: moving || arrived,
+    completion_confirmed: arrived,
+    reason: terminalFailure ? publicApproachReason(result?.reason) : null,
+    user_message_rule: arrived
+      ? 'Say only that you arrived.'
+      : moving
+        ? 'Say only that you found the user and are coming over.'
+        : terminalFailure
+          ? 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.'
+          : 'Say only that you are still looking for the user.',
   }
 }
 
@@ -588,7 +608,7 @@ export class M1RobotTools {
     }
     if (this.speakers) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具把本轮讲话绑定到声源方向，并用厂家唤醒转头后的视觉、头姿、LiDAR 和 polar 做无底盘预锁。定位或一致性未通过时保持停止，绝不静默退回固定向前。locked 只表示找到候选，不表示已经移动或到达。`, {
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具绑定本轮讲话，先用厂家能力寻找并锁定呼叫者，再由厂家 FullPlan 靠近。找不到人或目标不一致时保持停止，绝不静默退回固定向前。只按工具的 searching、moving、arrived、not_found 结果简短反馈，不播报传感器或内部规划状态。`, {
           type: 'object',
           properties: {
             reason: { type: 'string', maxLength: 200 },
@@ -631,7 +651,8 @@ export class M1RobotTools {
       else if (name === 'm1_get_vision_status') output = summarizeVisionStatus(await this.dashboard.visionStatus())
       else if (name === 'm1_locate_people') output = await this.#locatePeople()
       else if (name === 'm1_approach_person') output = await this.#approachPerson(args)
-      else if (name === 'm1_get_approach_status') output = await this.dashboard.approachStatus(args.operation_id)
+      else if (name === 'm1_get_approach_status') output = summarizeCallerApproach(
+        await this.dashboard.approachStatus(args.operation_id))
       else if (name === 'm1_locate_sound') output = summarizeSoundLocalization(
         await this.dashboard.soundLocalization(),
         { maxAgeMs: Math.min(10_000, Math.max(100, Number(args.max_age_ms) || 2_000)) },
@@ -736,28 +757,26 @@ export class M1RobotTools {
 
   async #approachCaller(args) {
     const context = this.approachContext.take(args)
-    if (!context || !this.speakers?.approachUtterance) return {
-      status: 'needs_target', reason: 'trusted_voice_turn_unavailable',
-      started: false, completion_confirmed: false,
-    }
+    if (!context || !this.speakers?.approachUtterance) return callerUnavailable()
     const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
-    if (binding.status !== 'ready') return binding
-    if (!this.approachContext.isCurrent(context)) return {
-      status: 'needs_target', reason: 'voice_turn_superseded',
-      started: false, completion_confirmed: false,
-    }
-    const result = summarizeCallerPrelock(await this.dashboard.approachPrelock(binding.utterance))
-    return {
-      ...result,
-      behavior: 'caller_prelock_v2',
-      scope: 'single_static_caller_front_hemisphere',
-      localization_used: true,
-      started: result?.movement_started === true,
-      completion_confirmed: false,
-      precise_arrival_confirmed: false,
-      user_message_rule: result?.status === 'locked'
-        ? 'A caller candidate was prelocked, but the robot has not moved or arrived.'
-        : 'The caller was not prelocked; say the robot stayed stopped and report the reason briefly.',
+    if (binding.status !== 'ready') return callerUnavailable(
+      binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
+    if (!this.approachContext.isCurrent(context)) return callerUnavailable()
+    try {
+      const operation = await this.dashboard.approachPerson({
+        client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
+        reason: String(args.reason || 'voice requested approach to the current caller').slice(0, 200),
+        stop_distance_m: 1.2,
+        utterance: binding.utterance,
+      })
+      return summarizeCallerApproach(await this.approachLifecycle.startup(operation))
+    } catch (error) {
+      if (!(error instanceof DashboardError)) throw error
+      return {
+        status: 'not_found', caller_found: false, started: false,
+        completion_confirmed: false, reason: publicApproachReason(error.code),
+        user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
+      }
     }
   }
 
@@ -910,7 +929,7 @@ export class M1RobotTools {
 
 export {
   MOVE_IDS, summarizeMotionStatus, summarizeOperation, summarizePeople, summarizeSoundLocalization,
-  summarizeCallerPrelock,
+  summarizeCallerPrelock, summarizeCallerApproach,
   summarizeVisionStatus,
   vehicleMountInterlock,
 }

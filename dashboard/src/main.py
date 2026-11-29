@@ -505,12 +505,20 @@ async def approach_direction(payload: ApproachResolveRequest):
 
 @app.post("/api/approach/prelock")
 async def approach_prelock(payload: ApproachResolveRequest):
-    """Enable the vendor polar producer briefly and prelock without base motion."""
+    """Run bounded vendor head search, then prelock without base motion."""
     if APPROACH.snapshot().get("active"):
         return JSONResponse(status_code=409, content={
             "schema": "m1-caller-prelock/v1", "status": "not_found",
             "reason": "approach_busy", "movement_requested": False,
             "movement_started": False, "motion_ready": False,
+        })
+    try:
+        head_search = await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
+    except (RuntimeError, ValueError) as error:
+        return JSONResponse(status_code=409, content={
+            "schema": "m1-caller-prelock/v1", "status": "not_found",
+            "reason": "vendor_head_search_failed", "detail": str(error),
+            "movement_requested": False, "movement_started": False, "motion_ready": False,
         })
     preparation = None
     try:
@@ -518,6 +526,7 @@ async def approach_prelock(payload: ApproachResolveRequest):
         # The producer must publish a frame newer than the enable response.
         await asyncio.sleep(.8)
         result = await asyncio.to_thread(APPROACH_PERCEPTION.prelock_call, payload.utterance)
+        result["vendor_head_search"] = copy.deepcopy(head_search)
         result["vendor_preparation"] = copy.deepcopy(preparation)
         return result
     except (RuntimeError, ValueError) as error:
@@ -724,6 +733,17 @@ def _start_approach(payload, actor, control_epoch=None):
 async def approach_start(payload: ApproachRequest, request: Request):
     try:
         control_epoch = _base_epoch()
+        # Search with the vendor's HeadOnly action before FullPlan, but only
+        # when the cart is currently eligible to move.  This runs outside the
+        # base-control lock so a concurrent Stop can invalidate the epoch and
+        # prevent FullPlan from starting after the bounded search finishes.
+        sensors = await asyncio.to_thread(
+            APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
+        business = sensors.get("business") or {}
+        if (business.get("is_on_car") in (1, True)
+                and business.get("is_on_charger") in (0, False)
+                and business.get("is_charging") in (0, False)):
+            await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
         result = await asyncio.to_thread(_start_approach, payload, _actor(request), control_epoch)
         if result.get("accepted") is not True:
             return JSONResponse(status_code=409, content={**result, "error": {

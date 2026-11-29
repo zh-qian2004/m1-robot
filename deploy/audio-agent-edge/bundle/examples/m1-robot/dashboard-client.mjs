@@ -107,7 +107,12 @@ export class DashboardClient {
   }
   state() { return this.currentState() }
   soundLocalization() { return this.request('/api/audio/source-localization') }
-  approachPerson(payload) { return this.request('/api/approach/start', { method: 'POST', body: payload }) }
+  approachPerson(payload) {
+    return this.request('/api/approach/start', {
+      method: 'POST', body: payload, timeoutMs: Math.max(this.timeoutMs, 15_000),
+      maxResponseBytes: 128_000,
+    })
+  }
   approachPrelock(utterance) {
     return this.request('/api/approach/prelock', {
       method: 'POST', body: { utterance }, timeoutMs: Math.max(this.timeoutMs, 12_000),

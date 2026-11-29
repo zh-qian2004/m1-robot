@@ -1,12 +1,16 @@
 const TERMINAL = new Set(['blocked', 'arrived', 'cancelled', 'failed', 'stop_unconfirmed'])
 
 export function approachEventPayload(result) {
-  const fields = ['operation_id', 'state', 'reason', 'blocking_reasons', 'started', 'accepted',
-    'completion_confirmed', 'physical_stop_confirmed', 'native_stop_confirmed', 'stop_distance_m']
-  const data = Object.fromEntries(fields.filter(key => result[key] !== undefined).map(key => [key, result[key]]))
+  const arrived = result.state === 'arrived' && result.completion_confirmed === true
+  const moving = result.started === true && !TERMINAL.has(result.state)
+  const text = arrived
+    ? '靠近任务更新：我已经到达用户身边。只需简短告诉用户已经到了。'
+    : moving
+      ? '靠近任务更新：我已经找到用户并开始靠近。只需简短告诉用户我正在过去。'
+      : '靠近任务更新：我没能继续靠近，并且已经停下。只需简短告诉用户没有靠近成功；不要播报传感器、规划器、内部状态或任务编号。'
   return {
     event_id: `m1-approach-${result.operation_id}-${result.state}`,
-    text: `机器人接近任务状态（事实数据）：${JSON.stringify(data)}。这是先前任务的状态通知。请根据当前对话决定是否简短告知用户；acquiring/warming 仅表示确认对象，started=true 才表示开始接近，只有 arrived 且 completion_confirmed=true 才能说已到达。按具体原因说明 blocked/failed；不要据此再次下发动作。`,
+    text,
     delivery_hint: 'respond',
   }
 }

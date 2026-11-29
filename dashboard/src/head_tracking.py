@@ -42,6 +42,7 @@ class HeadTrackingController:
         self.playback_active = None
         self.updated_at = time.time()
         self.start_deadline = None
+        self.last_search = None
         if self.preference_path and self.preference_path.exists():
             try:
                 self.enabled = json.loads(self.preference_path.read_text())["enabled"] is True
@@ -122,6 +123,95 @@ class HeadTrackingController:
             if status.get("owns_session") and status.get("active") and not status.get("paused"):
                 self.transport.pause(True)
                 self._set_state("paused", "other_head_command")
+
+    def search_once(self, timeout=6):
+        """Run one bounded vendor HeadOnly search without enabling it persistently.
+
+        This method owns only a HeadOnly goal that it starts itself.  A session
+        already owned by the persistent policy is borrowed and left running.
+        It never sends a base command; complete evidence remains available in
+        ``last_search`` for diagnostics while callers can project a much
+        smaller user-facing result.
+        """
+        timeout = max(1., min(15., float(timeout)))
+        with self.operations:
+            started = time.monotonic()
+            deadline = started + timeout
+            before = self.observe()
+            blocked = self._blocked(before)
+            if blocked:
+                raise RuntimeError(f"Head search blocked: {blocked}")
+
+            # The Agent commonly speaks a short acknowledgement immediately
+            # before calling this endpoint.  Do not let that playback become
+            # the sound target; require an idle playback tail first.
+            quiet_since = None
+            while time.monotonic() < deadline:
+                try:
+                    playback = self.playback_reader()
+                except Exception as error:
+                    raise RuntimeError(f"Head search playback state unavailable: {error}") from error
+                now = time.monotonic()
+                if playback:
+                    quiet_since = None
+                elif quiet_since is None:
+                    quiet_since = now
+                elif now - quiet_since >= self.release_delay:
+                    break
+                time.sleep(min(.1, max(0., deadline - now)))
+            if quiet_since is None or time.monotonic() - quiet_since < self.release_delay:
+                raise RuntimeError("Head search playback did not become idle")
+
+            status = self.transport.snapshot()
+            if status.get("full_tracking_active"):
+                raise RuntimeError("Vendor Full tracking owns head control")
+            if status.get("last_error"):
+                raise RuntimeError(str(status["last_error"]))
+            owned_here = not (status.get("owns_session") or status.get("pending_start"))
+            found = False
+            observed_feedback = status.get("feedback")
+            stop_error = None
+            try:
+                if owned_here:
+                    self.transport.start_tracking(timeout=max(.1, min(3., deadline-time.monotonic())))
+                while time.monotonic() < deadline:
+                    status = self.transport.snapshot()
+                    observed_feedback = status.get("feedback")
+                    if observed_feedback == 5:
+                        found = True
+                        break
+                    if status.get("last_error"):
+                        raise RuntimeError(str(status["last_error"]))
+                    if (not status.get("active") and not status.get("pending_start")
+                            and not status.get("owns_session")):
+                        raise RuntimeError("Vendor HeadOnly session ended during search")
+                    time.sleep(min(.1, max(0., deadline-time.monotonic())))
+            finally:
+                if owned_here:
+                    try:
+                        self.transport.stop_tracking(timeout=3)
+                    except Exception as error:
+                        stop_error = str(error)
+
+            after = self.observe()
+            result = {
+                "completed": stop_error is None,
+                "person_observed": found,
+                "reason": "person_observed" if found else "person_not_observed",
+                "feedback": observed_feedback,
+                "borrowed_session": not owned_here,
+                "stop_confirmed": stop_error is None,
+                "stop_error": stop_error,
+                "head_before": {"yaw": before.get("head_yaw"), "pitch": before.get("head_pitch")},
+                "head_after": {"yaw": after.get("head_yaw"), "pitch": after.get("head_pitch")},
+                "elapsed_ms": round((time.monotonic()-started)*1000, 1),
+                "observed_at": time.time(),
+            }
+            with self.lock:
+                self.last_search = copy.deepcopy(result)
+            if stop_error:
+                raise RuntimeError(f"Head search stop was not confirmed: {stop_error}")
+            return result
 
     def _fault(self, error):
         LOG.error("Head tracking stopped after error: %s", error)
@@ -250,5 +340,6 @@ class HeadTrackingController:
                 "localization": self.localization(), "feedback": status.get("feedback"),
                 "visual_target": self.visual_target(),
                 "target_source": "vendor_visual_person", "sound_tracking_verified": False,
-                "vendor": copy.deepcopy(status), "updated_at": self.updated_at,
+                "vendor": copy.deepcopy(status), "last_search": copy.deepcopy(self.last_search),
+                "updated_at": self.updated_at,
             }

@@ -17,11 +17,11 @@ class FakeTransport:
     def snapshot(self):
         return dict(self.data)
 
-    def start_tracking(self):
+    def start_tracking(self, timeout=5):
         self.calls.append("start")
         self.data.update(active=True, owns_session=True, feedback=2)
 
-    def stop_tracking(self):
+    def stop_tracking(self, timeout=5):
         self.calls.append("stop")
         self.data.update(active=False, owns_session=False, paused=False)
 
@@ -116,6 +116,30 @@ class HeadTrackingTest(unittest.TestCase):
         self.assertTrue(self.transport.data["paused"])
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "other_head_command")
+
+    def test_bounded_search_uses_vendor_head_only_and_stops_what_it_owns(self):
+        original_start = self.transport.start_tracking
+        def start_with_person(timeout=5):
+            original_start(timeout)
+            self.transport.data["feedback"] = 5
+        self.transport.start_tracking = start_with_person
+        self.controller.release_delay = 0
+
+        result = self.controller.search_once(timeout=1)
+
+        self.assertTrue(result["person_observed"])
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(self.transport.calls, ["start", "stop"])
+        self.assertTrue(self.controller.snapshot()["last_search"]["person_observed"])
+
+    def test_bounded_search_borrows_persistent_session_without_stopping_it(self):
+        self.transport.data.update(active=True, owns_session=True, feedback=5)
+        self.controller.release_delay = 0
+
+        result = self.controller.search_once(timeout=1)
+
+        self.assertTrue(result["borrowed_session"])
+        self.assertEqual(self.transport.calls, [])
 
     def test_emergency_stops_and_blocks_new_session(self):
         self.enable()

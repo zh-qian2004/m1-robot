@@ -1,18 +1,19 @@
-# 前半球呼叫者预锁 V2
+# 前半球呼叫者主动靠近 V2
 
 更新：2026-11-29
 
 ## 目的
 
-在不启动底盘的前提下，把本轮“过来”讲话绑定到前半球粗方向，并在厂家唤醒转头后，
-用视觉人员、实时头姿和 2D LiDAR 形成 `base_link` 下的单人候选；随后核对厂家
-`/audio_track/polar_target`。只有预锁一致，后续 FullPlan 才有资格启动。
+把本轮“过来”讲话绑定到前半球呼叫者，先用厂家 HeadOnly 转头找人，再用视觉人员、实时
+头姿和 2D LiDAR 形成 `base_link` 下的单人候选并核对厂家 `/audio_track/polar_target`。
+只有预锁一致，才启动厂家 FullPlan 靠近；仓库不重新实现局部规划和路径跟踪。
 
 ## 厂家能力复用
 
-厂家 `business_atomic_action_plugin` 已实现 `audioLocationHeadControlTree`。日志证据显示
-`AudioLocationHeadControl` 读取 `audio_angle`，转成有符号角度，限制到 ±38°，检查机器人未
-跌倒后发布头部动作。该动作由唤醒链自动触发，因此仓库不直接发布低层头部电机话题。
+厂家同时提供 `/start_to_control_head`（HeadOnly）与 `/start_to_audio_track`（FullPlan），
+二者使用同一 `audio_track_msgs/action/StartAudioTrack` 契约。HeadOnly 负责厂家已有的声音引导、
+视觉人员与头部控制，feedback `5/6` 分别表示看到/未看到人员；FullPlan 在此基础上接管底盘
+规划。仓库只持有自己启动的 action goal，并使用厂家 stop/cancel 收尾，不发布低层头部电机话题。
 
 相机约半视野与 ±38° 头部偏航组合，理论上能覆盖约 ±84° 的前半球区域；最边缘和未检出时
 仍需后续有限补扫状态机。
@@ -21,13 +22,15 @@
 
 1. `POST /api/approach/direction` 从本轮 utterance 的确定时间窗内选取至少两次一致声源观测，
    生成稳定 `call_event_id`、`utterance_id`、方位和扇区；背后目标明确拒绝。
-2. 厂家唤醒链完成转头；仓库不重复下发头部命令。
-3. `POST /api/approach/prelock` 短暂启用 `/audio_track/follow_polar_control`，等待新帧，再只选择
+2. `POST /api/approach/prelock` 或 `/api/approach/start` 启动一次最长 6 秒的厂家 HeadOnly；
+   先等待 Agent 播报结束及 0.8 秒回声尾，再观察人员 feedback，结束时只停止本请求拥有的 goal。
+3. HeadOnly 收尾后短暂启用 `/audio_track/follow_polar_control`，等待新帧，再只选择
    声源窗之后的视觉/头姿/LiDAR 记录。
 4. 经验相机水平角先得到相机相对方位，再叠加稳定的实时头部 yaw 差，转换到
    `base_link`（`x` 前、`y` 左、左正右负）。
 5. 在该方位角域中选择唯一 LiDAR 前景簇，输出 `(x,y)`、距离、不确定度和 person track 锁。
-6. 厂家 polar 与仓库几何目标未同时一致前，`motion_ready=false`，不会启动 FullPlan。
+6. 厂家 polar 与仓库几何目标未同时一致前，`motion_ready=false`，不会启动 FullPlan；一致后
+   `/api/approach/start` 才提交厂家 Full action。
 
 ## 开发门与停止边界
 
@@ -38,6 +41,9 @@ receipt-time 代替尚未独立标定的产品级采集延迟，但不会跳过�
 `/api/approach/direction` 与 `/api/approach/prelock` 均声明
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；
 结束时释放自己启用的生产者，不停止外部已有生产者。
+
+HeadOnly 搜索与 FullPlan 启动之间使用 base-control epoch：搜索期间到达的 Stop 会使 epoch 变化，
+随后 FullPlan 启动被拒绝。机器人未装车或仍在充电桩上时不启动 HeadOnly，直接由运动前置门拒绝。
 
 ## FullPlan 开发适配
 
@@ -58,13 +64,18 @@ track/epoch 锁核对仓库目标与厂家 polar，监测 Action、车辆反馈�
 ## Agent 工具边界
 
 端侧 `m1_approach_caller` 只接受与当前 tool-call 精确匹配的 turn 上下文，再从 speaker/utterance
-服务取得该轮讲话时间窗。上下文缺失、讲话尚未就绪或调用期间被新轮次覆盖时直接返回
-`needs_target`，不会退回旧的固定向前动作。Dashboard 的完整 prelock 响应在工具层压缩为
-`call_event_id`、方向证据、目标位置、锁定门和失败原因，避免厂家准备细节或大对象占满实时工具结果。
+服务取得该轮讲话时间窗。speaker 段必须与本轮 Agent turn 在 receive-time 上真实重叠；旧的 3 秒
+pre-roll 不再参与关联，因此机器人上一句 TTS 尾声不会与当前用户指令组成歧义候选。上下文缺失、
+讲话尚未就绪或调用期间被新轮次覆盖时保持停止，不会退回旧的固定向前动作。
 
-发布 `edge-20261129-045830-fa27703-fc435986` 已完成这一切换；部署冒烟只验证无上下文的
-fail-closed 路径，机器人保持 `idle`、轮速 `0/0`。该版本尚不启动 FullPlan，因此它完成的是
-V2 的呼叫绑定与预锁入口，不是主动靠近 Target。
+工具现在调用 `/api/approach/start` 并由现有 lifecycle 在后台继续观察同一 operation。Dashboard
+完整诊断仍保留 call event、方向、track、LiDAR、polar、action 与停止证据；实时模型只接收
+`searching / moving / arrived / not_found`、是否开始/到达和必要的可操作原因。生命周期通知同样
+只发送“开始靠近 / 已到达 / 已停下”，不把传感器、规划器、内部状态名或任务编号注入对话。
+
+发布 `edge-20261129-064137-fa27703-3789f563` 已完成 Agent 全链入口切换。无上下文部署冒烟验证
+fail-closed；HeadOnly 无人冒烟得到 feedback `6` 且 stop 确认，前后均无底盘命令。机器人仍在
+充电桩上，因此尚未执行 FullPlan 实机运动。
 
 ## LiDAR 自恢复
 
@@ -74,6 +85,6 @@ scan 超过 0.8 秒未更新时触发，失败后至少等待 5 秒再试；scan
 
 ## 当前剩余
 
-- 前半球边缘的有限补扫和结束后的中位姿态恢复；
+- HeadOnly 在前半球边缘找不到人时的有限补扫，以及结束后的中位姿态恢复；
 - 前左、正前、前右三点的头部 yaw 符号、几何位置和厂家 polar 一致性实测；
-- FullPlan 后端已接入 Dashboard；待三方向预锁实测通过后再接入 Agent 工具，并验证三方向接近与到达停止。
+- 前左、正前、前右三次 Agent → HeadOnly → FullPlan → 到达停止的端到端实测。

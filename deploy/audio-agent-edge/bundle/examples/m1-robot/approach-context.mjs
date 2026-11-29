@@ -68,11 +68,20 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
   if (turn.transcript_status === 'pending' || !finite(turn.end)) return { status: 'pending', reason: 'utterance_not_complete' }
   if (turn.transcript_status !== 'valid' || !turn.text) return needsTarget('utterance_has_no_voice_evidence')
   if (!finite(turn.start) || now < turn.end || now - turn.end > maxAgeMs) return needsTarget('utterance_expired')
+  // Speaker segmentation intentionally has a long pre-roll so it can retain
+  // the beginning of speech.  That pre-roll must not be used to associate a
+  // segment with an Agent turn: the previous robot TTS tail can otherwise be
+  // selected together with the user's current utterance.  Both clocks below
+  // are receive-time clocks in the audio-input process, so require actual
+  // interval overlap and reject a segment that overlaps multiple turns.
   const matches = segments.map(segment => {
     if (!finite(segment.startedReceivedAt)) return null
-    const segmentEnd = segment.endedReceivedAt ?? now
-    const possible = turns.filter(item => finite(item.start) && segmentEnd >= item.start - 3000
-      && segment.startedReceivedAt <= (item.end ?? now) + 250)
+    const segmentEnd = finite(segment.endedReceivedAt) ? segment.endedReceivedAt : now
+    const possible = turns.filter(item => {
+      if (!finite(item.start)) return false
+      const itemEnd = finite(item.end) ? item.end : now
+      return Math.min(segmentEnd, itemEnd) > Math.max(segment.startedReceivedAt, item.start)
+    })
     return possible.some(item => item.id === turnId) ? { segment, possible } : null
   }).filter(Boolean)
   if (!matches.length) return { status: 'pending', reason: 'speaker_segment_not_ready' }
@@ -103,9 +112,9 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
     start_sequence: timing.audio_start_sequence, end_sequence: timing.audio_end_sequence,
     timing_source: timing.audio_timing_source, timing_uncertainty_ms: timing.audio_timing_uncertainty_ms,
     upstream_latency_verified: timing.audio_upstream_latency_verified,
-    discontinuity: timing.audio_discontinuity, binding_method: 'unique_turn_segment',
+    discontinuity: timing.audio_discontinuity, binding_method: 'unique_overlapping_turn_segment',
     turn_received_start_time_ms: turn.start, turn_received_end_time_ms: turn.end,
-    association_tolerance_ms: { before: 3000, after: 250 },
+    association_tolerance_ms: { before: 0, after: 0 },
   } }
 }
 

@@ -20,7 +20,7 @@
 
 **有问题。** 正前方固定前进 MVP 已于 2026-11-29 02:09 实机通过，但新的前半球 V2 尚未形成“呼叫 → 搜索 → 正确人员关联 → 厂家目标一致性 → 规划接近 → 到达停止”的端到端成功证据。
 
-这不是既有正前方基线回归：旧版 1.5 秒固定前进已经实机通过，但当前发布版已停止把它作为“过来”的默认实现。现在 `m1_approach_caller` 只执行本轮呼叫绑定和无底盘预锁；缺口是新 Target 所要求的完整搜索、厂家 FullPlan 目标一致性、规划接近和到达停止。
+这不是既有正前方基线回归：旧版 1.5 秒固定前进已经实机通过，但当前发布版已停止把它作为“过来”的默认实现。现在 `m1_approach_caller` 已接通本轮呼叫绑定、厂家 HeadOnly、预锁门和 FullPlan；缺口是前左/正前/前右尚未形成真实规划接近和到达停止证据。
 
 ## 3. V2 最短实现方案（厂家执行优先）
 
@@ -47,7 +47,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 | 模块 | 已有能力与证据 | 当前缺口 | V2 处理方式 |
 | --- | --- | --- | --- |
-| 唤醒与意图 | “你好M1”入口已实机通过；`m1_approach_caller` 已绑定当前 utterance 并切到 V2 预锁 | 工具尚未在预锁通过后启动 FullPlan | 保留入口，下一步接入厂家规划任务与 operation id |
+| 唤醒与意图 | “你好M1”入口已实机通过；`m1_approach_caller` 已绑定当前 utterance，并接通 HeadOnly、预锁门、FullPlan 与 lifecycle | 尚无新全链版本的真实端到端运动证据 | 保留入口，用前左首测区分目标入口与规划执行结果 |
 | 有限时长运动 | 前进、后退、自动 `MOTION_STOP` 已实机确认 | 左右横移尚无本轮物理方向/位移证据 | 作为诊断和最终兜底；不先扩展成自研规划器 |
 | 装车与充电门 | `is_on_car`、充电状态、失败关闭已部署 | 重启或重新装车后状态可能变化 | 每次任务启动前检查，任务中持续监视 |
 | 呼叫事件 | 已实现稳定 `call_event_id`、显式时间窗和当前实时“过来”工具的精确 turn/tool-call 绑定 | 尚无真实呼叫的正向预锁记录 | 用一次前半球现场呼叫验证日志中的 utterance、时间窗与方向证据 |
@@ -91,6 +91,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent；优先复用已有录音，不默认新采集。
 
 - [x] `m1_approach_caller` 精确取得当前 tool-call 对应的 turn utterance；Dashboard 从该讲话时间窗生成稳定 `call_event_id` 和 utterance id。缺失或被新轮次覆盖时 fail closed。
+- [x] speaker 片段关联改为必须与当前 turn 在 receive-time 上真实重叠；3 秒音频 pre-roll 只用于保留语音开头，不再把机器人上一句 TTS 尾声绑定到用户本轮“过来”。
 - [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
 - [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
 - [ ] 用已有前/左/右及四方向手机录音执行离线回放，报告方向符号、扇区混淆和可用角度范围。
@@ -103,7 +104,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent
 
 - [ ] 新增搜索状态机：`aim_to_sound → wait_for_fresh_frame → local_sweep → locked/not_found`。
-- [ ] 首先复用厂家唤醒时自动执行的 `AudioLocationHeadControl`（已确认角度输入和 ±38° 限幅）；目标仍不在视野时的有限左右补扫尚待实现。
+- [x] 复用厂家 `/start_to_control_head` HeadOnly action，不再假设本地 Agent 唤醒必然触发业务树；已实现有界启动、人员 feedback、精确 goal 所有权和 stop/cancel 收尾。目标仍不在视野时的有限左右补扫尚待实现。
 - [x] 新增 `/api/approach/prelock` 无底盘边界；只使用声源窗之后的新帧，头姿在融合窗内变化或服务断开均不能产生人员锁。
 - [ ] 单人场景选择与粗声源方向最一致的 `person` track，并保存 track id、epoch、框、视觉方位、头姿和证据时间。
 - [ ] 人物锁定后准备厂家 `/audio_track/follow_polar_control`，确认 `/audio_track/polar_target` 从 `target_lost` 恢复为有限角度/距离。
@@ -154,12 +155,12 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent
 
 - [x] 第一阶段已把 `m1_approach_caller` 从固定 1.5 秒前进切到当前 utterance 的 V2 无底盘预锁；`locked` 不再被表述为已移动或已到达。
-- [ ] 预锁与厂家目标一致性通过后，启动选定的厂家 V2 靠近后端并返回 operation id。
-- [ ] 增加状态查询与取消路径；同一时刻只允许一个靠近任务。
+- [x] Agent 入口已调用 `/api/approach/start`：HeadOnly 搜索后，由同一预锁门决定是否启动厂家 FullPlan；operation id 留在内部 lifecycle，不向普通对话播报。
+- [x] 复用现有状态查询与停止/取消路径；同一时刻只允许一个靠近任务，搜索期间到达的 Stop 通过 control epoch 阻止 FullPlan 后启动。
 - [x] 新路线禁止静默回退到固定前进；无可信 turn、方向或预锁时明确返回未移动。
 - [x] 旧固定前进已从 `m1_approach_caller` 生产默认移除；通用有限时长 `m1_move` 仍保留为独立诊断能力。
-- [ ] 工具结果区分 `searching`、`moving`、`arrived`、`not_found` 和失败原因；对话不得把“命令已受理”说成“已经到达”。
-- [x] 第一阶段以版本化 release `edge-20261129-045830-fa27703-fc435986` 发布，保留上一版 `edge-20261128-175014-fa27703-3f92e620` 可回滚。
+- [x] 工具结果只向实时模型投影 `searching`、`moving`、`arrived`、`not_found` 和必要的可操作原因；传感器、track、规划器、内部状态与任务 ID 只留在日志/诊断接口，对话不得把“命令已受理”说成“已经到达”。
+- [x] 全链入口以版本化 release `edge-20261129-064137-fa27703-3789f563` 发布；此前预锁版和固定前进版均保留可回滚。
 
 完成门槛：语音调用、状态、取消和 Dashboard operation 使用同一个任务 id；Agent 重连不会遗留无主运动。
 
@@ -186,13 +187,13 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 已完成 FullPlan 接口与运行监测适配；当前顺序为：
+Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线；当前顺序为：
 
-1. 保持 Agent 工具停在无底盘预锁，先完成前左/正前/前右三点的真实讲话预锁证据；
-2. 实现前半球边缘找不到人时的有限头部补扫和任务结束中位恢复；
-3. 三点预锁均证明厂家 polar 与仓库目标一致后，把 `m1_approach_caller` 接到 start/status/cancel；
-4. 机器人装车离桩后做前左/正前/前右三次厂家 FullPlan 受限靠近，验收到达和停止；
-5. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制。
+1. 机器人装车离桩后，从前左做一次自然“过来”端到端实测，先判断 HeadOnly/目标入口和 FullPlan 执行哪一段成功或失败；
+2. 根据同一套日志完成正前、前右两个代表点，不再把内部状态逐项播报给用户；
+3. 若边缘点仅因目标未入视野失败，再实现有限头部补扫和任务结束中位恢复；
+4. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制；
+5. 三方向通过后补前半球 ±75° 边缘点，形成 V2 端到端验收证据。
 
 ## 7. 明确不阻塞 V2 的后续项
 

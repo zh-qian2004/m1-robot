@@ -35,6 +35,10 @@ class ApproachApiTest(unittest.TestCase):
         self.motion.stop.return_value = {'accepted': True, 'completion_confirmed': False}
         self.motion.emergency_stop.return_value = {'accepted': True, 'completion_confirmed': False}
         self.head = mock.Mock()
+        self.head.search_once.return_value = {
+            'completed': True, 'person_observed': True, 'feedback': 5,
+            'stop_confirmed': True,
+        }
         self.perception = mock.Mock()
         self.perception.resolve_call.return_value = {
             'schema': 'm1-call-event/v1', 'call_event_id': 'call-test',
@@ -87,6 +91,31 @@ class ApproachApiTest(unittest.TestCase):
         response = asyncio.run(main.approach_start(self.payload, self.request))
         self.assertEqual(response.status_code, 202)
         self.assertEqual(self.approach.start.call_args.args[0], {'turn_id': 'turn-1'})
+
+    def test_ready_start_runs_bounded_vendor_head_search_before_fullplan(self):
+        self.ros.sensor_snapshot.return_value = {
+            'business': {'is_on_car': 1, 'is_on_charger': 0, 'is_charging': 0}}
+        self.approach.start.return_value = {
+            'accepted': True, 'state': 'acquiring', 'completion_confirmed': False}
+
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+
+        self.assertEqual(response.status_code, 202)
+        self.head.search_once.assert_called_once_with(timeout=6)
+        self.approach.start.assert_called_once()
+
+    def test_stop_epoch_changed_during_head_search_prevents_fullplan_start(self):
+        self.ros.sensor_snapshot.return_value = {
+            'business': {'is_on_car': 1, 'is_on_charger': 0, 'is_charging': 0}}
+        self.head.search_once.side_effect = lambda **_kwargs: setattr(
+            main, 'BASE_CONTROL_EPOCH', main.BASE_CONTROL_EPOCH + 1)
+
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+
+        self.assertEqual(response.status_code, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body['error']['code'], 'cancelled_before_start')
+        self.approach.start.assert_not_called()
 
     def test_call_bound_route_audit_resolves_exact_utterance_without_motion(self):
         payload = main.ApproachRouteAuditRequest(utterance={'turn_id': 'turn-1'})
@@ -213,11 +242,26 @@ class ApproachApiTest(unittest.TestCase):
             result = asyncio.run(main.approach_prelock(payload))
         self.assertEqual(result['status'], 'locked')
         self.assertFalse(result['motion_ready'])
+        self.head.search_once.assert_called_once_with(timeout=6)
+        self.assertTrue(result['vendor_head_search']['person_observed'])
         self.native.prepare_perception.assert_called_once_with(timeout=2)
         self.native.stop_preparation.assert_called_once_with(preparation_id='prep-1', timeout=2)
         self.perception.prelock_call.assert_called_once_with(payload.utterance)
         self.approach.start.assert_not_called()
         self.motion.command.assert_not_called()
+
+    def test_prelock_head_search_failure_is_fail_closed_and_does_not_warm_perception(self):
+        self.head.search_once.side_effect = RuntimeError('head action unavailable')
+        payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
+
+        response = asyncio.run(main.approach_prelock(payload))
+
+        self.assertEqual(response.status_code, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body['reason'], 'vendor_head_search_failed')
+        self.assertFalse(body['movement_started'])
+        self.native.prepare_perception.assert_not_called()
+        self.perception.prelock_call.assert_not_called()
 
     def test_calibration_sample_compaction_removes_histories_but_keeps_current_evidence(self):
         sensors = {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { M1RobotTools } from '../bundle/examples/m1-robot/robot-tools.mjs'
-import { DashboardClient } from '../bundle/examples/m1-robot/dashboard-client.mjs'
+import { DashboardClient, DashboardError } from '../bundle/examples/m1-robot/dashboard-client.mjs'
 
 function dashboardFixture() {
   const calls = []
@@ -51,6 +51,20 @@ function dashboardFixture() {
         motion_ready: false, movement_requested: false, movement_started: false,
       }
     },
+    async approachPerson(payload) {
+      calls.push({ approach: payload })
+      return {
+        operation_id: 'approach-operation-1', state: 'approaching',
+        accepted: true, started: true, completion_confirmed: false,
+      }
+    },
+    async approachStatus(operationId) {
+      return {
+        operation_id: operationId, state: 'approaching', accepted: true,
+        started: true, completion_confirmed: false,
+        target: { track_id: 42 }, internal_planner_state: 'secret',
+      }
+    },
     async setVolume(percent) {
       return { ok: true, supported: true, percent }
     },
@@ -89,7 +103,7 @@ test('exposes a front-hemisphere caller prelock tool when voice evidence is avai
   assert.match(definition.description, /绝不静默退回固定向前/)
 })
 
-test('approach-caller binds the current utterance and performs prelock without blind motion', async () => {
+test('approach-caller binds the current utterance and starts the vendor approach path', async () => {
   const dashboard = dashboardFixture()
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
@@ -103,19 +117,16 @@ test('approach-caller binds the current utterance and performs prelock without b
 
   assert.equal(result.status, 'completed')
   assert.equal(dashboard.calls.length, 1)
-  assert.equal(dashboard.calls[0].prelock.turn_id, 'turn-1')
-  assert.equal(result.output.behavior, 'caller_prelock_v2')
-  assert.equal(result.output.scope, 'single_static_caller_front_hemisphere')
-  assert.equal(result.output.localization_used, true)
-  assert.equal(result.output.status, 'locked')
-  assert.equal(result.output.call_event_id, 'call-event-1')
-  assert.deepEqual(result.output.direction.analysis_interval_mono, [10.1, 10.9])
-  assert.deepEqual(result.output.target.position_base_m, { x: 1.45, y: 0.88 })
-  assert.equal(Object.hasOwn(result.output, 'vendor_preparation'), false)
-  assert.equal(Object.hasOwn(result.output.target, 'ignored_large_payload'), false)
-  assert.equal(result.output.started, false)
+  assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-1')
+  assert.equal(dashboard.calls[0].approach.stop_distance_m, 1.2)
+  assert.equal(result.output.status, 'moving')
+  assert.equal(result.output.caller_found, true)
+  assert.equal(result.output.reason, null)
+  assert.equal(Object.hasOwn(result.output, 'operation_id'), false)
+  assert.equal(Object.hasOwn(result.output, 'state'), false)
+  assert.equal(Object.hasOwn(result.output, 'target'), false)
+  assert.equal(result.output.started, true)
   assert.equal(result.output.completion_confirmed, false)
-  assert.equal(result.output.precise_arrival_confirmed, false)
 })
 
 test('approach-caller without an exact current tool-call binding never falls back to moving', async () => {
@@ -129,9 +140,45 @@ test('approach-caller without an exact current tool-call binding never falls bac
   })
 
   assert.equal(result.status, 'completed')
-  assert.equal(result.output.status, 'needs_target')
-  assert.equal(result.output.reason, 'trusted_voice_turn_unavailable')
+  assert.equal(result.output.status, 'not_found')
+  assert.equal(result.output.reason, 'current_call_unavailable')
   assert.equal(dashboard.calls.length, 0)
+})
+
+test('approach-caller converts charging rejection to one actionable public reason', async () => {
+  const dashboard = dashboardFixture()
+  dashboard.approachPerson = async () => {
+    throw new DashboardError('charging_or_charger_state_unverified', 'internal detail', {
+      detail: { sensors: { charger: 2 }, internal_state: 'blocked' },
+    })
+  }
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+  const args = { reason: '过来' }
+  bindCallerTool(tools, args)
+
+  const result = await tools.handle({ name: 'm1_approach_caller', arguments: args })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.output, {
+    status: 'not_found', caller_found: false, started: false,
+    completion_confirmed: false, reason: 'robot_on_charger',
+    user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
+  })
+})
+
+test('approach status query also hides operation and sensor internals', async () => {
+  const tools = new M1RobotTools({ dashboard: dashboardFixture() })
+  await tools.initialize()
+
+  const result = await tools.handle({
+    name: 'm1_get_approach_status', arguments: { operation_id: 'operation-1' },
+  })
+
+  assert.equal(result.output.status, 'moving')
+  assert.equal(Object.hasOwn(result.output, 'operation_id'), false)
+  assert.equal(Object.hasOwn(result.output, 'target'), false)
+  assert.equal(Object.hasOwn(result.output, 'internal_planner_state'), false)
 })
 
 test('locomotion preflight can read a state response larger than the normal tool limit', async () => {
