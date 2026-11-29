@@ -18,5 +18,10 @@ for (const file of manifest.files) {
 }
 const tree = createHash('sha256').update(lines.join('')).digest('hex')
 if (tree !== manifest.sourceTreeSha256) throw new Error('Release tree mismatch')
+const m1Main = await readFile(join(root, 'examples/m1-robot/main.mjs'), 'utf8')
+for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH',
+  'robotTools.closeApproachObservation()']) {
+  if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
+}
 console.log(JSON.stringify({ release: manifest.release, commit: manifest.sourceCommit,
   dirty: manifest.sourceDirty, files: manifest.files.length, tree }))

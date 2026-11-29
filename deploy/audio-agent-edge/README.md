@@ -142,7 +142,7 @@ Dashboard Agent 状态变为 `cloud`。
 
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
 从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和
-端侧专用配置，并在打包末尾覆盖本仓库版本化的 M1 `robot-tools.mjs`、
+端侧专用配置，并在打包时应用本仓库版本化的 M1 主入口生命周期补丁，随后覆盖 `robot-tools.mjs`、
 `dashboard-client.mjs` 和 Agent profile。每个发布包含 `release-manifest.json`，记录 Git commit、工作区是否
 有未提交改动、347 个文件的 SHA-256 和整棵源码树的 SHA-256。同步检查同时比较
 commit、工作区状态和源码树哈希。

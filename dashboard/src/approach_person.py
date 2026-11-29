@@ -86,6 +86,7 @@ class ApproachController:
             if previous and previous["state"] not in TERMINAL:
                 raise ApproachError("approach_busy", "An approach operation is already active")
             now, identifier = self.clock(), uuid.uuid4().hex
+            retry_seconds = max(0., min(15., float(self.config.get("acquisition_retry_seconds", 8.))))
             op = {"operation_id": identifier, "client_request_id": request_id, "state": "acquiring",
                   "accepted": False, "started": False, "completion_confirmed": False,
                   "physical_stop_confirmed": False, "reason": None, "actor": str(actor),
@@ -99,7 +100,9 @@ class ApproachController:
                   "_session_attempted": False, "_start_inflight": False, "_stop_generation": 0,
                   "_preparation_attempted": False, "_preparation_inflight": False, "_preparation_id": None,
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
+                  "_acquire_retry_deadline": now + retry_seconds,
                   "_last_vehicle_sequence": None,
+                  "acquire_retries": 0, "last_acquire_retry_reason": None,
                   "preparation_stop_state": "not_requested",
                   "_odom": None, "_desired_terminal": None}
             self.operations[identifier] = op
@@ -357,6 +360,8 @@ class ApproachController:
         with self.lock:
             op["_last_vehicle_sequence"] = (initial_sensors.get("vehicle") or {}).get("sequence", op["_last_vehicle_sequence"])
         if preflight:
+            if self._retry_acquisition(op, preflight):
+                return
             self._block(op, preflight[0])
             return
         if self._external_full_business(initial_sensors):
@@ -393,6 +398,8 @@ class ApproachController:
             if not failure and op["target"]["distance_m"] < self.config.get("minimum_clearance_m", .65):
                 failure = "target_too_close"
         if failure:
+            if self._retry_acquisition(op, [failure]):
+                return
             self._block(op, failure)
             return
         with self.action_lock:
@@ -425,6 +432,20 @@ class ApproachController:
                     return
         self._request_stop(op, "cancelled" if cancelled else "native_start_unconfirmed",
                            "cancelled" if cancelled else "failed", force=cancelled)
+
+    def _retry_acquisition(self, op, reasons):
+        """Keep a prepared, stationary operation alive across brief LiDAR gaps."""
+        retryable = {"scan_unavailable", "lidar_stale"}
+        reasons = [str(reason) for reason in reasons if reason]
+        if not reasons or any(reason not in retryable for reason in reasons):
+            return False
+        with self.lock:
+            if op["state"] != "acquiring" or self.clock() >= op["_acquire_retry_deadline"]:
+                return False
+            op["acquire_retries"] += 1
+            op["last_acquire_retry_reason"] = reasons[0]
+            self._event(op, "acquire_retry", reason=reasons[0], attempt=op["acquire_retries"])
+        return True
 
     def _prepare(self, op):
         method = getattr(self.session, "prepare_perception", None)

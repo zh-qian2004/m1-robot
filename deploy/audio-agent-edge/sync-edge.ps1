@@ -52,6 +52,18 @@ try {
     Copy-File (Join-Path $m1 'wake-asr-onnxruntime.conf') 'examples/m1-robot/wake-asr-onnxruntime.conf'
     Copy-File (Join-Path $m1 'profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $m1 'profile/frontend-profile.json') 'examples/m1-robot/profile/frontend-profile.json'
+    # Keep the cloud connector integrations, but wire the repository-owned
+    # approach lifecycle into the negotiated Gateway client-events channel.
+    $repositoryRoot = (& git -C $base rev-parse --show-toplevel).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $repositoryRoot) { throw 'Cannot resolve m1-robot repository root' }
+    $repositoryPrefix = [IO.Path]::GetFullPath($repositoryRoot).TrimEnd('\') + '\'
+    $stageFullPath = [IO.Path]::GetFullPath($stage)
+    if (-not $stageFullPath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Release stage is outside the m1-robot repository'
+    }
+    $stageRelative = $stageFullPath.Substring($repositoryPrefix.Length).Replace('\', '/')
+    Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', "--directory=$stageRelative",
+        (Join-Path $base 'overlays/m1-main-approach-lifecycle.patch'))
     # Robot-specific behavior is versioned in this repository. Overlay these
     # files after importing the shared Qwen Agent source so a release can be
     # reproduced from the m1-robot commit that documents and tests it.

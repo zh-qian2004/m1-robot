@@ -170,3 +170,21 @@
   `edge-20261129-072545-fa27703-33e3de2b`，Gateway、Qwen backend 和唤醒 worker 均恢复 ready/waiting。
 - 当前仍没有 FullPlan 启动或靠近成功证据；下一步是同一前左站位复测，不需要补采音频。
 
+### 前左第二次全链实测与瞬时 LiDAR 修复
+
+- 本轮讲话再次唯一绑定到当前指令；厂家 HeadOnly 在约 `6.39 s` 内返回 feedback `5`、确认看到人并
+  正常停止。底盘未移动，FullPlan 未启动。
+- Dashboard operation `b13798e01d5d4fa78b1067d05c558538` 在预锁瞬间因 `lidar_stale` 终止；
+  终止后扫描已自行恢复为新鲜数据，证明这是瞬时采集缺口，不是持续离线。
+- 控制器现对 acquisition 阶段的 `lidar_stale/scan_unavailable` 保持静止并在 8 秒内重试；只对这两种
+  暂态原因重试，其余目标或安全失败仍立即关闭，超过期限仍以原原因失败。
+- 同时定位到发布包 `main.mjs` 没有向 `ApproachLifecycle` 注入 Gateway client-event publisher，导致
+  后台终止后 Agent 没有主动反馈。发布同步现应用仓库版本化补丁，并在 release 校验中强制检查
+  publisher 与 shutdown 清理接线，避免再次被上游同步覆盖。
+- Dashboard 全量回归 `362 passed, 8 skipped, 35 subtests passed`；新 PID `12090`，备份位于
+  `/userdata/developer/dashboard/backups/before-lidar-retry-20261129-1550/`。Agent 激活
+  `edge-20261129-075132-fa27703-af75b65a`，Gateway、Qwen backend、speaker identity 和唤醒 worker
+  均为 ready/waiting；控制器 `idle`、双轮速度 `0/0`。
+- 新 Target 仍是“有问题”：尚无前左 FullPlan 启动、真实靠近和到达停止证据。下一步仍是同一站位
+  自然呼叫一次，不补采音频。
+

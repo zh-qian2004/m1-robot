@@ -1,0 +1,32 @@
+diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
+--- a/examples/m1-robot/main.mjs
++++ b/examples/m1-robot/main.mjs
+@@ -3,6 +3,7 @@ import { join } from 'node:path'
+ import { GatewayClient } from '../../shared/gateway/client-sdk.mjs'
+ import {
+   GatewayClientCapability,
++  GatewayClientProtocolEvent,
+ } from '../../shared/protocol/gateway-client-protocol.mjs'
+ import { createLogger } from '../../shared/logger.mjs'
+ import { resolveRuntimePaths } from '../../shared/runtime-paths.mjs'
+@@ -64,6 +65,11 @@ textDisplay.start()
+   .then(() => console.info('[m1] text_display ready'))
+   .catch(error => console.warn(`[m1] text_display unavailable: ${error.message}`))
+-const robotTools = new M1RobotTools({ dashboard, speakers, textDisplay })
++const robotTools = new M1RobotTools({ dashboard, speakers, textDisplay,
++  publishApproachEvent: payload => {
++    if (!gateway?.ready) return Promise.reject(new Error('Gateway is not ready for approach status'))
++    return gateway.request(GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH, payload, { timeoutMs: 1_000 })
++  },
++})
+ 
+ try {
+   await robotTools.initialize()
+@@ -225,6 +232,7 @@ async function close(signal) {
+   if (shuttingDown) return
+   shuttingDown = true
+   console.info(`[m1] shutting down on ${signal}`)
++  robotTools.closeApproachObservation()
+   statusReporter.stop()
+   vendorEvents.stop()
+   speakers.stop()
