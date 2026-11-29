@@ -49,8 +49,9 @@ class ExternalSources:
         pixels = [(math.tan(math.radians(angle)) / model["robot_bearing_sign"]
                    - model["tan_intercept"]) / model["tan_slope_per_pixel"]
                   for angle in (-3.3, 3.3)]
+        track_id = 8 if getattr(self.bridge, "replace_search_target", False) else 7
         tracks = [] if self.lost else [{
-            "label": "person", "track_id": 7, "tracking_epoch": "simulated-camera-epoch",
+            "label": "person", "track_id": track_id, "tracking_epoch": "simulated-camera-epoch",
             "track_state": "confirmed", "missed_frames": 0, "confidence": .95,
             "bbox_normalized": {"x1": min(pixels)/960, "x2": max(pixels)/960,
                                 "y1": .1, "y2": .95}}]
@@ -174,16 +175,29 @@ class Head:
         self.bridge = bridge
         self.calls = []
 
-    def search_once(self, timeout):
+    def search_once(self, timeout, vendor_timeout=6, cancelled=None):
         started = self.bridge.clock()
         self.calls.append({"action": "HeadOnly.search", "timeout": timeout})
         # Six virtual seconds, with no wall-clock wait or hardware action.
         self.bridge.frames(60)
         found = self.bridge.scenario != "head_not_found"
-        return {"completed": True, "person_observed": found, "feedback": 5 if found else 6,
+        result = {"completed": True, "person_observed": found, "feedback": 5 if found else 6,
                 "stop_confirmed": True, "started_mono": started,
                 "completed_mono": self.bridge.clock(),
                 "head_after": {"yaw": self.bridge.sources.sensors["head"]["yaw_deg"]}}
+        if self.bridge.scenario in ("bounded_sweep", "bounded_sweep_target_changed"):
+            self.bridge.frames(35)
+            frame = self.bridge.sources.vision["result"]
+            head = self.bridge.sources.sensors["head"]
+            result.update(feedback=6, evidence_source="bounded_head_sweep",
+                completed_mono=self.bridge.clock(), sweep={"person_observed": True,
+                    "visual_evidence": {"track_id": 7, "tracking_epoch": frame["tracking_epoch"],
+                        "source_frame_sequence": frame["source_frame_sequence"],
+                        "received_monotonic": frame["received_monotonic"],
+                        "head_yaw_deg": head["yaw_deg"], "head_pitch_deg": head["pitch_deg"],
+                        "head_settled_mono": self.bridge.clock()-.3}})
+            self.bridge.replace_search_target = self.bridge.scenario == "bounded_sweep_target_changed"
+        return result
 
     def yield_head(self, seconds):
         self.calls.append({"action": "HeadOnly.yield", "seconds": seconds})
@@ -191,7 +205,8 @@ class Head:
 
 class ReplayBridge:
     def __init__(self, scenario="arrival", start_mono=100., bearing_deg=25.):
-        if scenario not in ("arrival", "target_lost", "head_not_found", "zero_latency_receipts", "zero_latency_target_lost"):
+        if scenario not in ("arrival", "target_lost", "head_not_found", "zero_latency_receipts", "zero_latency_target_lost",
+                            "bounded_sweep", "bounded_sweep_target_changed"):
             raise ValueError("unknown replay scenario")
         self.scenario, self.bearing = scenario, float(bearing_deg)
         self.clock = Clock()

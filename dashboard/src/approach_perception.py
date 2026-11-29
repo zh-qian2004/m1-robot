@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 
-from person_fusion import PersonFusion
+from person_fusion import PersonFusion, _bearing_interval, FusionUnavailable
 
 
 SCHEMA = "m1-approach-perception-profile/v1"
@@ -278,6 +278,11 @@ class ApproachPerception:
         result["raw"] = _select(value.get("raw") or {}, (mapping.get("angle_field", "angle"),
             mapping.get("distance_field", "distance"), "head_buffer", "has_face", "head_pose_valid"))
         return result
+
+    def search_vision(self):
+        """Latest cached detector metadata, preserving the producer timestamp."""
+        with self.lock:
+            return copy.deepcopy(self.history[-1].get("vision", {})) if self.history else {}
 
     def _profile_problems(self):
         profile = self.profile
@@ -553,6 +558,14 @@ class ApproachPerception:
                 if known is None or current is None or known != current:
                     raise ValueError("runtime_camera_calibration_mismatch")
         transforms = copy.deepcopy(self.profile.get("transforms") or {})
+        pitch_tolerance = (self.config.get("development_perception") or {}).get("head_pitch_tolerance_deg")
+        if development and pitch_tolerance is not None:
+            if not _finite(pitch_tolerance) or not .5 <= pitch_tolerance <= 2:
+                raise ValueError("invalid_development_head_pitch_tolerance")
+            # Small actuator repeatability allowance in the lab profile only;
+            # the calibrated reference angle and strict profile stay unchanged.
+            transforms["head_reference"]["pitch_tolerance_deg"] = pitch_tolerance
+            transforms["development_head_pitch_tolerance_deg"] = pitch_tolerance
         if transforms.get("use_runtime_tf") is True:
             tf = sensors.get("transforms") or {}
             camera_tf, scan_tf = tf.get("base_from_camera") or {}, tf.get("base_from_scan") or {}
@@ -623,7 +636,8 @@ class ApproachPerception:
         if not isinstance(search, dict) or not all(search.get(key) is True for key in (
                 "completed", "person_observed", "stop_confirmed")):
             return None
-        if search.get("feedback") != 5:
+        sweep = search.get("evidence_source") == "bounded_head_sweep"
+        if not sweep and search.get("feedback") != 5:
             return None
         started, completed = search.get("started_mono"), search.get("completed_mono")
         after = search.get("head_after") or {}
@@ -637,6 +651,44 @@ class ApproachPerception:
         if sign not in (-1, 1):
             return None
         angle = float(yaw)*sign
+        identity = None
+        if sweep:
+            evidence = (search.get("sweep") or {}).get("visual_evidence") or {}
+            received, settled = evidence.get("received_monotonic"), evidence.get("head_settled_mono")
+            if (not _finite(received) or not _finite(settled)
+                    or not started <= settled <= received <= completed
+                    or completed-received > .75
+                    or evidence.get("track_id") is None or not evidence.get("tracking_epoch")
+                    or not _finite(evidence.get("head_yaw_deg"))
+                    or abs(evidence["head_yaw_deg"]-yaw) > 3):
+                return None
+            # Reuse the calibrated camera bearing, including the person offset
+            # within the image. A visible person need not be on the head axis.
+            with self.lock:
+                frames = [copy.deepcopy(item.get("vision", {})) for item in self.history]
+            matched = None
+            for vision in reversed(frames):
+                frame = _frame(vision)
+                people = _people(vision)
+                if (vision.get("available") is True and vision.get("stale") is not True
+                        and frame.get("source_frame_sequence") == evidence.get("source_frame_sequence")
+                        and frame.get("received_monotonic") == received
+                        and frame.get("tracking_epoch") == evidence["tracking_epoch"]
+                        and len(people) == 1 and people[0].get("track_id") == evidence["track_id"]):
+                    matched = (frame, people[0])
+                    break
+            if matched is None:
+                return None
+            reference = (self.profile.get("transforms") or {}).get("head_reference") or {}
+            if not _finite(reference.get("yaw_deg")):
+                return None
+            try:
+                bounds = _bearing_interval(matched[1], matched[0], self.profile.get("camera", {}),
+                    (yaw-reference["yaw_deg"])*sign)
+            except (FusionUnavailable, ValueError, KeyError):
+                return None
+            angle = sum(bounds)/2
+            identity = {"track_id": evidence["track_id"], "tracking_epoch": evidence["tracking_epoch"]}
         if abs(angle) > 90:
             return {**base, "reason": "caller_behind_not_supported",
                     "azimuth_deg": angle, "direction_source": "vendor_head_person_observed"}
@@ -646,16 +698,17 @@ class ApproachPerception:
                 "available": True, "reason": None, "azimuth_deg": angle,
                 "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
                 "frame": frame, "utterance_id": uid, "sound_measurements": 0,
-                "direction_source": "vendor_head_person_observed",
+                "direction_source": "bounded_head_sweep_visual" if sweep else "vendor_head_person_observed",
+                "search_target_identity": identity,
                 "association_anchor_mono": float(completed),
                 "timing_scope": "local_vendor_headonly_single_person_development",
                 "vendor_head_aim": {
-                    "owner": "vendor_headonly_action",
-                    "action": "AudioLocationHeadControl",
+                    "owner": "bounded_head_sweep" if sweep else "vendor_headonly_action",
+                    "action": "/ControlHeadMotion_topic" if sweep else "AudioLocationHeadControl",
                     "expected_yaw_deg": angle,
                     "commanded_by_repository": True,
                     "person_observed": True,
-                    "feedback": 5,
+                    "feedback": search.get("feedback"),
                 }}
 
     def resolve_sound_direction(self, utterance, *, vendor_head_search=None):
@@ -852,9 +905,26 @@ class ApproachPerception:
         # record to postdate the sound window prevents pre-turn camera frames
         # from being relabelled as a post-aim lock.
         evaluation_time = self.clock()
+        identity = direction.get("search_target_identity")
+        if identity and records:
+            latest_vision = records[-1].get("vision", {})
+            latest_people = _people(latest_vision)
+            if (len(latest_people) != 1 or latest_people[0].get("track_id") != identity["track_id"]
+                    or _frame(latest_vision).get("tracking_epoch") != identity["tracking_epoch"]):
+                result["reason"] = "head_search_target_changed"
+                self._remember(self._unavailable(result["reason"]))
+                return result
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
+            identity = direction.get("search_target_identity")
+            if identity:
+                people = _people(record.get("vision", {}))
+                frame = _frame(record.get("vision", {}))
+                if (len(people) != 1 or people[0].get("track_id") != identity["track_id"]
+                        or frame.get("tracking_epoch") != identity["tracking_epoch"]):
+                    failures.append("head_search_target_changed")
+                    continue
             association = self._resolve_record(
                 record, records, sound=sound, now=evaluation_time,
                 development=True, association_mode="post_vendor_head_aim")
@@ -922,6 +992,9 @@ class ApproachPerception:
             observation_mono=min(frame["source_capture_mono"], scan["stamp_mono"]),
             uncertainty_kind="observed_surface_spread_and_motion_allowance_not_probability")
         result["lock_context"]["provider_profile_fingerprint"] = self.profile_fingerprint
+        if "development_head_pitch_tolerance_deg" in transforms:
+            result.setdefault("head_pose_evidence", {})["development_pitch_tolerance_deg"] = transforms[
+                "development_head_pitch_tolerance_deg"]
         native_ok, evidence = self._native_match(record, target, vision, transforms,
                                                  evaluation_time,
                                                  development=development)

@@ -360,7 +360,7 @@ LiDAR 目标、实时头姿和厂家 polar 同时一致；任一证据缺失都�
 | `POST /api/approach/resolve` | 只读地把一次稳定 `call_event_id` 关联到视觉人员候选，不请求运动 |
 | `GET /api/approach/route-audit` | 诊断最近一次关联快照；因没有显式 `call_event_id`，不能形成 ready 路线 |
 | `POST /api/approach/route-audit` | 对请求中的本轮 `utterance` 重新关联，要求呼叫事件、讲话绑定与目标锁一致，再审计只读 dry-run；永远不下发命令 |
-| `POST /api/approach/start` | 传入 `utterance`、`stop_distance_m`（1.2～2.0米，默认1.2米）、幂等请求ID后发起本机任务 |
+| `POST /api/approach/start` | 传入 `utterance`、`stop_distance_m`（0.8～2.0米，省略时使用配置0.8米）、幂等请求ID后发起本机任务 |
 | `GET /api/approach/status?operation_id=...` | 查询 `acquiring/warming/starting/approaching/stopping/arrived/blocked/failed` 等真实状态 |
 | `POST /api/approach/cancel` | 按本任务ID取消，仍等待真实停稳反馈 |
 | `GET /api/approach/sensors` | 诊断用当前原始扫描、内参、TF、车辆反馈及帧头元数据；仅在显式传入 `include_histories=true` 时返回有界历史 |

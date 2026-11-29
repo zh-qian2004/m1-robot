@@ -24,6 +24,7 @@ from approach_ros import ApproachRosTransport
 from interaction_ros import VendorInteractionSessionTransport
 from control_audit import ControlAudit
 from head_tracking import HeadTrackingController
+from head_command import HeadCommand
 from head_tracking_ros import HeadTrackingRosTransport
 from motion_control import MotionControlError, MotionController
 from ros_collector import ROSCollector
@@ -77,10 +78,16 @@ def _head_tracking_observation():
     return observation
 
 
+BASE_GATE_LOCK = threading.RLock()
 HEAD_TRACKING = HeadTrackingController(
-    HeadTrackingRosTransport(), _head_tracking_observation,
+    HeadTrackingRosTransport(submission_lock=BASE_GATE_LOCK), _head_tracking_observation,
     STORE.audio_source_localization,
     visual_target=STORE.audio_visual_target,
+    search_vision=lambda: APPROACH_PERCEPTION.search_vision(),
+    head_move=lambda **kwargs: HEAD_COMMAND.move(**kwargs),
+    search_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("pitch_command_deg", 0.),
+    search_feedback_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("expected_feedback_pitch_deg"),
+    search_feedback_pitch_tolerance_deg=CONFIG.get("person_approach", {}).get("head_search", {}).get("feedback_pitch_tolerance_deg", .5),
     preference_path=ROOT / "data" / "head_tracking.json",
     playback_url=CONFIG.get("tts", {}).get("base_url", "http://127.0.0.1:8091").rstrip("/")
     + "/api/audio/status",
@@ -96,7 +103,7 @@ APPROACH_PERCEPTION = ApproachPerception(
 )
 APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
 BASE_CONTROL_LOCK = threading.RLock()
-BASE_GATE_LOCK = threading.Lock()
+HEAD_COMMAND = HeadCommand(AUDIT, submission_lock=BASE_GATE_LOCK)
 BASE_CONTROL_EPOCH = 0
 BASE_STOP_INFLIGHT = 0
 STATE_BROADCAST_CONDITION = asyncio.Condition()
@@ -118,10 +125,21 @@ def _check_base_gate(expected_epoch=None):
             raise ApproachError("cancelled_before_start", "排队中的移动请求已被停止操作取消。")
 
 
+def _search_cancelled(epoch):
+    with BASE_GATE_LOCK:
+        return bool(BASE_STOP_INFLIGHT or epoch != BASE_CONTROL_EPOCH)
+
+
+def _search_head(epoch):
+    _check_base_gate(epoch)
+    return HEAD_TRACKING.search_once(timeout=15, vendor_timeout=6,
+        cancelled=lambda: _search_cancelled(epoch))
+
+
 class ApproachRequest(BaseModel):
     utterance: dict
     # Omission uses the controller's configured native execution contract.
-    stop_distance_m: float | None = Field(default=None, ge=1.2, le=2.0)
+    stop_distance_m: float | None = Field(default=None, ge=0.8, le=2.0)
     client_request_id: str | None = Field(default=None, max_length=200)
     reason: str | None = Field(default=None, max_length=200)
 
@@ -204,6 +222,7 @@ async def lifespan(_):
     TTS.start()
     AUDIO.start()
     VISION.start()
+    await asyncio.to_thread(HEAD_COMMAND.start)
     HEAD_TRACKING.start()
     SOUND_LOCALIZATION.start()
     await asyncio.to_thread(APPROACH_ROS.start)
@@ -223,6 +242,7 @@ async def lifespan(_):
         await asyncio.to_thread(APPROACH_ROS.close)
         SOUND_LOCALIZATION.stop()
         await asyncio.to_thread(HEAD_TRACKING.close)
+        await asyncio.to_thread(HEAD_COMMAND.close)
         VISION.stop()
         TTS.stop()
         MOTION.shutdown()
@@ -514,7 +534,9 @@ async def approach_prelock(payload: ApproachResolveRequest):
             "movement_started": False, "motion_ready": False,
         })
     try:
-        head_search = await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
+        epoch = _base_epoch()
+        head_search = await asyncio.to_thread(_search_head, epoch)
+        _check_base_gate(epoch)
     except (RuntimeError, ValueError) as error:
         return JSONResponse(status_code=409, content={
             "schema": "m1-caller-prelock/v1", "status": "not_found",
@@ -526,6 +548,7 @@ async def approach_prelock(payload: ApproachResolveRequest):
         preparation = await asyncio.to_thread(APPROACH_SESSION.prepare_perception, timeout=2)
         # The producer must publish a frame newer than the enable response.
         await asyncio.sleep(.8)
+        _check_base_gate(epoch)
         result = await asyncio.to_thread(
             APPROACH_PERCEPTION.prelock_call, payload.utterance,
             vendor_head_search=head_search)
@@ -749,7 +772,7 @@ async def approach_start(payload: ApproachRequest, request: Request):
         if (business.get("is_on_car") in (1, True)
                 and business.get("is_on_charger") in (0, False)
                 and business.get("is_charging") in (0, False)):
-            head_search = await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
+            head_search = await asyncio.to_thread(_search_head, control_epoch)
         result = await asyncio.to_thread(
             _start_approach, payload, _actor(request), control_epoch, head_search)
         if result.get("accepted") is not True:

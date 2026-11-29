@@ -8,16 +8,21 @@
     "poll_seconds": 0.1,
     "max_duration_seconds": 15,
     "max_distance_m": 2.0,
-    "stop_distance_m": 1.2,
+    "stop_distance_m": 0.8,
     "range_tolerance_m": 0.2,
+    "head_search": {
+      "pitch_command_deg": 25,
+      "expected_feedback_pitch_deg": -28.2,
+      "feedback_pitch_tolerance_deg": 1.0
+    },
     "arrival_contract": {
       "target_distance_m": 0.8,
       "target_tolerance_m": 0.2,
-      "vendor_stop_hold_distance_m": 1.35,
-      "vendor_head_buffer_stop_enabled": true,
+      "vendor_stop_hold_distance_m": 0.8,
+      "vendor_head_buffer_stop_enabled": false,
       "vendor_head_buffer_stop_threshold_px": 70,
       "vendor_evidence_kind": "installed_configuration_not_measured_stop",
-      "vendor_evidence_source": "artifacts/approach-person-20261114/native-interaction-capability.json:planner_params.yaml"
+      "vendor_evidence_source": "artifacts/approach-search-stop-20261129/report.md"
     },
     "minimum_clearance_m": 0.65,
     "verified_max_speed_m_s": 0.30,
@@ -29,6 +34,7 @@
     "development_perception": {
       "allow_receipt_timing": true,
       "time_uncertainty_ms": 80,
+      "head_pitch_tolerance_deg": 1.0,
       "scope": "single_person_front_hemisphere_development"
     },
     "development_native_target": {

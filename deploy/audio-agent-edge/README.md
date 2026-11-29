@@ -167,8 +167,9 @@ node deploy/audio-agent-edge/test/replay-approach-chain.mjs
 ```
 
 未闭合 speaker 段及 Gateway turn 超过 10 秒关联窗口后不再污染新呼叫。靠近工具默认停止距离
-由 Dashboard `person_approach.stop_distance_m` 配置；厂家 1.35 米 StopHold 与项目 0.8 米目标
-尚未对齐，`arrival_contract` 只在内部诊断中列出差异，不向实时模型播报。
+由 Dashboard `person_approach.stop_distance_m=0.8` 配置；厂家 StopHold 已改为0.8米并完成进程重启/参数核验。
+`arrival_contract` 仍只代表配置，不代替物理到达。HeadOnly失败后允许有限转头补扫；Dashboard请求预算23秒、
+Client Action预算28秒，覆盖15秒搜索和收尾。补扫、俯仰修正、参数等内部状态不向实时模型逐项播报。
 
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
 从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和

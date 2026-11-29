@@ -197,6 +197,26 @@ class ApproachPerceptionTest(unittest.TestCase):
                 self.assertFalse(result["available"])
                 self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
 
+    def test_small_pitch_allowance_is_explicit_and_development_only(self):
+        profile = make_profile()
+        profile["transforms"]["head_reference"]["pitch_tolerance_deg"] = .5
+        profile["transforms"]["head_yaw_compensation"] = {
+            "enabled":True, "scope":"single_person_development", "yaw_sign":1,
+            "max_abs_yaw_deg":45.}
+        provider, source, _ = self.build(profile)
+        provider.config["development_perception"] = {"head_pitch_tolerance_deg":1.}
+        for index in range(11):
+            source.set_frame(9.+index/10)
+            source.sensors["head"]["pitch_deg"] = .7
+            provider.poll_once()
+        strict = provider._resolve_record(provider.history[-1], list(provider.history), now=10.)
+        self.assertFalse(strict["available"], strict)
+        self.assertEqual(strict["reason"], "outside_calibrated_head_pitch")
+        result = provider.prelock_call(utterance())
+        self.assertEqual(result["status"], "locked", result)
+        self.assertEqual(result["head_pose"]["development_pitch_tolerance_deg"], 1.)
+        self.assertEqual(provider.profile["transforms"]["head_reference"]["pitch_tolerance_deg"], .5)
+
     def test_call_direction_rejects_back_hemisphere_and_ambiguous_turn(self):
         provider,source,_=self.build()
         self.populate(provider,source,sound_angle=120.,sound_label="back")

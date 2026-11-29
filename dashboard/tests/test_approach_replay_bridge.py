@@ -54,6 +54,36 @@ class ApproachReplayBridgeTest(unittest.TestCase):
         self.assertFalse(result["completion_confirmed"])
         self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
 
+    def test_local_sweep_preserves_vendor_failure_and_locks_real_fused_target(self):
+        for bearing in (-38., 0., 38.):
+            with self.subTest(bearing=bearing):
+                bridge, result = self.run_scenario("bounded_sweep", bearing_deg=bearing)
+                self.assertEqual(result["state"], "arrived", result)
+                self.assertEqual(result["head_search"]["feedback"], 6)
+                self.assertEqual(result["head_search"]["evidence_source"], "bounded_head_sweep")
+                self.assertTrue(result["native_target_evidence"]["verified"])
+
+    def test_local_sweep_cannot_rebind_to_another_visual_identity(self):
+        bridge, result = self.run_scenario("bounded_sweep_target_changed")
+        self.assertEqual(result["state"], "blocked", result)
+        self.assertEqual(result["reason"], "head_search_target_changed")
+        self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_prelock_does_not_reuse_old_matching_frame_after_latest_person_changes(self):
+        bridge = ReplayBridge(scenario="bounded_sweep")
+        self.addCleanup(bridge.close)
+        search = bridge.head.search_once(timeout=15)
+        bridge.frames(4)  # Valid post-search geometry exists in history.
+        bridge.replace_search_target = True
+        bridge.frames(1)
+        result = bridge.perception.prelock_call({
+            "session_id":"integration", "turn_id":"changed-after-search",
+            "start_captured_mono":99., "end_captured_mono":100.,
+            "discontinuity":False, "timing_source":"ros_arrival_rechunked",
+            "audio_rechunk_uncertainty_ms":20.}, vendor_head_search=search)
+        self.assertEqual(result["reason"], "head_search_target_changed", result)
+        self.assertFalse(result["motion_ready"])
+
     def test_target_loss_after_start_stops_without_claiming_arrival(self):
         bridge, result = self.run_scenario("target_lost")
         self.assertEqual(result["state"], "failed", result)

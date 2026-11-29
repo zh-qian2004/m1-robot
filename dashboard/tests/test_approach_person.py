@@ -192,14 +192,14 @@ class ApproachControllerTest(unittest.TestCase):
         self.session.confirmed, self.session.active, self.ros.confirmed = True, False, True
 
     def test_stop_distance_bounds_match_observed_native_stophold_capability(self):
-        for distance in (.8, 1., 1.19, 2.01, float("nan")):
+        for distance in (.79, 2.01, float("nan")):
             with self.assertRaises(ApproachError) as raised:
                 self.start(stop_distance_m=distance)
             self.assertEqual(raised.exception.code, "invalid_stop_distance")
         self.assertEqual(self.session.calls, [])
         self.assertEqual(self.motion.calls, [])
         self.assertEqual(self.controller.snapshot()["state"], "idle")
-        self.assertEqual(self.start(stop_distance_m=1.2)["state"], "acquiring")
+        self.assertEqual(self.start(stop_distance_m=.8)["state"], "acquiring")
 
     def test_default_stop_distance_comes_from_controller_config_and_override_is_explicit(self):
         self.controller.config["stop_distance_m"] = 1.6
@@ -212,17 +212,16 @@ class ApproachControllerTest(unittest.TestCase):
         self.controller.config["stop_distance_m"] = 1.6
         self.assertEqual(self.start(stop_distance_m=1.4)["stop_distance_m"], 1.4)
 
-    def test_shipped_distance_contract_reports_project_goal_mismatch_without_changing_motion(self):
+    def test_shipped_distance_contract_matches_project_goal_without_claiming_physical_arrival(self):
         config_path = Path(__file__).resolve().parents[1] / "config" / "dashboard.json"
         self.controller.config = json.loads(config_path.read_text(encoding="utf-8"))["person_approach"]
         contract = self.controller.snapshot()["arrival_contract"]
-        self.assertEqual(contract["configured_stop_distance_m"], 1.2)
+        self.assertEqual(contract["configured_stop_distance_m"], .8)
         self.assertEqual(contract["target_range_m"], [.6, 1.])
-        self.assertEqual(contract["vendor_stop_hold_distance_m"], 1.35)
-        self.assertFalse(contract["target_contract_compatible"])
-        self.assertEqual(contract["mismatch_reasons"], [
-            "configured_arrival_range_outside_target", "vendor_stop_hold_outside_target",
-            "vendor_head_buffer_may_stop_early"])
+        self.assertEqual(contract["vendor_stop_hold_distance_m"], .8)
+        self.assertTrue(contract["target_contract_compatible"])
+        self.assertEqual(contract["mismatch_reasons"], [])
+        self.assertEqual(contract["evidence_scope"], "configuration_only")
         self.assertEqual(self.session.calls, [])
         self.assertEqual(self.motion.calls, [])
 

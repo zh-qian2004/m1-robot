@@ -81,10 +81,10 @@ class ApproachApiTest(unittest.TestCase):
 
     def test_distance_range_matches_native_stop_hold_capability(self):
         self.assertIsNone(self.payload.stop_distance_m)
-        for distance in (.8, 1., 2.1):
+        for distance in (.79, 2.1):
             with self.subTest(distance=distance), self.assertRaises(ValueError):
                 main.ApproachRequest(utterance={'turn_id': 'turn-1'}, stop_distance_m=distance)
-        for distance in (1.2, 2.):
+        for distance in (.8, 1., 1.2, 2.):
             self.assertEqual(main.ApproachRequest(utterance={'turn_id': 'turn-1'},
                 stop_distance_m=distance).stop_distance_m, distance)
         self.approach.start.assert_not_called()
@@ -105,7 +105,7 @@ class ApproachApiTest(unittest.TestCase):
         response = asyncio.run(main.approach_start(self.payload, self.request))
 
         self.assertEqual(response.status_code, 202)
-        self.head.search_once.assert_called_once_with(timeout=6)
+        self.head.search_once.assert_called_once_with(timeout=15, vendor_timeout=6, cancelled=mock.ANY)
         self.approach.start.assert_called_once()
         self.assertEqual(
             self.approach.start.call_args.kwargs['vendor_head_search'],
@@ -249,7 +249,7 @@ class ApproachApiTest(unittest.TestCase):
             result = asyncio.run(main.approach_prelock(payload))
         self.assertEqual(result['status'], 'locked')
         self.assertFalse(result['motion_ready'])
-        self.head.search_once.assert_called_once_with(timeout=6)
+        self.head.search_once.assert_called_once_with(timeout=15, vendor_timeout=6, cancelled=mock.ANY)
         self.assertTrue(result['vendor_head_search']['person_observed'])
         self.native.prepare_perception.assert_called_once_with(timeout=2)
         self.native.stop_preparation.assert_called_once_with(preparation_id='prep-1', timeout=2)

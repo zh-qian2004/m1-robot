@@ -6,7 +6,7 @@ test('client actions allow the bounded vendor search and approach lifecycle to f
   const source = await readFile(new URL(
     '../bundle/server/src/client/client-action-port.mjs', import.meta.url,
   ), 'utf8')
-  assert.match(source, /timeoutMs = 20_000/)
-  assert.match(source, /Number\(timeoutMs\) \|\| 20_000/)
+  assert.match(source, /timeoutMs = 28_000/)
+  assert.match(source, /Number\(timeoutMs\) \|\| 28_000/)
   assert.match(source, /timeoutMs = this\.timeoutMs/)
 })

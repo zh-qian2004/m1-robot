@@ -68,10 +68,8 @@ class ApproachController:
     def arrival_contract(self, stop_distance_m=None):
         """Expose the execution setting separately from the project's acceptance goal.
 
-        The native follow point is 0.8 m, but its independent StopHold threshold
-        is 1.35 m and an image-edge rule may stop it even earlier. An outer range
-        check cannot reconfigure those rules. Preserve the current execution
-        contract until the vendor settings and effective stop are verified.
+        Factory StopHold and image-edge rules are separate from the follow point.
+        This reports their deployed settings, not a measured physical arrival.
         """
         distance = self.config.get("stop_distance_m", 1.2) if stop_distance_m is None else stop_distance_m
         tolerance = self.config.get("range_tolerance_m", .2)
@@ -99,8 +97,8 @@ class ApproachController:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
         if stop_distance_m is None:
             stop_distance_m = self.config.get("stop_distance_m", 1.2)
-        if not finite(stop_distance_m) or not 1.2 <= stop_distance_m <= 2:
-            raise ApproachError("invalid_stop_distance", "Stop distance must be within 1.2 to 2.0 metres", 422)
+        if not finite(stop_distance_m) or not .8 <= stop_distance_m <= 2:
+            raise ApproachError("invalid_stop_distance", "Stop distance must be within 0.8 to 2.0 metres", 422)
         request_id = str(client_request_id or uuid.uuid4())
         fingerprint = hashlib.sha256(json.dumps({"utterance": utterance, "distance": stop_distance_m},
             sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
@@ -133,7 +131,7 @@ class ApproachController:
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
                   "head_search": {key: copy.deepcopy(vendor_head_search[key]) for key in (
                       "completed", "person_observed", "reason", "feedback", "stop_confirmed",
-                      "head_after", "started_mono", "completed_mono", "elapsed_ms")
+                      "head_after", "started_mono", "completed_mono", "elapsed_ms", "evidence_source", "sweep")
                       if isinstance(vendor_head_search, dict) and key in vendor_head_search},
                   "_acquire_retry_deadline": now + retry_seconds,
                   "_last_vehicle_sequence": None,

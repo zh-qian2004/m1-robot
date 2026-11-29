@@ -11,6 +11,8 @@ import time
 import uuid
 from concurrent.futures import Future
 
+from head_search import HeadSearchCancelled
+
 LOG = logging.getLogger("dashboard.head_tracking.ros")
 
 
@@ -18,13 +20,14 @@ class HeadTrackingRosTransport:
     ACTION_NAME = "/start_to_control_head"
     PAUSE_NAME = "/audio_track/pause_head_control"
 
-    def __init__(self, node_name="dashboard_head_tracking"):
+    def __init__(self, node_name="dashboard_head_tracking", *, submission_lock=None):
         self.node_name = node_name
         self._lock = threading.RLock()
         # rclpy versions on the robot register sequence numbers *after* sending.
         # Receiving a fast response concurrently can otherwise orphan a future.
         self._ros_lock = threading.RLock()
         self._commands = threading.Lock()
+        self._submission_lock = submission_lock or threading.RLock()
         self._initialized = threading.Event()
         self._shutdown = threading.Event()
         self._thread = None
@@ -118,10 +121,31 @@ class HeadTrackingRosTransport:
     def _new_uuid(self):
         return self._uuid_type(uuid=list(uuid.uuid4().bytes))
 
-    def start_tracking(self, timeout=5):
+    def start_tracking(self, timeout=5, *, cancelled=None):
         deadline = time.monotonic() + timeout
-        with self._commands:
-            self._wait_initialized(self._remaining(deadline))
+        cancelled = cancelled or (lambda: False)
+
+        def check_submission():
+            # Cancellation before publication is not a vendor failure and must
+            # not latch last_error or create a pending goal for Stop to clean up.
+            if self._shutdown.is_set() or cancelled():
+                raise HeadSearchCancelled("Head tracking start cancelled before publication")
+            if self._remaining(deadline) <= 0:
+                raise RuntimeError("Head tracking start timed out before publication")
+
+        def acquire(lock):
+            while True:
+                check_submission()
+                if lock.acquire(timeout=min(.05,self._remaining(deadline))):
+                    return
+
+        acquire(self._commands)
+        try:
+            check_submission()
+            while not self._initialized.wait(min(.05,self._remaining(deadline))):
+                check_submission()
+            self._wait_initialized(0)
+            check_submission()
             with self._lock:
                 if self._status["full_tracking_active"]:
                     raise self._error("Vendor Full tracking owns head control")
@@ -129,34 +153,49 @@ class HeadTrackingRosTransport:
                     raise self._error("Previous head tracking start is still pending")
                 if self._status["owns_session"]:
                     return self.snapshot()
-            if not self._action.wait_for_server(timeout_sec=self._remaining(deadline)):
+            ready = self._action.wait_for_server(timeout_sec=self._remaining(deadline))
+            check_submission()
+            if not ready:
                 raise self._error("Vendor head tracking action is unavailable")
-            with self._lock:
-                self._generation += 1
-                generation = self._generation
-                self._pending_start = True
-                self._abandoned_start = False
-                self._start_response.clear()
-                self._stopped.clear()
-                goal_uuid = self._new_uuid()
-                self._start_goal_uuid = goal_uuid
-                self._status.update(
-                    last_error=None, stop_confirmed=False, feedback=None,
-                    feedback_at=None, start_result=None, result_status=None,
-                    goal_id=bytes(goal_uuid.uuid).hex(),
-                )
+            # Acquire the registration lock before the Stop gate. Only the
+            # final cancellation check and actual send share that gate; server
+            # discovery, response callbacks and acceptance waiting do not.
+            acquire(self._ros_lock)
             try:
-                with self._ros_lock:
-                    future = self._action.send_goal_async(
-                        self._new_goal(1), goal_uuid=goal_uuid,
-                        feedback_callback=lambda item: self._on_feedback(generation, item),
-                    )
-                    future.add_done_callback(lambda item: self._on_start_response(generation, item))
-            except Exception as exc:
-                with self._lock:
-                    self._pending_start = False
-                    self._status["stop_confirmed"] = True
-                raise self._error(f"Head tracking start could not be sent: {exc}") from exc
+                acquire(self._submission_lock)
+                try:
+                    check_submission()
+                    with self._lock:
+                        if self._status["full_tracking_active"]:
+                            raise self._error("Vendor Full tracking owns head control")
+                        self._generation += 1
+                        generation = self._generation
+                        self._pending_start = True
+                        self._abandoned_start = False
+                        self._start_response.clear()
+                        self._stopped.clear()
+                        goal_uuid = self._new_uuid()
+                        self._start_goal_uuid = goal_uuid
+                        self._status.update(
+                            last_error=None, stop_confirmed=False, feedback=None,
+                            feedback_at=None, start_result=None, result_status=None,
+                            goal_id=bytes(goal_uuid.uuid).hex(),
+                        )
+                    try:
+                        future = self._action.send_goal_async(
+                            self._new_goal(1), goal_uuid=goal_uuid,
+                            feedback_callback=lambda item: self._on_feedback(generation, item),
+                        )
+                    except Exception as exc:
+                        with self._lock:
+                            self._pending_start = False
+                            self._status["stop_confirmed"] = True
+                        raise self._error(f"Head tracking start could not be sent: {exc}") from exc
+                finally:
+                    self._submission_lock.release()
+                future.add_done_callback(lambda item: self._on_start_response(generation, item))
+            finally:
+                self._ros_lock.release()
             try:
                 handle = self._wait_future(
                     future, self._remaining(deadline), "Head tracking start acceptance")
@@ -171,6 +210,8 @@ class HeadTrackingRosTransport:
                     self._cancel_async(handle)
                 raise self._error(exc) from exc
             return self.snapshot()
+        finally:
+            self._commands.release()
 
     def _on_start_response(self, generation, future):
         try:

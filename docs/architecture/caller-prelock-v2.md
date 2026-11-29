@@ -108,8 +108,8 @@ scan 超过 0.8 秒未更新时触发，失败后至少等待 5 秒再试；scan
 
 ## 当前剩余
 
-- 厂家独立 StopHold 距离/人员边缘提前停规则与项目 0.8 米目标的配置对齐；
-- HeadOnly 在前半球边缘找不到人时的有限补扫，以及结束后的中位姿态恢复；
+- 厂家0.8米StopHold与关闭人员边缘提前停规则的实际接近/停止表现；配置重载已验证；
+- 有限补扫在真实前半球人物上的覆盖与关联；代码和左右头部动作已验证；
 - 前左、正前、前右三点的头部 yaw 符号、几何位置和厂家 polar 一致性实测；
 - 前左、正前、前右三次 Agent → HeadOnly → FullPlan → 到达停止的端到端实测。
 
@@ -133,9 +133,25 @@ LaserScan、头姿和厂家动作反馈由 `dashboard/tests/approach_replay_brid
 
 ## 到达距离合同
 
-厂家 `follow_distance_=0.8` 表示跟随点距离；另有 `stop_hold_distance_threshold_=1.35`，且
-`enable_head_buffer_stop_=true / head_buffer_stop_thresh_=70` 可提前触发停住。配置值不是实测
-距离，也不能由外层停止判定覆盖。当前执行距离集中在 `person_approach.stop_distance_m=1.2`，
-保留此前行为及 ±0.2 米判定带；Agent 不再硬编码该默认值。`arrival_contract` 同时列出项目目标
-0.8±0.2 米和厂家的配置差异。当前配置下 `arrived` 仅代表当前执行距离/停稳判定，不能据此把 V2
-的 0.6–1.0 米验收勾选完成。下一步需核对并调整厂家有效停止参数，再进行实际距离验收。
+厂家跟随点与StopHold是独立参数。2026-11-29已将StopHold从1.35改为0.8米，关闭70px图像边缘
+提前停止开关；保留厂家其余规划、目标丢失和停止机制。Dashboard默认0.8±0.2米，Agent不再硬编码默认值。
+厂家参数在节点构造时载入，工具要求原文件哈希、备份receipt、新PID/启动时间及真实ROS参数回读；
+单纯SetParameters成功不算生效。`arrival_contract`只报告配置，实际到达仍须测距及独立停稳证据。
+
+## 有限补扫与俯仰坐标（2026-11-29）
+
+搜索总预算15秒，先保留最多6秒厂家HeadOnly；未见人时停止自有goal，再通过厂家高层
+`/ControlHeadMotion_topic` 扫描近侧端点、中位、对侧端点（yaw±38°）。每姿态最多3秒，失败在剩余
+预算内归中；超时、Stop或控制权变化后不追加动作。厂家的WBC负责零点、限位和MCU转换，仓库不直发MCU。
+借用的持久HeadOnly会话不被擅自停止，也不产生“已停止”的伪证据。
+
+厂家命令pitch和原始HeadPosition反馈不是同一坐标：当前用户配置为方向反转、补偿3.51°。
+旧startup=-25命令偏离视觉标定头姿；HeadOnly和FullPlan现均设startup=25，沿用厂家的7°/10°回拉阈值
+及yaw PID。补扫同样命令25、期待反馈-28.2。五次转头实测稳定反馈-28.20～-28.99；开发profile使用
+1°俯仰容差，严格profile的0.5°保持。发布成功、短暂无变化的旧反馈，都不能替代预期俯仰到位。
+
+厂家feedback5若头姿错位，同样先纠正俯仰、重新等待唯一人物。补扫产生独立的
+`bounded_head_sweep`证据，保留原厂家feedback；方位复用已标定视觉框模型和实际yaw，后续预锁
+必须仍为同一track/epoch，并通过LiDAR与最新厂家polar核对。它不把看到人直接当作可移动。
+
+HTTP预算23秒、Client Action预算28秒；内部姿态、扫描、传感器诊断不逐项注入实时对话。

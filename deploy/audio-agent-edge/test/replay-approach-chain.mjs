@@ -100,7 +100,7 @@ try {
   report.cases.push({ name: 'restart_with_orphan_turn', scope: 'recorded_timing_with_injected_fault', status: 'ready' })
 
   for (const scenario of ['arrival', 'target_lost', 'head_not_found',
-    'zero_latency_receipts', 'zero_latency_target_lost']) {
+    'zero_latency_receipts', 'zero_latency_target_lost', 'bounded_sweep', 'bounded_sweep_target_changed']) {
     const binding = resolveApproachUtterance(recorded)
     const reset = await bridge.request('POST', '/__replay/reset', {
       scenario, start_mono: binding.utterance.end_captured_mono + 1,
@@ -132,7 +132,7 @@ try {
       }
       const final = await dashboard.approachStatus()
       const details = (await bridge.request('GET', '/__replay/report')).body
-      if (['arrival', 'zero_latency_receipts'].includes(scenario)) {
+      if (['arrival', 'zero_latency_receipts', 'bounded_sweep'].includes(scenario)) {
         assert.equal(final.state, 'arrived', JSON.stringify({ final, details }))
         assert.equal(final.started, true)
         assert.equal(final.completion_confirmed, true)

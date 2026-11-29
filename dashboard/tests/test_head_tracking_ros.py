@@ -1,5 +1,6 @@
 """Exercise ownership and asynchronous action semantics without ROS installed."""
 import sys
+import threading
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -52,8 +53,8 @@ class Action:
         return response if isinstance(response, Future) else completed(response)
 
 
-def transport(*responses):
-    value = HeadTrackingRosTransport()
+def transport(*responses, submission_lock=None):
+    value = HeadTrackingRosTransport(submission_lock=submission_lock)
     value._action = Action(*responses)
     value._action_type = NS(Goal=lambda: NS(command=None, task=None))
     value._uuid_type = lambda **kw: NS(**kw)
@@ -67,6 +68,62 @@ def transport(*responses):
 
 
 class HeadTrackingRosTest(unittest.TestCase):
+    def test_cancel_at_publication_gate_creates_no_goal_or_latched_error(self):
+        gate = threading.RLock()
+        value = transport(Goal(), submission_lock=gate)
+        # Simulate Stop winning just as the final submission gate is acquired.
+        with self.assertRaisesRegex(RuntimeError,"cancelled before publication"):
+            value.start_tracking(cancelled=gate._is_owned)
+        state = value.snapshot()
+        self.assertEqual(value._action.calls,[])
+        self.assertFalse(state["pending_start"])
+        self.assertFalse(state["owns_session"])
+        self.assertTrue(state["stop_confirmed"])
+        self.assertIsNone(state["last_error"])
+        self.assertIsNone(state["goal_id"])
+        # An intentional new request still works, without a reset-error step.
+        self.assertTrue(value.start_tracking()["owns_session"])
+
+    def test_zero_budget_queued_cancel_is_not_a_vendor_failure(self):
+        value = transport()
+        value._commands.acquire()
+        try:
+            with self.assertRaisesRegex(RuntimeError,"cancelled before publication"):
+                value.start_tracking(timeout=0,cancelled=lambda:True)
+        finally:
+            value._commands.release()
+        self.assertIsNone(value.snapshot()["last_error"])
+        self.assertFalse(value.snapshot()["pending_start"])
+        self.assertEqual(value._action.calls,[])
+
+    def test_stop_gate_covers_publication_but_not_discovery_or_response(self):
+        gate = threading.RLock()
+        value = transport(submission_lock=gate)
+        checks = []
+        class GateGoal(Goal):
+            def get_result_async(inner):
+                self.assertFalse(gate._is_owned())
+                checks.append("response")
+                return super().get_result_async()
+        class GateAction(Action):
+            def wait_for_server(inner,**kwargs):
+                self.assertFalse(gate._is_owned())
+                checks.append("discovery")
+                return True
+            def send_goal_async(inner,goal,**kwargs):
+                self.assertTrue(gate._is_owned())
+                checks.append("publish")
+                return super().send_goal_async(goal,**kwargs)
+        value._action = GateAction(GateGoal())
+        wait = value._wait_future
+        def wait_without_gate(future,timeout,label):
+            self.assertFalse(gate._is_owned())
+            checks.append("wait")
+            return wait(future,timeout,label)
+        value._wait_future = wait_without_gate
+        value.start_tracking()
+        self.assertEqual(checks,["discovery","publish","response","wait"])
+
     def test_successful_start_ack_does_not_claim_session_ended(self):
         first = Goal(terminal=result())
         value = transport(first, Goal(terminal=result()))
