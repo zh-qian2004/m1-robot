@@ -148,8 +148,8 @@ class DevelopmentPerception(Perception):
         return {"motion_authorized": False,
                 "missing_calibration": ["native_target_mapping_unverified"]}
 
-    def prelock_call(self, utterance):
-        self.calls.append(("prelock", utterance))
+    def prelock_call(self, utterance, *, vendor_head_search=None):
+        self.calls.append(("prelock", utterance, copy.deepcopy(vendor_head_search)))
         return self.result()
 
     def track(self, context, development=False):
@@ -210,7 +210,10 @@ class ApproachControllerTest(unittest.TestCase):
             "motion_profile_evidence":{
                 "verified":False,"source":"vendor/planner_params.yaml",
                 "profile":"native-wheel-FullPlan"}},clock=self.clock,auto_run=False)
-        accepted=controller.start({"turn_id":"turn-v2","session_id":"voice-v2"})
+        search={"completed":True,"person_observed":True,"stop_confirmed":True,"feedback":5}
+        accepted=controller.start(
+            {"turn_id":"turn-v2","session_id":"voice-v2"},
+            vendor_head_search=search)
         self.assertTrue(accepted["accepted"],accepted)
         self.assertEqual(accepted["execution_scope"],"single_static_caller_front_hemisphere")
         self.assertEqual(accepted["travel_limit_method"],"vendor_config_time_upper_bound")
@@ -222,6 +225,7 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertTrue(running["started"])
         self.assertEqual(running["backend"],"vendor_fullplan")
         self.assertEqual(perception.calls[0][0],"prelock")
+        self.assertEqual(perception.calls[0][2],search)
         self.assertEqual(self.session.calls,[('start',2)])
         self.clock.value += .1
         self.ros.sensors["vehicle"]["sequence"] += 1

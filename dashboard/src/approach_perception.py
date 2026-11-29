@@ -554,7 +554,53 @@ class ApproachPerception:
         payload.setdefault("pid", parent.get("pid"))
         return payload
 
-    def resolve_sound_direction(self, utterance):
+    def _vendor_head_direction(self, utterance, search, base):
+        """Use a locally executed HeadOnly result as coarse single-person evidence.
+
+        The result is passed out-of-band by the Dashboard controller, never
+        accepted from the HTTP utterance payload.  It does not replace visual
+        and LiDAR association; it only supplies the front-hemisphere search
+        direction and a monotonic post-aim anchor.
+        """
+        if not isinstance(search, dict) or not all(search.get(key) is True for key in (
+                "completed", "person_observed", "stop_confirmed")):
+            return None
+        if search.get("feedback") != 5:
+            return None
+        started, completed = search.get("started_mono"), search.get("completed_mono")
+        after = search.get("head_after") or {}
+        yaw = after.get("yaw")
+        now = self.clock()
+        if (not _finite(started) or not _finite(completed) or not _finite(yaw)
+                or not 0 <= started <= completed <= now+.001 or completed-started > 16):
+            return None
+        compensation = (self.profile.get("transforms") or {}).get("head_yaw_compensation") or {}
+        sign = compensation.get("yaw_sign", 1)
+        if sign not in (-1, 1):
+            return None
+        angle = float(yaw)*sign
+        if abs(angle) > 90:
+            return {**base, "reason": "caller_behind_not_supported",
+                    "azimuth_deg": angle, "direction_source": "vendor_head_person_observed"}
+        uid = str(utterance["session_id"])+":"+str(utterance["turn_id"])
+        frame = (self.profile.get("transforms") or {}).get("mic_frame", "base_link")
+        return {**base,
+                "available": True, "reason": None, "azimuth_deg": angle,
+                "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
+                "frame": frame, "utterance_id": uid, "sound_measurements": 0,
+                "direction_source": "vendor_head_person_observed",
+                "association_anchor_mono": float(completed),
+                "timing_scope": "local_vendor_headonly_single_person_development",
+                "vendor_head_aim": {
+                    "owner": "vendor_headonly_action",
+                    "action": "AudioLocationHeadControl",
+                    "expected_yaw_deg": angle,
+                    "commanded_by_repository": True,
+                    "person_observed": True,
+                    "feedback": 5,
+                }}
+
+    def resolve_sound_direction(self, utterance, *, vendor_head_search=None):
         """Bind the command turn to one coarse front-hemisphere direction.
 
         This boundary intentionally does not require a visible person.  The
@@ -659,6 +705,9 @@ class ApproachPerception:
                 seen.add(key)
                 observations.append(value)
         if len(observations) < self.min_sound_observations:
+            vendor_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
+            if vendor_direction is not None:
+                return vendor_direction
             return {**base,
                     "reason": timing_failures[-1] if timing_failures else "utterance_sound_measurements_insufficient",
                     "sound_measurements": len(observations)}
@@ -694,14 +743,14 @@ class ApproachPerception:
                     "commanded_by_repository": False,
                 }}
 
-    def prelock_call(self, utterance):
+    def prelock_call(self, utterance, *, vendor_head_search=None):
         """Resolve the caller after the vendor wake pipeline has aimed the head.
 
         This is a no-base, single-person development boundary.  It consumes
         fresh post-aim visual/head/LiDAR observations, while the sound angle
         remains tied to the original call event.
         """
-        direction = self.resolve_sound_direction(utterance)
+        direction = self.resolve_sound_direction(utterance, vendor_head_search=vendor_head_search)
         result = {
             "schema": "m1-caller-prelock/v1",
             "call_event_id": direction.get("call_event_id"),
@@ -721,7 +770,9 @@ class ApproachPerception:
             return result
         records = self._records()
         interval = direction.get("analysis_interval_mono") or []
-        sound_end = interval[1] if len(interval) == 2 and _finite(interval[1]) else None
+        sound_end = direction.get("association_anchor_mono")
+        if not _finite(sound_end):
+            sound_end = interval[1] if len(interval) == 2 and _finite(interval[1]) else None
         if sound_end is None:
             result["reason"] = "bound_sound_interval_unavailable"
             self._remember(self._unavailable(result["reason"]))
@@ -730,9 +781,10 @@ class ApproachPerception:
             "valid": True, "calibrated": True,
             "utterance_id": direction["utterance_id"],
             "azimuth_deg": direction["azimuth_deg"], "frame": direction["frame"],
-            "stamp_mono": sum(interval)/2,
+            "stamp_mono": (sum(interval)/2 if len(interval) == 2 else sound_end),
             "timestamp_kind": "bound_call_analysis_interval",
-            "time_uncertainty_ms": max(0., (interval[1]-interval[0])*500),
+            "time_uncertainty_ms": (max(0., (interval[1]-interval[0])*500)
+                                    if len(interval) == 2 else 0.),
             "association_mode": "post_vendor_head_aim",
         }
         failures = []

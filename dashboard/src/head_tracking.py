@@ -204,6 +204,10 @@ class HeadTrackingController:
                 "stop_error": stop_error,
                 "head_before": {"yaw": before.get("head_yaw"), "pitch": before.get("head_pitch")},
                 "head_after": {"yaw": after.get("head_yaw"), "pitch": after.get("head_pitch")},
+                # Monotonic anchors let the caller require fresh post-aim
+                # camera/LiDAR evidence without mixing wall and capture time.
+                "started_mono": started,
+                "completed_mono": time.monotonic(),
                 "elapsed_ms": round((time.monotonic()-started)*1000, 1),
                 "observed_at": time.time(),
             }

@@ -152,3 +152,21 @@
 
 设计说明：[前半球呼叫者主动靠近 V2](../../architecture/caller-prelock-v2.md)
 
+### 前左首次全链实测诊断与入口修复
+
+- 用户从机器人前左完成自然呼叫。speaker 时间窗成功唯一绑定到当前 Agent turn，证明上一轮 TTS
+  pre-roll 歧义修复有效。
+- 厂家 HeadOnly 在约 `5.77 s` 内返回 feedback `5`、确认看到人并正常 stop；头部搜索与厂家人员
+  入口可用，底盘没有启动。
+- Gateway 的 Client Action 默认 5 秒先于 HeadOnly 完成，Agent 收到 `client_action_timeout`；后台
+  Dashboard 随后继续到预锁，并因短指令内有效自研 DOA 少于两帧返回
+  `utterance_sound_measurements_insufficient`。
+- 将 Client Action 默认时限扩为 20 秒；将本地刚执行、看到人、正常 stop 且有单调时间锚点的
+  HeadOnly 结果作为单人开发粗方向后备。真正目标仍必须由后续唯一视觉人员、LiDAR 距离和厂家
+  polar 几何一致性锁定，未把头向直接用于底盘运动。
+- Dashboard 全量回归 `360 passed, 8 skipped, 35 subtests passed`；Agent 端测试 `12/12`。
+  Dashboard 新 PID `17527`，备份位于
+  `/userdata/developer/dashboard/backups/before-head-fallback-20261129-1525/`；Agent 激活
+  `edge-20261129-072545-fa27703-33e3de2b`，Gateway、Qwen backend 和唤醒 worker 均恢复 ready/waiting。
+- 当前仍没有 FullPlan 启动或靠近成功证据；下一步是同一前左站位复测，不需要补采音频。
+

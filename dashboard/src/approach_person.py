@@ -65,7 +65,8 @@ class ApproachController:
             return self.perception.track(lock_context, development=True)
         return self.perception.track(lock_context)
 
-    def start(self, utterance, stop_distance_m=1.2, client_request_id=None, reason=None, actor="unknown"):
+    def start(self, utterance, stop_distance_m=1.2, client_request_id=None, reason=None, actor="unknown",
+              *, vendor_head_search=None):
         if not isinstance(utterance, dict) or not utterance:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
         if not finite(stop_distance_m) or not 1.2 <= stop_distance_m <= 2:
@@ -97,6 +98,7 @@ class ApproachController:
                   "_lock_context": None, "_target_key": None, "_cancel_requested": False,
                   "_session_attempted": False, "_start_inflight": False, "_stop_generation": 0,
                   "_preparation_attempted": False, "_preparation_inflight": False, "_preparation_id": None,
+                  "_vendor_head_search": copy.deepcopy(vendor_head_search),
                   "_last_vehicle_sequence": None,
                   "preparation_stop_state": "not_requested",
                   "_odom": None, "_desired_terminal": None}
@@ -370,7 +372,9 @@ class ApproachController:
         if not self._prepare(op):
             return
         development = self._development_motion()
-        observation = (self.perception.prelock_call(copy.deepcopy(op["utterance"]))
+        observation = (self.perception.prelock_call(
+                           copy.deepcopy(op["utterance"]),
+                           vendor_head_search=copy.deepcopy(op["_vendor_head_search"]))
                        if development else self.perception.acquire(copy.deepcopy(op["utterance"])))
         sensors = self._sensor_snapshot()
         preflight = self._safety(sensors)

@@ -38,6 +38,8 @@ class ApproachApiTest(unittest.TestCase):
         self.head.search_once.return_value = {
             'completed': True, 'person_observed': True, 'feedback': 5,
             'stop_confirmed': True,
+            'started_mono': 10.0, 'completed_mono': 11.0,
+            'head_after': {'yaw': 25.0, 'pitch': 0.0},
         }
         self.perception = mock.Mock()
         self.perception.resolve_call.return_value = {
@@ -103,6 +105,9 @@ class ApproachApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 202)
         self.head.search_once.assert_called_once_with(timeout=6)
         self.approach.start.assert_called_once()
+        self.assertEqual(
+            self.approach.start.call_args.kwargs['vendor_head_search'],
+            self.head.search_once.return_value)
 
     def test_stop_epoch_changed_during_head_search_prevents_fullplan_start(self):
         self.ros.sensor_snapshot.return_value = {
@@ -246,7 +251,8 @@ class ApproachApiTest(unittest.TestCase):
         self.assertTrue(result['vendor_head_search']['person_observed'])
         self.native.prepare_perception.assert_called_once_with(timeout=2)
         self.native.stop_preparation.assert_called_once_with(preparation_id='prep-1', timeout=2)
-        self.perception.prelock_call.assert_called_once_with(payload.utterance)
+        self.perception.prelock_call.assert_called_once_with(
+            payload.utterance, vendor_head_search=self.head.search_once.return_value)
         self.approach.start.assert_not_called()
         self.motion.command.assert_not_called()
 

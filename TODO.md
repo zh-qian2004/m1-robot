@@ -51,7 +51,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 | 有限时长运动 | 前进、后退、自动 `MOTION_STOP` 已实机确认 | 左右横移尚无本轮物理方向/位移证据 | 作为诊断和最终兜底；不先扩展成自研规划器 |
 | 装车与充电门 | `is_on_car`、充电状态、失败关闭已部署 | 重启或重新装车后状态可能变化 | 每次任务启动前检查，任务中持续监视 |
 | 呼叫事件 | 已实现稳定 `call_event_id`、显式时间窗和当前实时“过来”工具的精确 turn/tool-call 绑定 | 尚无真实呼叫的正向预锁记录 | 用一次前半球现场呼叫验证日志中的 utterance、时间窗与方向证据 |
-| 声源定位 | 六通道采集、几何 SRP/指纹模型、四方向开发录音和 `m1_locate_sound` 已存在 | 前半球角度尚无独立验收；采集 discontinuity 后 recent observation 会不可用 | 先复用已有录音做离线前半球门，再修运行时恢复与时间窗绑定 |
+| 声源定位 | 六通道采集、几何 SRP/指纹模型、四方向开发录音和 `m1_locate_sound` 已存在；运行时 discontinuity 后 DSP 能重新完成预热 | 2026-11-29 前左实测的短指令窗内没有形成两帧有效自研 DOA | 自研 DOA 可用时保留精确绑定；不足时复用本次本地执行且确认看到人的厂家 HeadOnly 头向作单人粗方向，视觉/LiDAR 仍负责目标锁定 |
 | 头部搜索 | 头部控制、姿态反馈和视觉服务均在线 | 尚无“声源角 → 头部目标角 → 有限扫描 → 恢复中位”的任务状态机 | 新增只转头不动底盘的搜索器 |
 | 视觉人员 | 人员检测/跟踪在线；经验水平角映射在留出点约 `0.05°/1.36°` 误差 | 非锚点帧精确采集时间未冻结；头部大角度下目标角转换未验收 | V2 先使用有界新鲜度与实时头姿，保留严格时序门作产品化增强 |
 | 2D LiDAR | `/lidar_enable` 后可获得约 440 个有效点；前方/左前方视觉—LiDAR 簇关联已验证 | 装车状态切换后可能停止发布；当前 preflight 报 `scan_unavailable` | 自动恢复；用于启动前/运行中独立核对厂家人物目标和最终距离 |
@@ -80,7 +80,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 - [x] 为 LiDAR 增加启动和 scan 陈旧时的幂等 `/lidar_enable` 恢复机制；装车变化通过同一个 scan 新鲜度门覆盖。
 - [x] 实机验证恢复后 scan 序列持续增长；`preflight.ros.lidar_recovery` 暴露请求、响应、错误、最近 scan 和新鲜状态。
-- [ ] 修复声源定位在 capture discontinuity 后长期没有 recent observation 的恢复路径。
+- [x] 核验 capture discontinuity 恢复路径：DSP 已自动退出 `warming_up`；安静期 `recent_observation=capture_discontinuity` 表示没有新的有效讲话方向，不是服务卡死。
 - [ ] 冻结机身坐标约定：`x` 向前、`y` 向左、水平角左正右负；所有声源、视觉、LiDAR 和运动命令统一使用该约定。
 - [ ] 增加一份只读运行时报告，同时列出 sound、vision、head、scan、vehicle 的新鲜度和坐标系。
 
@@ -94,6 +94,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] speaker 片段关联改为必须与当前 turn 在 receive-time 上真实重叠；3 秒音频 pre-roll 只用于保留语音开头，不再把机器人上一句 TTS 尾声绑定到用户本轮“过来”。
 - [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
 - [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
+- [x] 短指令内自研 DOA 不足时，只允许使用本地刚执行、feedback `5`、正常 stop 且带单调时钟锚点的厂家 HeadOnly 人员结果；以实际头部 yaw 作为单人粗方向，客户端不能注入该后备证据。
 - [ ] 用已有前/左/右及四方向手机录音执行离线回放，报告方向符号、扇区混淆和可用角度范围。
 - [ ] 若已有数据不能覆盖前半球边缘，再生成一个可复用采样计划；在确认缺口前不要求用户录新数据。
 
@@ -103,7 +104,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 负责人：Agent
 
-- [ ] 新增搜索状态机：`aim_to_sound → wait_for_fresh_frame → local_sweep → locked/not_found`。
+- [ ] 搜索状态机已具备 `vendor_head_search → wait_for_fresh_frame → locked/not_found`；前半球边缘失败后才补 `local_sweep`。
 - [x] 复用厂家 `/start_to_control_head` HeadOnly action，不再假设本地 Agent 唤醒必然触发业务树；已实现有界启动、人员 feedback、精确 goal 所有权和 stop/cancel 收尾。目标仍不在视野时的有限左右补扫尚待实现。
 - [x] 新增 `/api/approach/prelock` 无底盘边界；只使用声源窗之后的新帧，头姿在融合窗内变化或服务断开均不能产生人员锁。
 - [ ] 单人场景选择与粗声源方向最一致的 `person` track，并保存 track id、epoch、框、视觉方位、头姿和证据时间。
@@ -160,7 +161,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 新路线禁止静默回退到固定前进；无可信 turn、方向或预锁时明确返回未移动。
 - [x] 旧固定前进已从 `m1_approach_caller` 生产默认移除；通用有限时长 `m1_move` 仍保留为独立诊断能力。
 - [x] 工具结果只向实时模型投影 `searching`、`moving`、`arrived`、`not_found` 和必要的可操作原因；传感器、track、规划器、内部状态与任务 ID 只留在日志/诊断接口，对话不得把“命令已受理”说成“已经到达”。
-- [x] 全链入口以版本化 release `edge-20261129-064137-fa27703-3789f563` 发布；此前预锁版和固定前进版均保留可回滚。
+- [x] 全链入口以版本化 release `edge-20261129-072545-fa27703-33e3de2b` 发布；Client Action 时限由 5 秒扩为 20 秒，厂家 HeadOnly 后备方向已接入；此前全链版、预锁版和固定前进版均保留可回滚。
 
 完成门槛：语音调用、状态、取消和 Dashboard operation 使用同一个任务 id；Agent 重连不会遗留无主运动。
 
@@ -187,9 +188,9 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线；当前顺序为：
+Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。首次前左实测确认讲话绑定和 HeadOnly 找人成功，但暴露 5 秒工具超时与“短指令必须有两帧自研 DOA”的错误硬门；两处已修复并发布。当前顺序为：
 
-1. 机器人装车离桩后，从前左做一次自然“过来”端到端实测，先判断 HeadOnly/目标入口和 FullPlan 执行哪一段成功或失败；
+1. 保持前左站位再做一次自然“过来”端到端实测，验证 HeadOnly 后备方向能否进入唯一人物/LiDAR/polar 预锁并启动 FullPlan；
 2. 根据同一套日志完成正前、前右两个代表点，不再把内部状态逐项播报给用户；
 3. 若边缘点仅因目标未入视野失败，再实现有限头部补扫和任务结束中位恢复；
 4. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制；

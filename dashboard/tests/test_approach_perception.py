@@ -157,6 +157,46 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertFalse(result["movement_started"])
         self.assertFalse(result["head_command_requested"])
 
+    def test_vendor_headonly_person_result_is_single_person_direction_fallback(self):
+        profile=make_profile()
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development",
+            "yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        provider,source,_=self.build(profile)
+        self.populate(provider,source,sound_valid=False)
+        search={
+            "completed":True,"person_observed":True,"stop_confirmed":True,
+            "feedback":5,"started_mono":9.79,"completed_mono":9.81,
+            "head_after":{"yaw":0.,"pitch":-2.},
+        }
+
+        direction=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+        result=provider.prelock_call(utterance(),vendor_head_search=search)
+
+        self.assertTrue(direction["available"],direction)
+        self.assertEqual(direction["direction_source"],"vendor_head_person_observed")
+        self.assertEqual(direction["association_anchor_mono"],9.81)
+        self.assertEqual(direction["sound_measurements"],0)
+        self.assertEqual(result["status"],"locked",result)
+        self.assertTrue(result["motion_ready"],result)
+
+    def test_vendor_headonly_fallback_requires_local_complete_person_receipt(self):
+        provider,source,_=self.build()
+        self.populate(provider,source,sound_valid=False)
+        base={
+            "completed":True,"person_observed":True,"stop_confirmed":True,
+            "feedback":5,"started_mono":9.79,"completed_mono":9.81,
+            "head_after":{"yaw":0.,"pitch":0.},
+        }
+        for field,value in (("person_observed",False),("stop_confirmed",False),
+                            ("feedback",3),("completed_mono",20.)):
+            search={**base,field:value}
+            with self.subTest(field=field):
+                result=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+                self.assertFalse(result["available"])
+                self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
+
     def test_call_direction_rejects_back_hemisphere_and_ambiguous_turn(self):
         provider,source,_=self.build()
         self.populate(provider,source,sound_angle=120.,sound_label="back")

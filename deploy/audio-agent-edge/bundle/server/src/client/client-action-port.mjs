@@ -46,13 +46,13 @@ export class ClientActionPort {
     send,
     getCapabilities = () => [],
     capabilityForAction = clientActionCapability,
-    timeoutMs = 5_000,
+    timeoutMs = 20_000,
     createEventId = () => createGatewayProtocolEventId('gateway'),
   } = {}) {
     this.send = send
     this.getCapabilities = getCapabilities
     this.capabilityForAction = capabilityForAction
-    this.timeoutMs = Math.max(100, Number(timeoutMs) || 5_000)
+    this.timeoutMs = Math.max(100, Number(timeoutMs) || 20_000)
     this.createEventId = createEventId
     this.pendingById = new Map()
     this.pendingByKey = new Map()

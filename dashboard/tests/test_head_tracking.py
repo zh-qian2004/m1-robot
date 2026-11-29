@@ -129,6 +129,7 @@ class HeadTrackingTest(unittest.TestCase):
 
         self.assertTrue(result["person_observed"])
         self.assertTrue(result["stop_confirmed"])
+        self.assertLessEqual(result["started_mono"], result["completed_mono"])
         self.assertEqual(self.transport.calls, ["start", "stop"])
         self.assertTrue(self.controller.snapshot()["last_search"]["person_observed"])
 

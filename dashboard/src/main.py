@@ -525,7 +525,9 @@ async def approach_prelock(payload: ApproachResolveRequest):
         preparation = await asyncio.to_thread(APPROACH_SESSION.prepare_perception, timeout=2)
         # The producer must publish a frame newer than the enable response.
         await asyncio.sleep(.8)
-        result = await asyncio.to_thread(APPROACH_PERCEPTION.prelock_call, payload.utterance)
+        result = await asyncio.to_thread(
+            APPROACH_PERCEPTION.prelock_call, payload.utterance,
+            vendor_head_search=head_search)
         result["vendor_head_search"] = copy.deepcopy(head_search)
         result["vendor_preparation"] = copy.deepcopy(preparation)
         return result
@@ -708,7 +710,7 @@ def _speech_capture_timing():
         return {"available": False, "events": [], "reason": str(error)}
 
 
-def _start_approach(payload, actor, control_epoch=None):
+def _start_approach(payload, actor, control_epoch=None, vendor_head_search=None):
     with BASE_CONTROL_LOCK:
         _check_base_gate(control_epoch)
         motion = MOTION.status()
@@ -726,7 +728,9 @@ def _start_approach(payload, actor, control_epoch=None):
                 and business.get("is_charging") in (0, False)):
             HEAD_TRACKING.yield_head(30)
         _check_base_gate(control_epoch)
-        return APPROACH.start(payload.utterance, payload.stop_distance_m, payload.client_request_id, payload.reason, actor)
+        return APPROACH.start(
+            payload.utterance, payload.stop_distance_m, payload.client_request_id,
+            payload.reason, actor, vendor_head_search=vendor_head_search)
 
 
 @app.post("/api/approach/start")
@@ -740,11 +744,13 @@ async def approach_start(payload: ApproachRequest, request: Request):
         sensors = await asyncio.to_thread(
             APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
         business = sensors.get("business") or {}
+        head_search = None
         if (business.get("is_on_car") in (1, True)
                 and business.get("is_on_charger") in (0, False)
                 and business.get("is_charging") in (0, False)):
-            await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
-        result = await asyncio.to_thread(_start_approach, payload, _actor(request), control_epoch)
+            head_search = await asyncio.to_thread(HEAD_TRACKING.search_once, timeout=6)
+        result = await asyncio.to_thread(
+            _start_approach, payload, _actor(request), control_epoch, head_search)
         if result.get("accepted") is not True:
             return JSONResponse(status_code=409, content={**result, "error": {
                 "code": result.get("reason") or "approach_not_ready",

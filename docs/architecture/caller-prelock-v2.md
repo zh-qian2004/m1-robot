@@ -21,7 +21,10 @@
 ## 数据链
 
 1. `POST /api/approach/direction` 从本轮 utterance 的确定时间窗内选取至少两次一致声源观测，
-   生成稳定 `call_event_id`、`utterance_id`、方位和扇区；背后目标明确拒绝。
+   生成稳定 `call_event_id`、`utterance_id`、方位和扇区；背后目标明确拒绝。`/api/approach/start`
+   本地执行 HeadOnly 后，若短指令内自研 DOA 不足，可以使用“本次 action feedback=5、stop 已确认、
+   带单调时钟完成锚点”的头部 yaw 作为单人开发粗方向；该证据通过服务内部参数传递，HTTP 客户端
+   不能伪造，并且仍不替代后续视觉和 LiDAR 锁定。
 2. `POST /api/approach/prelock` 或 `/api/approach/start` 启动一次最长 6 秒的厂家 HeadOnly；
    先等待 Agent 播报结束及 0.8 秒回声尾，再观察人员 feedback，结束时只停止本请求拥有的 goal。
 3. HeadOnly 收尾后短暂启用 `/audio_track/follow_polar_control`，等待新帧，再只选择
@@ -73,9 +76,10 @@ pre-roll 不再参与关联，因此机器人上一句 TTS 尾声不会与当前
 `searching / moving / arrived / not_found`、是否开始/到达和必要的可操作原因。生命周期通知同样
 只发送“开始靠近 / 已到达 / 已停下”，不把传感器、规划器、内部状态名或任务编号注入对话。
 
-发布 `edge-20261129-064137-fa27703-3789f563` 已完成 Agent 全链入口切换。无上下文部署冒烟验证
-fail-closed；HeadOnly 无人冒烟得到 feedback `6` 且 stop 确认，前后均无底盘命令。机器人仍在
-充电桩上，因此尚未执行 FullPlan 实机运动。
+发布 `edge-20261129-072545-fa27703-33e3de2b` 将 Client Action 默认时限从 5 秒扩为 20 秒，覆盖
+最长 6 秒 HeadOnly、预锁和 FullPlan 启动的有界链路。首次前左实测中 HeadOnly 已得到 feedback
+`5` 并正常停止，但旧版因工具 5 秒超时和短指令 DOA 两帧硬门没有启动 FullPlan；当前发布已修复
+这两个入口问题，仍等待同站位复测形成真实运动证据。
 
 ## LiDAR 自恢复
 
