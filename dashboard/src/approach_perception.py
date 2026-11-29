@@ -424,9 +424,25 @@ class ApproachPerception:
     def _normal_time(self, item, name, received_key="received_mono", development=False):
         result = copy.deepcopy(item)
         timing = self._timing(name)
+        policy = self.config.get("development_perception") or {}
+        received = result.get(received_key)
         stamp = next((result.get(key) for key in ("source_capture_mono", "captured_mono", "stamp_mono")
                       if _finite(result.get(key))), None)
-        if _finite(stamp):
+        # The development profile must compare one clock estimator with the
+        # same estimator.  Vision has only detector receipt time on most
+        # frames, while the LiDAR header-to-receipt latency is explicitly
+        # unverified.  Mixing those two values creates a stable ~300 ms false
+        # skew.  Until both capture latencies are calibrated, use the common
+        # robot monotonic receipt clock for both in the bounded single-person
+        # development scope.  Strict/product calls never enter this branch.
+        use_development_receipt = (development and not _verified(timing)
+            and policy.get("allow_receipt_timing") is True
+            and _finite(policy.get("time_uncertainty_ms")) and _finite(received))
+        if use_development_receipt:
+            uncertainty = float(policy["time_uncertainty_ms"])
+            stamp = received
+            kind = "local_receipt_single_person_development"
+        elif _finite(stamp):
             uncertainty = result.get("source_time_uncertainty_ms", result.get("time_uncertainty_ms"))
             kind = result.get("source_timestamp_kind", result.get("timestamp_kind", result.get("timestamp_source")))
             if timing.get("expected_timestamp_kind") is not None and kind != timing["expected_timestamp_kind"]:
@@ -446,14 +462,12 @@ class ApproachPerception:
                 raise ValueError(name+"_capture_time_unavailable")
             stamp -= bias/1000
         else:
-            received = result.get(received_key)
             if (_verified(timing) and _finite(timing.get("latency_bound_ms"))
                     and 0 <= timing["latency_bound_ms"] <= self.fusion.max_skew*2000 and _finite(received)):
                 uncertainty = timing["latency_bound_ms"]/2
                 stamp = received-uncertainty/1000
                 kind = "independently_bounded_receipt_interval"
             else:
-                policy = self.config.get("development_perception") or {}
                 bound = policy.get("time_uncertainty_ms")
                 if (not development or policy.get("allow_receipt_timing") is not True
                         or not _finite(bound) or not 0 <= bound <= self.fusion.max_skew*1000
@@ -489,6 +503,9 @@ class ApproachPerception:
                 continue
             seen.add(key)
             try:
+                source_capture = next((previous.get(key) for key in
+                    ("source_capture_mono", "captured_mono", "stamp_mono")
+                    if _finite(previous.get(key))), None)
                 previous = self._normal_time(previous, "lidar", development=development)
                 # A LiDAR source timestamp can precede its ROS receipt by a
                 # few hundred milliseconds.  The matching scan for a vision
@@ -496,7 +513,14 @@ class ApproachPerception:
                 # Use that later record only when its *capture* still belongs
                 # to the vision record's already elapsed time; never borrow a
                 # scan captured in the future.
-                if previous["stamp_mono"] <= record["collected_mono"]+.001:
+                # In development mode stamp_mono is deliberately the receipt
+                # estimator.  A later receipt is allowed only when the raw
+                # source timestamp proves that acquisition had already
+                # happened by the target record.
+                captured_in_time = (_finite(source_capture)
+                    and source_capture <= record["collected_mono"]+.001)
+                if previous["stamp_mono"] <= record["collected_mono"]+.001 or (
+                        development and captured_in_time):
                     scans.append(previous)
             except ValueError:
                 pass
@@ -856,8 +880,14 @@ class ApproachPerception:
         try:
             vision, scan, camera, transforms = self._inputs(record, records, development=development)
             evaluation_time = record["collected_mono"] if now is None else now
+            # A scan acquired before this vision record can be delivered by a
+            # later poll.  Evaluate freshness when all selected evidence was
+            # actually available, not before the later receipt existed.
+            frame = _frame(vision)
+            availability = [evaluation_time, frame.get("received_monotonic"), scan.get("received_mono")]
+            evaluation_time = max(value for value in availability if _finite(value))
             reference = transforms.get("head_reference") or {}
-            earliest = min(_frame(vision)["source_capture_mono"], scan["stamp_mono"])
+            earliest = min(frame["source_capture_mono"], scan["stamp_mono"])
             for previous in scan["history"]:
                 earliest = min(earliest, previous["stamp_mono"])
             if (association_mode != "post_vendor_head_aim" and isinstance(sound, dict)
@@ -877,7 +907,7 @@ class ApproachPerception:
             transforms["head_pose_samples"] = list(samples.values())
             result = self.fusion.resolve(vision, scan, camera, transforms, sound_context=sound,
                 target_track_id=None if lock_context is None else lock_context.get("track_id"),
-                lock_context=lock_context, now_mono=record["collected_mono"] if now is None else now,
+                lock_context=lock_context, now_mono=evaluation_time,
                 association_mode=association_mode)
         except (TypeError, KeyError, ValueError, OverflowError) as error:
             return self._unavailable(str(error))
@@ -886,14 +916,13 @@ class ApproachPerception:
             result.update(target_lock_verified=False, native_target_lock_verified=False, native_target_evidence=None)
             return result
         target = result["target"]
-        frame = _frame(vision)
         target.update(epoch=target["tracking_epoch"], range_verified=True,
             sequence=str(frame["tracking_epoch"])+":"+str(frame.get("source_frame_sequence"))+":"+str(scan.get("sequence", scan["stamp_mono"])),
             observation_mono=min(frame["source_capture_mono"], scan["stamp_mono"]),
             uncertainty_kind="observed_surface_spread_and_motion_allowance_not_probability")
         result["lock_context"]["provider_profile_fingerprint"] = self.profile_fingerprint
         native_ok, evidence = self._native_match(record, target, vision, transforms,
-                                                 record["collected_mono"] if now is None else now,
+                                                 evaluation_time,
                                                  development=development)
         result.update(target_lock_verified=True, native_target_lock_verified=native_ok,
                       native_target_evidence=evidence, blocking_reasons=[] if native_ok else [evidence["reason"]])

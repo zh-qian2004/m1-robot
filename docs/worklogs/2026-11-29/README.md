@@ -248,3 +248,25 @@
 - Dashboard、ROS、Audio Service、Vision Service 与感知轮询均已恢复，控制器为 `idle`。V2 仍为
   “有问题”，下一步仍需一次前左自然呼叫验证唯一人物/polar 预锁、FullPlan 启动与到达停止。
 
+### 前左再次预锁失败：统一开发时钟估计器
+
+- operation `7b014ce1bdc6473193ad7b906797627e` 绑定讲话
+  `voice-1795943843765-7` 后再次到达 HeadOnly 后预锁；8 秒内重试 10 次，原因在
+  `lidar_stale/sensor_time_mismatch` 间切换，最终 blocked。FullPlan 未启动，左右轮停止，记录位移
+  与上界均为 0。
+- 先前“读取稍后 receipt record 中已完成采集的 scan”修复没有消除问题，因为归一化仍把视觉
+  `received_monotonic` 与 LiDAR 未标定的 header `captured_mono` 比较。在线样本的 header-to-receipt
+  差约 `0.22–0.32 s`，这不是目标运动，也不是随机网络抖动。
+- 单人开发门现统一使用同机 monotonic receipt-time，并保留每路 80 ms 不确定度；严格产品路径仍使用
+  独立验证的 capture-time，不受该开发例外影响。25 组在线快照中找到 11 个低于 90 ms 的
+  vision/LiDAR receipt 对，最佳差值 `21.7 ms`。
+- 当前 scan 仍必须与视觉满足原 `max_skew`。历史 scan 只用于静止目标的短时距离一致性，现在要求
+  新鲜、早于当前 scan 且头姿窗口稳定，不再要求两帧 scan 都与同一视觉帧重叠。否则实际约 4 Hz 的
+  poll history 无法把两帧 LiDAR 同时放入剩余不足 100 ms 的视觉同步预算。
+- 新增共同 receipt estimator、延迟 receipt、未来 capture 禁止借用及 post-aim 历史 scan 回归；
+  Dashboard 全量测试 `369 passed, 8 skipped, 37 subtests passed`。最终部署哈希：
+  `approach_perception.py=685a7f574e2b4b9251e101f5317cc451bfeaf61fa3fcfc55da6f6599c9baf870`、
+  `person_fusion.py=ff20079532e4e470025dade8166c15de150633cbec6d2b1fc971b1c1aa472b11`；
+  备份 `/userdata/developer/dashboard/backups/before-receipt-fusion-20261129T172928/`，新 PID `16601`。
+- V2 仍为“有问题”：修复已发布，下一步需前左复测确认预锁和 FullPlan，不把本次代码回归冒充实机成功。
+

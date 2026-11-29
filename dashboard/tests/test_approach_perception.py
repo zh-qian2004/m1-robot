@@ -287,6 +287,30 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertLessEqual(scan["stamp_mono"],target["collected_mono"]+.001)
         self.assertNotAlmostEqual(scan["stamp_mono"],9.9)
 
+    def test_development_pairing_uses_common_receipt_clock_when_capture_latency_is_unverified(self):
+        profile=make_profile()
+        profile["timing"]["vision"]={"verified":False,"reason":"unverified"}
+        profile["timing"]["lidar"]={"verified":False,"reason":"unverified"}
+        clock=Clock();source=Sources(clock)
+        provider=ApproachPerception(source,source,source,source.native_target,
+            config={"profile":profile,"development_perception":{
+                "allow_receipt_timing":True,"time_uncertainty_ms":80.}},clock=clock)
+        source.set_frame(10.)
+        source.vision["result"].update(source_capture_mono=9.4,
+            source_timestamp_kind="unverified_camera_capture")
+        source.sensors["scan"].update(captured_mono=9.5,received_mono=9.99,
+            timestamp_source="message_header_ros_clock")
+        provider.poll_once()
+        records=provider._records(recent_seconds=1.)
+
+        vision,scan,_,_=provider._inputs(records[-1],records,development=True)
+        frame=vision["result"]
+
+        self.assertAlmostEqual(frame["stamp_mono"],frame["received_monotonic"])
+        self.assertAlmostEqual(scan["stamp_mono"],scan["received_mono"])
+        self.assertEqual(frame["timestamp_kind"],"local_receipt_single_person_development")
+        self.assertEqual(scan["timestamp_kind"],"local_receipt_single_person_development")
+
     def test_prelock_does_not_copy_old_lidar_backlog(self):
         provider,source,_=self.build()
         self.populate(provider,source)

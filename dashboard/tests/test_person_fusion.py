@@ -90,6 +90,20 @@ class PersonFusionTest(unittest.TestCase):
         self.assertEqual(result["target"]["evidence"]["foreground_boundaries"], ["depth_jump", "depth_jump"])
         self.assertGreaterEqual(result["target"]["evidence"]["lidar_points"], 3)
 
+    def test_post_aim_static_caller_allows_fresh_prior_scan_outside_current_vision_interval(self):
+        values = fixture()
+        _, frame, scan, _, _, _ = values
+        frame.update(source_capture_mono=9.90, source_time_uncertainty_ms=80)
+        scan.update(stamp_mono=9.91, time_uncertainty_ms=80)
+        scan["history"][0].update(stamp_mono=9.67, time_uncertainty_ms=80)
+
+        result = self.resolve(values, association_mode="post_vendor_head_aim")
+
+        self.assertTrue(result["available"], result)
+        self.assertEqual(result["target"]["association_scope"],
+                         "post_vendor_head_aim_single_person")
+        self.assertEqual(result["target"]["evidence"]["scan_times_mono"], [9.67, 9.91])
+
     def test_empirical_horizontal_bearing_path_avoids_unverified_optical_axes(self):
         values = fixture()
         config, frame, scan, camera, transforms, _ = values

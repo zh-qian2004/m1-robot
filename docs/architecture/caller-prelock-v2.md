@@ -49,6 +49,13 @@ record 才首次可见。预锁只复制最近感知窗口，按 `source_capture
 时不放宽门槛，只在 8 秒 acquisition 期限内保持底盘停止并重试
 `sensor_time_mismatch/range_history_unavailable`。
 
+严格产品 profile 尚未独立标定视觉与 LiDAR 的 capture-to-receipt latency。开发门因此不能把视觉
+detector receipt 与 LiDAR header capture 当作同一种时间；二者在单人实验室范围统一使用机器人
+monotonic receipt estimator，并各保留 80 ms 不确定度。当前 scan 与视觉仍必须满足原 `max_skew`。
+前一 scan 只用于静止目标的短时距离一致性：它必须新鲜、早于当前 scan，且完整区间由稳定头姿反馈
+覆盖，但不再要求它也与同一张当前视觉帧重叠；否则约 4 Hz 的 poll history 需要把两帧 LiDAR 同时
+塞进不足 100 ms 的视觉窗，物理上不可满足。该例外只存在于 `post_vendor_head_aim` 单静止呼叫者模式。
+
 `/api/approach/direction` 与 `/api/approach/prelock` 均声明
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；
 结束时释放自己启用的生产者，不停止外部已有生产者。

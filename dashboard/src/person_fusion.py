@@ -405,18 +405,27 @@ class PersonFusion:
             _require(policy.get("verified") is True and bool(policy.get("evidence_id"))
                      and policy.get("camera_calibration_id") == camera["calibration_id"]
                      and policy.get("transform_calibration_id") == transforms["calibration_id"], "range_association_unverified")
+            post_aim = association_mode == "post_vendor_head_aim"
             previous = []
             for old in scan.get("history", []):
                 try:
                     ot, ou = self._time(old, now, "lidar_history")
-                    if ot < st and abs(ot-vt)+ou+vu <= self.max_skew:
+                    # The previous scan establishes short-term range
+                    # consistency; it is not another projection of this exact
+                    # camera frame.  In the single-static-caller post-aim mode,
+                    # freshness plus the independently checked stable head
+                    # pose are the relevant bounds.  Requiring it to overlap
+                    # the same vision interval makes two ~5 Hz scans fit into
+                    # a sub-100 ms window and is physically impossible on the
+                    # robot.  Current scan/vision synchronization above remains
+                    # mandatory.
+                    if ot < st and (post_aim or abs(ot-vt)+ou+vu <= self.max_skew):
                         previous.append((ot, old))
                 except FusionUnavailable:
                     continue
             _require(previous, "range_history_unavailable")
             pt, past = max(previous, key=lambda item: item[0])
             window_start, window_end = min(pt, st-su, vt-vu), max(st+su, vt+vu)
-            post_aim = association_mode == "post_vendor_head_aim"
             if isinstance(sound_context, dict) and not post_aim:
                 sound_stamp = sound_context.get("stamp_mono", sound_context.get("source_capture_mono"))
                 sound_uncertainty = sound_context.get("time_uncertainty_ms", sound_context.get("source_time_uncertainty_ms"))

@@ -54,7 +54,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 | 声源定位 | 六通道采集、几何 SRP/指纹模型、四方向开发录音和 `m1_locate_sound` 已存在；运行时 discontinuity 后 DSP 能重新完成预热 | 2026-11-29 前左实测的短指令窗内没有形成两帧有效自研 DOA | 自研 DOA 可用时保留精确绑定；不足时复用本次本地执行且确认看到人的厂家 HeadOnly 头向作单人粗方向，视觉/LiDAR 仍负责目标锁定 |
 | 头部搜索 | 头部控制、姿态反馈和视觉服务均在线 | 尚无“声源角 → 头部目标角 → 有限扫描 → 恢复中位”的任务状态机 | 新增只转头不动底盘的搜索器 |
 | 视觉人员 | 人员检测/跟踪在线；经验水平角映射在留出点约 `0.05°/1.36°` 误差 | 非锚点帧精确采集时间未冻结；头部大角度下目标角转换未验收 | V2 先使用有界新鲜度与实时头姿，保留严格时序门作产品化增强 |
-| 2D LiDAR | `/lidar_enable` 后可获得约 440 个有效点；前方/左前方视觉—LiDAR 簇关联已验证 | 最新前左实测证明 LiDAR source capture 比 ROS receipt 晚约 `0.22–0.30 s`，同步 scan 可能到下一 poll record 才可见 | 已按真实采集时间跨 record 配对，允许使用稍后收到但采集时刻不晚于目标视觉 record 的 scan；真正未来 scan 仍拒绝；暂态失败在 8 秒内保持静止重试 |
+| 2D LiDAR | `/lidar_enable` 后可获得约 440 个有效点；前方/左前方视觉—LiDAR 簇关联已验证 | 最新前左实测证明未标定的 LiDAR header capture 与视觉 receipt 混用会产生约 `0.3 s` 固定假偏差 | 单人开发门统一使用机器人 monotonic receipt-time；严格产品门仍要求独立标定的 capture-time；当前 scan 必须与视觉同步，短时历史 scan 只用于静止目标距离一致性 |
 | 人员—LiDAR 融合 | 已实现 `empirical_horizontal_bearing_lidar_2d`、目标锁和不确定度输出 | 完整 profile 被产品级时序与厂家映射门阻断 | 降低到实验室开发门，用作厂家目标一致性监测与 Navigation 备选目标 |
 | 几何路线 | `/api/approach/route-audit` 已能生成“横移对齐 → 前进 → 停止”的 dry-run | 只读、`movement_authorized=false`；重复实现厂家已有规划能力 | 保留为最终兜底，不继续作为当前主线扩展 |
 | 行程观测 | 厂家车辆反馈有左右里程/速度原始字段 | 单位未验证；Dashboard 未确认刚才实际位移 | 先用于运行/停住诊断；厂家后端负责控制闭环，后续再补单位标定 |
@@ -123,6 +123,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [ ] 复用已验证的经验视觉水平角映射和 `empirical_horizontal_bearing_lidar_2d` 簇关联。
 - [x] 把实时头部 yaw 纳入视觉方位到 `base_link` 的转换，避免把转头后的画面仍当作正前方；当前符号配置为开发配置，等待三方向现场证据验收。
 - [x] 修复异步视觉—LiDAR 配对：同步 scan 可来自稍后的 HTTP poll record，但其 source capture 必须不晚于目标视觉 record 的收集时刻；不放宽 `max_skew`、新鲜度或不确定度门。
+- [x] 开发门不再混用视觉 receipt 与未标定 LiDAR header capture；二者统一为同机 monotonic receipt estimator 和 80 ms 开发不确定度。当前 scan/vision 仍满足原 `max_skew`；静止呼叫者的前一 scan 只需新鲜、早于当前 scan 且头姿窗口稳定。
 - [ ] 用与人员角域相交的 LiDAR 前景簇估计距离，输出 `position_base_m`、不确定度、年龄和关联证据 id。
 - [x] 建立 V2 development profile：保留严格产品门，同时允许单人实验室预锁使用有界 receipt-time 与稳定头姿补偿，并在输出中标明 development scope。
 - [ ] 用已有正前/左前联合会话和在线只读快照回放；新增右前证据仅在现有数据确实不能验证符号对称性时再采集。
@@ -191,7 +192,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。最新前左复测已经成功进入 Dashboard operation `a557749104d047adbadb8c1526b54c47`，证明同句命令和讲话绑定修复有效；HeadOnly 后的预锁在 8 秒内重试 11 次，因 `lidar_stale/sensor_time_mismatch` 未启动 FullPlan，底盘位移为 0。根因是同步 scan 虽已完成采集，却因 ROS receipt 延迟只出现在稍后的 poll record；新版已允许按 source capture 使用这种 scan，同时继续拒绝真正未来数据。当前顺序为：
+Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。最新前左 operation `7b014ce1bdc6473193ad7b906797627e` 再次成功进入 HeadOnly 后预锁，但因 `lidar_stale/sensor_time_mismatch` 重试 10 次后停止，FullPlan 未启动且底盘位移为 0。两次在线证据最终确认根因是开发门混用了视觉 receipt-time 和未标定 LiDAR header capture-time；新版已统一为同机 receipt-time，并修正约 4 Hz poll 下历史 scan 不应被强制塞入当前视觉的子 100 ms 同步窗。当前顺序为：
 
 1. 保持前左站位再做一次自然“你好M1，到我这边来”端到端实测，验证修正后的视觉—LiDAR 配对能否形成唯一人物/polar 预锁并启动 FullPlan；
 2. 根据同一套日志完成正前、前右两个代表点，不再把内部状态逐项播报给用户；
