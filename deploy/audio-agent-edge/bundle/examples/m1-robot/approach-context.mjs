@@ -137,6 +137,12 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
   // interval overlap and reject a segment that overlaps multiple turns.
   const matches = segments.map(segment => {
     if (!finite(segment.startedReceivedAt)) return null
+    // An unfinished segment cannot survive an input/Agent restart: its closing
+    // event will never arrive.  Do not let such an orphan overlap every later
+    // voice turn forever.  A recent unfinished segment remains fail-closed so
+    // normal in-flight speaker processing is still awaited.
+    if (!finite(segment.endedReceivedAt)
+      && (now < segment.startedReceivedAt || now - segment.startedReceivedAt > maxAgeMs)) return null
     const segmentEnd = finite(segment.endedReceivedAt) ? segment.endedReceivedAt : now
     const possible = turns.filter(item => {
       if (!finite(item.start)) return false

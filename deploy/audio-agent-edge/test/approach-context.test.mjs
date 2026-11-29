@@ -45,6 +45,24 @@ test('binds the segment that actually overlaps the current turn and ignores robo
   assert.deepEqual(result.utterance.association_tolerance_ms, { before: 0, after: 0 })
 })
 
+test('ignores an unfinished speaker segment orphaned by an earlier Agent restart', () => {
+  const result = resolveApproachUtterance({
+    turns: [
+      { id: 'previous', start: 4000, end: 5000, transcript_status: 'valid', text: 'previous' },
+      { id: 'current', start: 20_000, end: 21_000, transcript_status: 'valid', text: 'approach' },
+    ],
+    segments: [
+      { id: 'orphan', startedReceivedAt: 1000, capture: capture(1) },
+      { id: 'speaker-current', startedReceivedAt: 19_800, endedReceivedAt: 20_900,
+        audioComplete: true, capture: capture(20) },
+    ],
+    sessionId: 'session-1', turnId: 'current', now: 21_500,
+  })
+
+  assert.equal(result.status, 'ready')
+  assert.equal(result.utterance.speaker_turn_id, 'speaker-current')
+})
+
 test('fails closed when one speaker segment overlaps two Agent turns', () => {
   const result = resolveApproachUtterance({
     turns: [
