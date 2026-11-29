@@ -486,6 +486,18 @@ LiDAR及车辆反馈的采集估计年龄、接收年龄和配置坐标。它使
 诊断输出`evidence_source`及`search_timings`，分别记录安静等待、厂家阶段、停止后视觉复核和补扫耗时；
 原始详情保存在`head_search`。这些内部阶段不逐项播报给用户。见[搜索链路说明](../docs/architecture/caller-prelock-v2.md)。
 
+装车实测发现厂家HeadOnly停止会重置俯仰。并行视觉路径现会在需要时仅恢复一次原候选方向与校准俯仰，
+重新确认同track/epoch；`post_stop_correction`与`visual_checks`保存恢复和视觉条件，不将另一人当作原目标。
+
+无真实呼叫时，可复用现有几何审计脚本检查人物、雷达和厂家polar，仅采元数据：
+
+```powershell
+.\.test-venv\Scripts\python.exe -X utf8 dashboard/scripts/audit-live-horizontal-association.py --production-geometry --execute --seconds 6 --output artifacts/person-geometry/report.json
+```
+
+省略`--execute`只生成计划；部署配置不同可显式传`--config`、`--profile`。脚本不录放音、不存图像、
+不控制头部或底盘，只管理自己的polar准备token。成功也仅代表人物几何一致，不能代表呼叫者绑定或允许移动。
+
 ## 三麦声源定位与标定
 
 Audio Service 页的“三麦声源定位”面板显示六通道共享采集中的三路麦克风

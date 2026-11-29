@@ -90,8 +90,8 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                     search = replay["result"]  # API projects a smaller diagnostic summary.
                     self.assertEqual(search["evidence_source"], source)
                     self.assertEqual(result["head_search"]["evidence_source"], source)
-                    for field in ("visual_evidence", "vendor_started", "timings"):
-                        self.assertEqual(result["head_search"][field], search[field])
+                    for field in ("visual_evidence", "vendor_started", "timings", "post_stop_correction", "visual_checks"):
+                        self.assertEqual(result["head_search"].get(field), search.get(field))
                     self.assertEqual(search["visual_evidence"]["track_id"], 7)
                     self.assertEqual(search["visual_evidence"]["tracking_epoch"], "simulated-camera-epoch")
                     self.assertNotEqual(search["feedback"], 5)
@@ -122,6 +122,54 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 self.assertFalse(result["started"])
                 self.assertFalse(result["completion_confirmed"])
                 self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_native_stop_pitch_reset_is_corrected_before_same_person_arrival(self):
+        for bearing in (-35., 0., 35.):
+            with self.subTest(bearing=bearing):
+                bridge, result = self.run_scenario("vendor_concurrent_visual_stop_reset", bearing_deg=bearing)
+                self.assertEqual(result["state"], "arrived", result)
+                self.assertTrue(result["completion_confirmed"] and result["native_target_evidence"]["verified"])
+                self.assertAlmostEqual(result["target"]["distance_m"], .3, delta=.05)
+                replay = bridge.report()["search_replays"][0]
+                search = replay["result"]
+                correction = search["post_stop_correction"]
+                self.assertEqual(search["evidence_source"], "vendor_concurrent_visual")
+                self.assertEqual(search["feedback"], 6)
+                self.assertTrue(correction["attempted"] and correction["confirmed"])
+                self.assertEqual(correction["head_before"]["pitch"], -4.21)
+                self.assertEqual(correction["target_pitch_deg"], 25.)
+                self.assertAlmostEqual(correction["head_after"]["pitch"], -28.2)
+                self.assertGreaterEqual(correction["elapsed_ms"], 600)
+                self.assertLess(replay["simulated_duration_ms"], 15000)
+                self.assertEqual(search["visual_evidence"]["track_id"], 7)
+                for field in ("post_stop_correction", "visual_checks"):
+                    self.assertEqual(result["head_search"].get(field), search.get(field))
+                actions = [row["action"] for row in bridge.head.calls]
+                self.assertEqual(actions[:3], ["HeadOnly.start", "HeadOnly.stop", "head_move"])
+                self.assertEqual(actions.count("head_move"), 1)
+
+    def test_target_change_after_pitch_correction_blocks_fullplan(self):
+        bridge, result = self.run_scenario("vendor_concurrent_visual_stop_reset_target_changed")
+        self.assertEqual(result["state"], "blocked", result)
+        self.assertEqual(result["reason"], "head_search_target_changed")
+        self.assertTrue(result["head_search"]["post_stop_correction"]["confirmed"])
+        self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_target_change_during_pitch_recovery_is_rejected_before_prelock(self):
+        bridge = ReplayBridge(scenario="vendor_concurrent_visual_stop_reset")
+        self.addCleanup(bridge.close)
+        bridge.change_target_during_recovery = True
+        status, result = bridge.request("POST", "/api/approach/start", {
+            "utterance": {"session_id":"integration", "turn_id":"reset-changed",
+                "start_captured_mono":99., "end_captured_mono":100.,
+                "discontinuity":False, "timing_source":"ros_arrival_rechunked",
+                "audio_rechunk_uncertainty_ms":20.}})
+        self.assertEqual(status, 409, result)
+        self.assertIn("target changed after stopping", result["error"]["message"])
+        self.assertFalse(bridge.head.controller.last_search["completed"])
+        self.assertEqual([row["action"] for row in bridge.head.calls],
+                         ["HeadOnly.start", "HeadOnly.stop", "head_move"])
+        self.assertEqual(bridge.session.calls, [])
 
     def test_prelock_does_not_reuse_old_matching_frame_after_latest_person_changes(self):
         bridge = ReplayBridge(scenario="bounded_sweep")

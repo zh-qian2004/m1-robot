@@ -103,7 +103,8 @@ try {
   for (const scenario of ['arrival', 'target_lost', 'head_not_found',
     'zero_latency_receipts', 'zero_latency_target_lost', 'bounded_sweep', 'bounded_sweep_target_changed',
     'current_view_visual', 'current_view_visual_target_changed',
-    'vendor_concurrent_visual', 'vendor_concurrent_visual_target_changed']) {
+    'vendor_concurrent_visual', 'vendor_concurrent_visual_target_changed',
+    'vendor_concurrent_visual_stop_reset', 'vendor_concurrent_visual_stop_reset_target_changed']) {
     const binding = resolveApproachUtterance(recorded)
     const reset = await bridge.request('POST', '/__replay/reset', {
       scenario, start_mono: binding.utterance.end_captured_mono + 1,
@@ -136,7 +137,7 @@ try {
       const final = await dashboard.approachStatus()
       const details = (await bridge.request('GET', '/__replay/report')).body
       if (['arrival', 'zero_latency_receipts', 'bounded_sweep',
-        'current_view_visual', 'vendor_concurrent_visual'].includes(scenario)) {
+        'current_view_visual', 'vendor_concurrent_visual', 'vendor_concurrent_visual_stop_reset'].includes(scenario)) {
         assert.equal(final.state, 'arrived', JSON.stringify({ final, details }))
         assert.equal(final.started, true)
         assert.equal(final.completion_confirmed, true)
@@ -149,15 +150,27 @@ try {
         if (scenario === 'head_not_found') assert.equal(final.started, false)
       }
       if (/^(current_view|vendor_concurrent)_visual/.test(scenario)) {
-        const source = scenario.replace(/_target_changed$/, '')
+        const source = scenario.startsWith('current_view') ? 'current_view_visual' : 'vendor_concurrent_visual'
+        const stopReset = scenario.includes('_stop_reset')
         const replay = details.search_replays[0]
         assert.equal(replay.result.evidence_source, source)
-        for (const field of ['visual_evidence', 'vendor_started', 'timings']) {
+        for (const field of ['visual_evidence', 'vendor_started', 'timings', 'post_stop_correction', 'visual_checks']) {
           assert.deepEqual(final.head_search[field], replay.result[field])
         }
         assert.notEqual(replay.result.feedback, 5)
         assert.equal(details.physical_success_evidence, false)
-        assert.ok(details.head_calls.every(call => call.action !== 'head_move'))
+        const headMoves = details.head_calls.filter(call => call.action === 'head_move')
+        assert.equal(headMoves.length, stopReset ? 1 : 0)
+        if (stopReset) {
+          const correction = replay.result.post_stop_correction
+          assert.equal(correction.attempted, true)
+          assert.equal(correction.confirmed, true)
+          assert.equal(correction.head_before.pitch, -4.21)
+          assert.equal(correction.target_pitch_deg, 25)
+          assert.equal(headMoves[0].yaw, correction.target_yaw_deg)
+          assert.ok(correction.elapsed_ms >= 600)
+          assert.equal(replay.result.visual_evidence.track_id, 7)
+        }
         const actionCalls = details.head_calls.filter(call => /HeadOnly\.(start|stop)/.test(call.action))
         if (source === 'current_view_visual') {
           assert.equal(actionCalls.length, 0)
@@ -165,7 +178,7 @@ try {
         } else {
           assert.deepEqual(actionCalls.map(call => call.action), ['HeadOnly.start', 'HeadOnly.stop'])
           assert.equal(actionCalls[0].goal_id, actionCalls[1].goal_id)
-          assert.ok(replay.simulated_duration_ms < 6000)
+          assert.ok(replay.simulated_duration_ms < (stopReset ? 15000 : 6000))
         }
         if (scenario.endsWith('_target_changed')) {
           assert.equal(final.started, false)

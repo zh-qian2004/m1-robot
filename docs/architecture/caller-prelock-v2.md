@@ -196,10 +196,22 @@ HTTP预算23秒、Client Action预算28秒；内部姿态、扫描、传感器�
   搜索开始后的头姿反馈需稳定至少0.25秒、俯仰满足标定，新人物帧晚于稳定时刻，且只有一个确认人物。
   通过后不启动HeadOnly、不发转头命令；保留原厂家feedback，`commanded_by_repository=false`。
 - `vendor_concurrent_visual`：自有HeadOnly运行时同步检查相同的视觉条件。出现候选即停止自有goal，
-  随后最多1.5秒内重新取得稳定头姿及同track/epoch的新帧，再交给预锁。换人、无新帧、播放恢复或控制权
+  随后重新取得稳定头姿及同track/epoch的新帧，再交给预锁。通常复核最多1.5秒；
+  装车实测发现厂家Stop会重置俯仰，若停止后的新鲜头姿稳定后偏离候选方向或标定俯仰，
+  仅发一次厂家高层修正，恢复原候选yaw与pitch25，复核最多5秒且仍在原15秒总预算内。
+  换人、无新帧、播放恢复或控制权
   变化会拒绝该次结果。借用或外部goal不被提前停止；没有视觉候选仍沿用厂家结果与有限补扫。
 - 两条路径都按视觉历史中的帧号、接收时刻、track/epoch和实际头姿验证证据，用原相机模型加实际yaw求方位。
   有效DOA仍优先，但不能抹掉已选人物身份；声学与视觉方向超过原角差门槛时拒绝。
   之后仍需新鲜视觉/LiDAR、厂家polar和运行时目标一致性，不能直接从“看到人”进入运动。
 - `head_search.timings`记录quiet/vendor/post-stop-visual/sweep/total毫秒耗时，仅用于内部日志和诊断。
   新软件回放运行实际搜索控制器，外部反馈及时间为模拟；实机加速幅度另行验收。
+
+`post_stop_correction`记录是否尝试、目标姿态、实际反馈与确认结果；`visual_checks`保存三个阶段最后
+一次头姿、帧序号与人物身份检查。不保存图像，不把恢复后的另一条person轨迹认作原人物。
+停止后恢复失败会结束本次搜索，不能再转入补扫并静默重选目标。
+
+无人为呼叫时，可通过既有`audit-live-horizontal-association.py --production-geometry`诊断人物几何。
+加`--execute`才短时启用厂家polar生产者并保存视觉框、LiDAR与头姿元数据，结束释放自己的准备token；
+复用生产融合和厂家匹配函数，始终标记`caller_binding_verified=false`、`motion_ready=false`。
+独立头姿采样避免慢联合HTTP快照造成假反馈缺口；原200ms间隔门保持，超出就报告未知，不能宣称预锁通过。

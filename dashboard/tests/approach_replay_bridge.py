@@ -27,6 +27,7 @@ from head_tracking import HeadTrackingController
 VISUAL_SEARCH_SCENARIOS = (
     "current_view_visual", "current_view_visual_target_changed",
     "vendor_concurrent_visual", "vendor_concurrent_visual_target_changed",
+    "vendor_concurrent_visual_stop_reset", "vendor_concurrent_visual_stop_reset_target_changed",
 )
 
 
@@ -48,6 +49,13 @@ class ExternalSources:
     def frame(self):
         self.sequence += 1
         now, profile = self.bridge.clock(), self.bridge.profile
+        pending = self.bridge.pending_head_pose
+        if pending is not None and now >= pending["at"]:
+            self.bridge.head_pitch_override = pending["pitch"]
+            self.bridge.head_yaw_override = pending["yaw"]
+            self.bridge.pending_head_pose = None
+            if self.bridge.change_target_during_recovery:
+                self.bridge.replace_search_target = True
         transforms = profile["transforms"]
         bearing = self.bridge.bearing
         instantaneous = self.bridge.scenario in ("zero_latency_receipts", "zero_latency_target_lost")
@@ -91,8 +99,10 @@ class ExternalSources:
                      "received_mono": now if instantaneous else now-.10,
                      "timestamp_valid": True, "timestamp_source": "message_header_ros_clock",
                      "age_ms": 0, "valid_count": len(ranges)},
-            "head": {"yaw_deg": bearing+transforms["head_reference"]["yaw_deg"],
-                     "pitch_deg": transforms["head_reference"]["pitch_deg"],
+            "head": {"yaw_deg": (bearing+transforms["head_reference"]["yaw_deg"]
+                                 if self.bridge.head_yaw_override is None else self.bridge.head_yaw_override),
+                     "pitch_deg": (transforms["head_reference"]["pitch_deg"]
+                                   if self.bridge.head_pitch_override is None else self.bridge.head_pitch_override),
                      "received_mono": now, "sequence": self.sequence},
             "business": {"received_age_ms": 0, "is_on_car": 1, "is_on_charger": 0, "is_charging": 0},
             "vehicle": {"received_age_ms": 0, "sequence": self.sequence,
@@ -243,6 +253,11 @@ class HeadTransport:
         self.head.calls.append({"action": "HeadOnly.stop", "timeout": timeout,
                                 "goal_id": self.state["goal_id"]})
         self.state.update(active=False, owns_session=False, stop_confirmed=True)
+        if "_stop_reset" in self.head.bridge.scenario:
+            # This is real firmware behavior observed after the first fast-path
+            # deployment: stopping the Action restores its default head pitch.
+            self.head.bridge.head_pitch_override = -4.21
+            self.head.bridge.sources.frame()
         return self.snapshot()
 
 
@@ -268,7 +283,22 @@ class VisualSearchHead(Head):
 
     def move(self, **kwargs):
         self.calls.append({"action": "head_move", **{k: v for k, v in kwargs.items() if k != "cancelled"}})
-        raise AssertionError("visual fast-path replay should not need a head move")
+        if "_stop_reset" not in self.bridge.scenario:
+            raise AssertionError("visual fast-path replay should not need a head move")
+        if kwargs.get("cancelled") and kwargs["cancelled"]():
+            raise RuntimeError("simulated head correction cancelled")
+        if sum(row["action"] == "head_move" for row in self.calls) != 1:
+            raise AssertionError("post-stop correction may command only one pose")
+        if self.transport.snapshot()["active"]:
+            raise AssertionError("post-stop correction preceded native stop")
+        expected_yaw = self.bridge.bearing+self.bridge.profile["transforms"]["head_reference"]["yaw_deg"]
+        if abs(kwargs["yaw"]-expected_yaw) > .001 or kwargs["pitch"] != self.controller.search_pitch:
+            raise AssertionError("post-stop correction changed the selected person's viewing direction")
+        # A command ACK is not a pose receipt. Feedback changes only when the
+        # virtual hardware clock advances through the movement duration.
+        self.bridge.pending_head_pose = {"at": self.bridge.clock()+.6,
+            "yaw": kwargs["yaw"], "pitch": self.controller.search_feedback_pitch}
+        return {"accepted": True}
 
     def search_once(self, timeout, vendor_timeout=6, cancelled=None):
         started = self.bridge.clock()
@@ -285,6 +315,8 @@ class ReplayBridge:
                             "bounded_sweep", "bounded_sweep_target_changed", *VISUAL_SEARCH_SCENARIOS):
             raise ValueError("unknown replay scenario")
         self.scenario, self.bearing = scenario, float(bearing_deg)
+        self.head_pitch_override = self.head_yaw_override = self.pending_head_pose = None
+        self.change_target_during_recovery = False
         self.person_visible_at = float("inf") if scenario.startswith("vendor_concurrent_visual") else float("-inf")
         self.clock = Clock()
         self.clock.value = float(start_mono)

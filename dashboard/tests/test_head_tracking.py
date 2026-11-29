@@ -801,6 +801,156 @@ class VisualFastPathTest(unittest.TestCase):
         self.assertGreater(result["timings"]["post_stop_visual_ms"], 250)
         self.assertGreater(result["visual_evidence"]["head_settled_mono"], 101.3)
 
+    def stop_resets_pitch(self, *, delay=0., travel=.7, correction_fault=None):
+        """Model actual firmware Stop: restore neutral pitch after ACK."""
+        stop = self.f.transport.stop_tracking
+        pending = {}
+        def reset(timeout):
+            stop(timeout)
+            pending.update(reset_at=self.f.now+delay)
+        def observe():
+            if "reset_at" in pending and self.f.now >= pending["reset_at"]:
+                self.f.pose["head_pitch"] = -4.21
+                del pending["reset_at"]
+            if "correct_at" in pending and self.f.now >= pending["correct_at"]:
+                self.f.pose["head_pitch"] = -28.2
+                del pending["correct_at"]
+            return self.f.pose
+        move = self.f.controller.head_move
+        def correct(**args):
+            before = observe()["head_pitch"]
+            move(**args)
+            self.f.pose["head_pitch"] = before
+            pending["correct_at"] = self.f.now+travel
+            if correction_fault:
+                correction_fault()
+        self.f.transport.stop_tracking = reset
+        self.f.controller.observe = observe
+        self.f.controller.head_move = correct
+        return pending
+
+    def test_native_stop_pitch_reset_is_corrected_once_and_relocks_same_person(self):
+        for delay in (0.,.2):
+            with self.subTest(reset_delay=delay):
+                self.setUp()
+                self.concurrent()
+                self.stop_resets_pitch(delay=delay)
+                result = self.f.search()
+                self.assertTrue(result["completed"] and result["person_observed"])
+                self.assertEqual(result["evidence_source"],"vendor_concurrent_visual")
+                self.assertEqual(result["feedback"],6)
+                self.assertEqual(self.f.transport.calls,["start","stop"])
+                self.assertEqual([(yaw,pitch) for yaw,pitch,_ in self.f.moves],[(0.,25.)])
+                correction = result["post_stop_correction"]
+                self.assertTrue(correction["attempted"] and correction["confirmed"])
+                self.assertEqual(correction["head_before"]["pitch"],-4.21)
+                self.assertEqual(correction["head_after"]["pitch"],-28.2)
+                evidence = result["visual_evidence"]
+                self.assertEqual(evidence["track_id"],"0")
+                self.assertEqual(evidence["tracking_epoch"],"epoch")
+                self.assertGreater(evidence["received_monotonic"],evidence["head_settled_mono"])
+                self.assertGreaterEqual(evidence["head_settled_mono"],self.f.moves[0][2]+.7+.25)
+                self.assertLess(result["elapsed_ms"],6000)
+                self.assertIsNone(result["sweep"])
+
+    def test_correction_preserves_candidate_yaw_instead_of_sweeping(self):
+        self.f.pose["head_yaw"] = self.f.visible_yaw = 12.
+        self.concurrent()
+        self.stop_resets_pitch()
+        result = self.f.search()
+        self.assertEqual(self.f.moves[0][:2],(12.,25.))
+        self.assertEqual(result["visual_evidence"]["head_yaw_deg"],12.)
+
+    def test_post_correction_changed_stale_or_missing_person_never_rebinds(self):
+        for fault in ("identity","epoch","stale","missing"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                def corrupt(result):
+                    if fault == "identity": result["result"]["tracks"][0]["track_id"] = "other"
+                    if fault == "epoch":
+                        result["result"]["tracking_epoch"] = "other"
+                        result["result"]["tracks"][0]["tracking_epoch"] = "other"
+                    if fault == "stale": result["result"]["received_monotonic"] = 101.2
+                    if fault == "missing": result["result"]["tracks"] = []
+                self.concurrent(corrupt)
+                self.stop_resets_pitch()
+                with self.assertRaisesRegex(RuntimeError,"changed after stopping|unavailable after stopping"):
+                    self.f.search()
+                result = self.f.controller.last_search
+                self.assertFalse(result["person_observed"])
+                self.assertFalse(result["post_stop_correction"]["confirmed"])
+                self.assertIsNone(result["sweep"])
+                self.assertEqual(len(self.f.moves),1)
+                self.assertEqual(self.f.transport.calls,["start","stop"])
+                self.assertLessEqual(self.f.now,115.)
+
+    def test_stop_or_external_owner_during_reset_prevents_correction(self):
+        for fault in ("cancel","owner"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.concurrent()
+                self.stop_resets_pitch(delay=.1)
+                observe = self.f.controller.observe
+                def changed():
+                    result = observe()
+                    if result["head_pitch"] == -4.21:
+                        if fault == "cancel": self.f.cancelled = True
+                        else: self.f.transport.data.update(active=True,owns_session=False,goal_id="foreign")
+                    return result
+                self.f.controller.observe = changed
+                with self.assertRaisesRegex(RuntimeError,"cancelled|ownership changed"):
+                    self.f.search()
+                self.assertEqual(self.f.moves,[])
+                self.assertEqual(self.f.transport.calls,["start","stop"])
+
+    def test_stop_during_correction_does_not_reset_or_retry(self):
+        self.concurrent()
+        self.stop_resets_pitch(correction_fault=lambda:setattr(self.f,"cancelled",True))
+        with self.assertRaisesRegex(RuntimeError,"cancelled"):
+            self.f.search()
+        self.assertEqual(len(self.f.moves),1)
+        self.assertIsNone(self.f.controller.last_search["sweep"])
+
+    def test_correction_timeout_stays_inside_original_search_deadline(self):
+        self.concurrent()
+        self.stop_resets_pitch(travel=20.)
+        with self.assertRaisesRegex(RuntimeError,"unavailable after stopping"):
+            self.f.search(timeout=4.)
+        self.assertLessEqual(self.f.now,104.)
+        self.assertEqual(len(self.f.moves),1)
+        self.assertFalse(self.f.controller.last_search["post_stop_correction"]["confirmed"])
+
+    def test_pose_change_after_final_visual_check_cannot_fall_into_rebinding_sweep(self):
+        from head_search import CurrentViewObserver
+        self.concurrent()
+        original = CurrentViewObserver._pose_matches
+        matches = []
+        def changed(probe, settled):
+            matched = original(probe,settled)
+            if "stop" in self.f.transport.calls and matched:
+                matches.append(True)
+                if len(matches) == 2:  # final check after poll's own check
+                    self.f.pose["head_pitch"] = -4.21
+            return matched
+        with patch.object(CurrentViewObserver,"_pose_matches",changed):
+            with self.assertRaisesRegex(RuntimeError,"Head pose changed after visual recheck"):
+                self.f.search()
+        self.assertEqual(self.f.moves,[])
+        self.assertIsNone(self.f.controller.last_search["sweep"])
+        self.assertFalse(self.f.controller.last_search["person_observed"])
+
+    def test_fast_path_diagnostics_explain_skipped_quiet_view_without_images(self):
+        self.concurrent()
+        self.stop_resets_pitch()
+        result = self.f.search()
+        checks = result["visual_checks"]
+        self.assertEqual(checks["quiet"]["reason"],"visual_frame_not_eligible")
+        self.assertEqual(checks["quiet"]["frame"]["people"],[])
+        self.assertEqual(checks["concurrent"]["reason"],"unique_person_observed")
+        self.assertEqual(checks["post_stop"]["reason"],"unique_person_observed")
+        self.assertIn("source_frame_sequence",checks["post_stop"]["frame"])
+        self.assertNotIn("image",repr(checks))
+
     def test_old_unknown_unstable_or_nonunique_frames_do_not_take_fast_path(self):
         for fault in ("old_receipt", "old_capture", "same_sequence", "stale_pose", "moving_pose",
                       "wrong_pitch", "unconfirmed", "multiple", "missing_epoch", "wrong_frame_epoch"):

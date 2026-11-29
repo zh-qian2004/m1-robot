@@ -170,9 +170,13 @@ class HeadTrackingController:
             before = self.observe()
             timings = {"quiet_ms":0., "vendor_ms":0., "post_stop_visual_ms":0., "sweep_ms":0.}
             visual_playback_checked = float('-inf')
+            visual_probes = {}
+            post_stop_correction = None
 
             def save_result(result, owned):
                 result["timings"] = {**timings, "total_ms":result["elapsed_ms"]}
+                result["visual_checks"] = {name:probe.diagnostics() for name,probe in visual_probes.items()}
+                result["post_stop_correction"] = post_stop_correction
                 with self.lock:
                     self.last_search = copy.deepcopy(result)
                 if owned:
@@ -184,12 +188,14 @@ class HeadTrackingController:
                         and status.get("stop_confirmed") is not False and not any(status.get(key) for key in
                             ("active","pending_start","owns_session","full_tracking_active")))
 
-            def visual_probe(after):
+            def visual_probe(after, phase):
                 if not callable(self.search_vision) or self.search_feedback_pitch is None:
                     return None
-                return CurrentViewObserver(self.observe,self.search_vision,clock,after_mono=after,
+                probe = CurrentViewObserver(self.observe,self.search_vision,clock,after_mono=after,
                     feedback_pitch=self.search_feedback_pitch,
                     feedback_pitch_tolerance_deg=self.search_feedback_pitch_tolerance_deg)
+                visual_probes[phase] = probe
+                return probe
 
             def visual_quiet(force=False):
                 nonlocal visual_playback_checked
@@ -219,7 +225,7 @@ class HeadTrackingController:
                 raise RuntimeError(str(initial_status["last_error"]))
             if initial_status.get("active") and not initial_status.get("owns_session"):
                 raise RuntimeError("External HeadOnly session owns head control")
-            current_probe = visual_probe(started) if idle(initial_status) else None
+            current_probe = visual_probe(started,"quiet") if idle(initial_status) else None
             current_person = None
 
             # The Agent commonly speaks a short acknowledgement immediately
@@ -289,7 +295,7 @@ class HeadTrackingController:
                                                   cancelled=cancelled)
                     vendor_started = True
                     goal_id = self.transport.snapshot().get("goal_id")
-                    concurrent_probe = visual_probe(clock())
+                    concurrent_probe = visual_probe(clock(),"concurrent")
                 while clock() < vendor_deadline:
                     guard()
                     status = self.transport.snapshot()
@@ -329,12 +335,51 @@ class HeadTrackingController:
             if visual_candidate and not search_error and not stop_error:
                 recheck_started = clock()
                 recheck_deadline = min(deadline, recheck_started+1.5)
-                stopped_probe = visual_probe(recheck_started)
+                stopped_probe = visual_probe(recheck_started,"post_stop")
+                post_stop_correction = {"attempted":False, "confirmed":False,
+                    "reason":"not_required", "target_yaw_deg":visual_candidate["head_yaw_deg"],
+                    "target_pitch_deg":self.search_pitch, "elapsed_ms":0.}
+                stable_since = stable_pose = correction_started = None
                 try:
                     while clock() < recheck_deadline:
                         visual_quiet()
                         if not idle(self.transport.snapshot()):
                             raise RuntimeError("HeadOnly ownership changed during visual recheck")
+                        # Native Stop resets head pitch on this firmware. Wait
+                        # for its post-stop pose to settle before correcting it;
+                        # never race a still-moving reset or start another goal.
+                        pose, now = self.observe(), clock()
+                        age = (pose.get("ages") or {}).get("head")
+                        actual = (pose.get("head_yaw"),pose.get("head_pitch"))
+                        fresh = (finite(age) and 0 <= age <= .5 and now-age > recheck_started
+                                 and all(finite(value) for value in actual))
+                        if not fresh:
+                            stable_since = stable_pose = None
+                        elif stable_pose is None or max(abs(a-b) for a,b in zip(actual,stable_pose)) > 1:
+                            stable_since, stable_pose = now, actual
+                        if (fresh and stable_since is not None and now-stable_since >= .25
+                                and not post_stop_correction["attempted"]
+                                and (not stopped_probe._pitch_matches(actual[1])
+                                     or abs(actual[0]-visual_candidate["head_yaw_deg"]) > 1)):
+                            if not self.head_move:
+                                raise RuntimeError("Post-stop head correction unavailable")
+                            yaw = visual_candidate["head_yaw_deg"]
+                            if not -38 <= yaw <= 38:
+                                raise RuntimeError("Post-stop head correction yaw outside command limits")
+                            # Correct exactly once; a failed same-person recheck
+                            # must not turn into a sweep that can select someone else.
+                            recheck_deadline = min(deadline,recheck_started+5.)
+                            visual_quiet(force=True)
+                            if not idle(self.transport.snapshot()):
+                                raise RuntimeError("HeadOnly ownership changed before visual correction")
+                            if clock()+.5 >= recheck_deadline:
+                                raise RuntimeError("Post-stop head correction budget exhausted")
+                            correction_started = clock()
+                            post_stop_correction.update(attempted=True, reason="native_stop_changed_head_pose",
+                                head_before={"yaw":actual[0],"pitch":actual[1]}, sent_mono=correction_started)
+                            self.head_move(yaw=yaw,pitch=self.search_pitch,
+                                timeout=max(.01,min(2.,recheck_deadline-clock()-.5)),cancelled=cancelled)
+                            stopped_probe = visual_probe(clock(),"post_stop")
                         candidate = stopped_probe.poll()
                         if candidate:
                             if any(candidate.get(key) != visual_candidate.get(key) for key in ("track_id","tracking_epoch")):
@@ -343,12 +388,18 @@ class HeadTrackingController:
                             if (idle(self.transport.snapshot()) and stopped_probe._pose_matches(candidate)
                                     and clock()-candidate["received_monotonic"] <= .75):
                                 visual_evidence, found = candidate, True
+                                if post_stop_correction["attempted"]:
+                                    post_stop_correction.update(confirmed=True,
+                                        head_after={"yaw":candidate["head_yaw_deg"],"pitch":candidate["head_pitch_deg"]})
                                 break
                         sleep(min(.05,max(0.,recheck_deadline-clock())))
                     if not visual_evidence:
                         raise RuntimeError("Visual search target unavailable after stopping")
                 except Exception as error:
                     found, search_error = False, error
+                    post_stop_correction["error"] = str(error)
+                if correction_started is not None:
+                    post_stop_correction["elapsed_ms"] = round((clock()-correction_started)*1000,1)
                 timings["post_stop_visual_ms"] = round((clock()-recheck_started)*1000,1)
 
             vendor_person_observed = found and visual_evidence is None
@@ -360,6 +411,10 @@ class HeadTrackingController:
             if pitch_correction:
                 # Feedback 5 describes the old vendor pose, not successful
                 # arrival at this project's calibrated camera pitch.
+                if visual_evidence is not None:
+                    search_error = RuntimeError("Head pose changed after visual recheck")
+                    post_stop_correction["confirmed"] = False
+                    post_stop_correction["error"] = str(search_error)
                 found = False
                 visual_evidence = None
             if not search_error and not stop_error and not found and owned_here and self.head_move and self.search_vision:

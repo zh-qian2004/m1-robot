@@ -256,10 +256,20 @@ class CurrentViewObserver(BoundedHeadSweep):
     def __init__(self, observe, vision, clock, *, after_mono, feedback_pitch,
                  feedback_pitch_tolerance_deg=.5):
         self.frame_epoch = None
+        self.last_check = {"reason":"not_polled"}
+        self.frame_metadata = {}
         def view():
             payload = vision()
             frame = (payload or {}).get("result") or {}
             self.frame_epoch = frame.get("tracking_epoch")
+            tracks = frame.get("tracks")
+            self.frame_metadata = {key:frame.get(key) for key in (
+                "source_frame_sequence", "received_monotonic", "source_capture_mono", "tracking_epoch")}
+            self.frame_metadata.update(available=(payload or {}).get("available"),
+                stale=(payload or {}).get("stale"),
+                people=[{key:track.get(key) for key in ("track_id","tracking_epoch","track_state","missed_frames")}
+                        for track in tracks if isinstance(track,dict) and track.get("label")=="person"]
+                       if isinstance(tracks,list) else None)
             return payload
         super().__init__(None, observe, view, lambda:None, clock, lambda _:None,
                          feedback_pitch=feedback_pitch,
@@ -271,25 +281,36 @@ class CurrentViewObserver(BoundedHeadSweep):
         frame = (view() or {}).get("result") or {}
         self.prior_frame = frame.get("source_frame_sequence")
 
+    def diagnostics(self):
+        return {**self.last_check, "frame":self.frame_metadata}
+
     def poll(self):
         pose, now = self.observe(), self.clock()
         age = (pose.get("ages") or {}).get("head")
         actual = (pose.get("head_yaw"), pose.get("head_pitch"))
+        self.last_check = {"checked_mono":now, "head_age_seconds":age,
+                           "head_yaw_deg":actual[0], "head_pitch_deg":actual[1]}
         good = (self.feedback_pitch is not None and finite(age) and 0 <= age <= .5
                 and now-age > self.after_mono and all(finite(x) for x in actual)
                 and -45 <= actual[0] <= 45 and self._pitch_matches(actual[1]))
         if not good:
             self.stable_since = self.reference = self.settled = None
+            self.last_check["reason"] = ("head_feedback_not_fresh" if not finite(age) or not 0 <= age <= .5
+                or now-age <= self.after_mono else "head_pitch_not_calibrated"
+                if not self._pitch_matches(actual[1]) else "head_pose_not_eligible")
             return None
         if self.reference is None or max(abs(a-b) for a,b in zip(actual,self.reference)) > 1:
             self.stable_since, self.reference, self.settled = now, actual, None
         if self.settled is None:
             if now-self.stable_since < self.settle_seconds:
+                self.last_check["reason"] = "head_not_settled"
                 return None
             self.settled = {"head_yaw_deg":actual[0], "head_pitch_deg":actual[1],
                             "head_settled_mono":now}
         person, _ = self._visual_observation(self.settled, self.prior_frame, now)
         if (not person or not person.get("tracking_epoch") or person["tracking_epoch"] != self.frame_epoch
                 or not self._pose_matches(self.settled)):
+            self.last_check.update(reason="visual_frame_not_eligible", **self.settled)
             return None
+        self.last_check.update(reason="unique_person_observed", **self.settled)
         return person

@@ -66,6 +66,7 @@ def main(argv=None):
             result = request(args.base_url, "/api/approach/prelock", {"utterance": {}}, timeout=28)
             report["elapsed_seconds"] = round(time.monotonic()-started, 3)
             report["prelock_reason"] = result.get("reason")
+            report["prelock_detail"] = result.get("detail")
             report["head_search"] = result.get("vendor_head_search")
             if result.get("motion_ready") or result.get("target_lock_verified"):
                 raise RuntimeError("empty diagnostic call unexpectedly acquired a caller lock")
@@ -87,6 +88,7 @@ def main(argv=None):
             report["person_observed"] = search.get("person_observed") is True
             report["evidence_source"] = search.get("evidence_source")
             report["search_timings"] = search.get("timings")
+            report["post_stop_correction"] = search.get("post_stop_correction")
             report["restore_confirmed"] = (sweep.get("restoration") or {}).get("confirmed")
             report["base_stopped_after"] = all(robot_after.get(key) == 0 for key in
                 ("left_wheel_speed", "right_wheel_speed"))
@@ -105,7 +107,7 @@ def main(argv=None):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
     print(json.dumps({key: report.get(key) for key in ("executed", "search_completed",
-        "search_requested", "person_observed", "evidence_source", "search_timings",
+        "search_requested", "person_observed", "evidence_source", "search_timings", "post_stop_correction",
         "search_coverage_complete", "search_objective_met", "restore_confirmed", "base_stopped_after",
         "cleanup_confirmed", "passed", "prelock_reason", "error")}, ensure_ascii=False))
     return 1 if report.get("error") or report.get("passed") is False else 0

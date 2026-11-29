@@ -8,14 +8,21 @@ diagnostic only and never become a verified range association automatically.
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 import statistics
 import sys
+import threading
 import time
 import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "dashboard/src"))
+from approach_perception import ApproachPerception
 
 
 def _finite(value):
@@ -153,16 +160,246 @@ def audit(base_url, profile, count=12, interval_seconds=0.25, timeout_seconds=8)
     }
 
 
+def _api(base_url, path, payload=None, timeout=3):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(base_url.rstrip("/")+path, data=data,
+        headers={"Accept":"application/json", "Content-Type":"application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def _idle(preflight, head, preparation_id=None):
+    """Inspect ownership and physical state; never cancel somebody else's work."""
+    robot = (preflight.get("motion") or {}).get("robot") or {}
+    if (robot.get("is_on_car") != 1 or robot.get("is_on_charger") != 0
+            or robot.get("is_charging") not in (False, 0)
+            or any(robot.get(k) != 0 for k in ("left_wheel_speed", "right_wheel_speed"))):
+        raise ValueError("robot_must_be_mounted_off_charger_and_stopped")
+    if (preflight.get("controller", {}).get("active") is not False
+            or head.get("enabled") is not False):
+        raise ValueError("another_controller_is_active_or_unknown")
+    for value in (preflight.get("native_session") or {}, head.get("vendor") or {}):
+        if (value.get("ready") is not True or any(value.get(k) for k in
+                ("active", "owns_session", "pending_start", "full_tracking_active", "cleanup_pending"))):
+            raise ValueError("another_head_or_fullplan_owner_is_active_or_unknown")
+    native = preflight["native_session"]
+    preparation = native.get("preparation") or {}
+    if preparation.get("pending") or (native.get("preparation_owned") and
+            native.get("preparation_id") != preparation_id):
+        raise ValueError("another_preparation_owner_is_active")
+    return {k:robot.get(k) for k in ("is_on_car", "is_on_charger", "is_charging",
+                                    "left_wheel_speed", "right_wheel_speed")}
+
+
+class HeadMonitor:
+    """Read current head feedback independently of slower joint snapshots."""
+    def __init__(self, request):
+        self.request, self.samples, self.errors = request, [], []
+        self.done, self.lock = threading.Event(), threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _run(self):
+        while not self.done.is_set():
+            try:
+                value = self.request("/api/approach/sensors", timeout=.7)
+                head = (value.get("sensors") or {}).get("head") or {}
+                item = {k:head.get(k) for k in ("yaw_deg","pitch_deg","sequence","received_mono")}
+                with self.lock:
+                    if len(self.samples) < 1000:
+                        self.samples.append(item)
+            except Exception as error:
+                with self.lock:
+                    if len(self.errors) < 30:
+                        self.errors.append(str(error))
+            self.done.wait(.04)
+
+    def snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self.samples)
+
+    def stop(self):
+        self.done.set()
+        self.thread.join(timeout=1.)
+
+
+def geometry_observation(provider, records, identity=None, head_samples=()):
+    """Reuse production geometry without inventing a sound or caller context.
+
+    Production fusion intentionally computes candidates before refusing a new
+    caller lock. Only those candidates are inspected; no lock is manufactured.
+    The last captured robot time is the evaluation clock, never the PC clock.
+    """
+    now = records[-1]["collected_mono"]
+    latest = records[-1].get("vision", {}).get("result", {})
+    people = [p for p in latest.get("tracks", []) if p.get("label") == "person"]
+    if (len(people) != 1 or people[0].get("track_state") != "confirmed"
+            or people[0].get("missed_frames", 0) != 0):
+        return {"geometry_available":False, "reason":"unique_confirmed_person_required"}, identity
+    seen = {"track_id":people[0].get("track_id"), "tracking_epoch":latest.get("tracking_epoch")}
+    if seen["track_id"] is None or not seen["tracking_epoch"] or people[0].get("tracking_epoch") != seen["tracking_epoch"]:
+        return {"geometry_available":False, "reason":"person_identity_unavailable"}, identity
+    if identity is not None and identity != seen:
+        return {"geometry_available":False, "reason":"observed_person_changed"}, identity
+    identity = seen
+    result = {"geometry_available":False, "reason":"geometry_unavailable", "observed_identity":identity}
+    failures = []
+    fusion_records = records + [{"collected_mono":h["received_mono"],"sensors":{"head":h}}
+        for h in head_samples if _finite(h.get("received_mono")) and h["received_mono"] <= now+.001]
+    fusion_records.sort(key=lambda r:r["collected_mono"])
+    # A newer pose sample may cover an earlier frame's receipt uncertainty.
+    # Use only records already captured by this evaluation time.
+    for record in reversed(records):
+        frame = (record.get("vision") or {}).get("result") or {}
+        tracks = [p for p in frame.get("tracks", []) if p.get("label") == "person"]
+        if (frame.get("tracking_epoch") != identity["tracking_epoch"] or len(tracks) != 1
+                or tracks[0].get("track_id") != identity["track_id"]):
+            continue
+        fused = provider._resolve_record(record, fusion_records, sound=None, now=now,
+            development=True, association_mode="post_vendor_head_aim")
+        result["expected_call_gate"] = "current_utterance_sound_unavailable"
+        if fused.get("reason") != "current_utterance_sound_unavailable":
+            failures.append(fused.get("reason") or "geometry_unavailable")
+            continue
+        candidates = fused.get("candidates") or []
+        if len(candidates) != 1 or not candidates[0].get("range_available"):
+            failures.append((candidates[0].get("reason") if len(candidates)==1 else "ambiguous_geometry") or "range_unavailable")
+            continue
+        candidate = candidates[0]
+        vision, scan, _, transforms = provider._inputs(record, records, development=True)
+        point = candidate["point"]
+        target = {"track_id":identity["track_id"], "tracking_epoch":identity["tracking_epoch"],
+            "position_base_m":{"x":point[0], "y":point[1]}, "distance_m":candidate["distance_m"],
+            "bearing_deg":math.degrees(math.atan2(point[1], point[0])), "frame":transforms["base_frame"],
+            "observation_mono":min(vision["result"]["source_capture_mono"], scan["stamp_mono"]),
+            "uncertainty_m":candidate["uncertainty_m"]}
+        if point[0] <= 0:
+            return {**result,"reason":"person_outside_front_hemisphere"}, identity
+        matches, evidence = provider._native_match(record, target, vision, transforms, now, development=True)
+        # Preserve the runtime check against the newest native observation too;
+        # an older matching polar must not hide a subsequent mismatch or loss.
+        latest_matches, latest_evidence = provider._native_match(records[-1], target, vision, transforms, now, development=True)
+        result.update(geometry_available=True, reason=None if matches and latest_matches else
+            (latest_evidence.get("reason") if not latest_matches else evidence.get("reason")),
+            candidate=target, head_pose=fused.get("head_pose_evidence"),
+            geometric_native_match=bool(matches and latest_matches), native_evidence=evidence,
+            latest_native_evidence=latest_evidence)
+        return result, identity
+    result["reason"] = failures[0] if failures else "geometry_unavailable"
+    result["blocking_reasons"] = sorted(set(failures))
+    return result, identity
+
+
+def production_audit(base_url, profile, config, *, execute=False, seconds=6,
+                     request=None, clock=time.monotonic, sleep=time.sleep, head_monitor_factory=HeadMonitor):
+    """Bounded metadata-only diagnostic; the only writes own a polar producer."""
+    report = {"schema":"m1-person-geometry-diagnostic/v1", "scope":"person_geometry_only", "metadata_only":True,
+        "created_at":datetime.now(timezone.utc).isoformat(), "executed":execute,
+        "caller_binding_verified":False, "motion_ready":False, "movement_requested":False,
+        "identity_verified":False, "target_lock_verified":False,
+        "head_actions_sent":0, "base_actions_sent":0, "audio_recorded":False, "images_recorded":False,
+        "sample_seconds":max(.5,min(15.,float(seconds))), "samples":[], "observations":[],
+        "cleanup_confirmed":True, "passed":False,
+        "note":"Checks person geometry and polar agreement only; no utterance, sound direction or caller lock is created."}
+    if not execute:
+        return report
+    request = request or (lambda path,payload=None,timeout=3:_api(base_url,path,payload,timeout))
+    provider = ApproachPerception(None,None,None,None,config={**config,"profile":profile})
+    report.update(profile_id=profile.get("profile_id"), profile_fingerprint=provider.profile_fingerprint)
+    token = monitor = None
+    identity = None
+    try:
+        before, head = request("/api/approach/preflight"), request("/api/audio/head-tracking")
+        report["robot_before"] = _idle(before,head)
+        if before.get("perception",{}).get("profile_id") != profile.get("profile_id"):
+            raise ValueError("runtime_profile_id_does_not_match_local_profile")
+        monitor = head_monitor_factory(request)
+        monitor.start()
+        prepared = request("/api/approach/calibration/preparation",{"enabled":True})
+        report["preparation"] = copy.deepcopy(prepared.get("preparation"))
+        prep = prepared.get("preparation") or {}
+        if prepared.get("preparation_owned"):
+            token = prepared.get("preparation_id")
+            report["cleanup_confirmed"] = False
+            if not token:
+                raise ValueError("owned_preparation_token_missing")
+        if prep.get("ready") is not True or prep.get("pending"):
+            raise ValueError("polar_preparation_not_ready")
+        deadline = clock()+report["sample_seconds"]
+        while clock() < deadline:
+            remaining = deadline-clock()
+            preflight = request("/api/approach/preflight", timeout=max(.05,min(3.,remaining)))
+            head = request("/api/audio/head-tracking", timeout=max(.05,min(3.,deadline-clock())))
+            _idle(preflight,head,token)
+            if clock() >= deadline:
+                break
+            sample = request("/api/approach/calibration/sample", timeout=max(.05,min(3.,deadline-clock())))
+            stamp = sample.get("server_mono")
+            if not _finite(stamp) or (report["samples"] and stamp <= report["samples"][-1]["collected_mono"]):
+                raise ValueError("robot_sample_clock_invalid_or_restarted")
+            record = {"collected_mono":stamp,
+                "vision":provider._metadata_only("vision",sample.get("vision") or {}),
+                "sensors":provider._metadata_only("sensors",sample.get("sensors") or {}),
+                "native":provider._metadata_only("native",sample.get("native_target") or {})}
+            report["samples"].append(record)
+            recent = [r for r in report["samples"] if stamp-r["collected_mono"] <= 2]
+            observation, identity = geometry_observation(provider,recent,identity,monitor.snapshot())
+            report["observations"].append({"evaluated_robot_mono":stamp,**observation})
+            if observation.get("reason") == "observed_person_changed":
+                raise ValueError("observed_person_changed")
+            sleep(max(0.,min(.1,deadline-clock())))
+    except Exception as error:
+        report["error"] = str(error)
+    finally:
+        if monitor:
+            monitor.stop()
+            report["head_samples"] = monitor.snapshot()
+            report["head_sampling_errors"] = monitor.errors
+        if token:
+            try:
+                released = request("/api/approach/calibration/preparation",{"enabled":False,"preparation_id":token})
+                report["cleanup_confirmed"] = (released.get("preparation_id") != token or
+                    not released.get("preparation_owned") and not (released.get("preparation") or {}).get("pending"))
+            except Exception as error:
+                report["cleanup_error"] = str(error)
+        try:
+            after, head = request("/api/approach/preflight"), request("/api/audio/head-tracking")
+            report["robot_after"] = _idle(after,head)
+        except Exception as error:
+            report["final_state_error"] = str(error)
+    good = [v for v in report["observations"] if v.get("geometry_available") and v.get("geometric_native_match")]
+    report["matching_observations"] = len(good)
+    report["passed"] = bool(good and report["observations"][-1].get("geometric_native_match")
+        and report["cleanup_confirmed"] and not any(report.get(k) for k in ("error","cleanup_error","final_state_error")))
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
-    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--profile", type=Path)
+    parser.add_argument("--production-geometry", action="store_true", help="Use production geometry with no caller context; default is plan only")
+    parser.add_argument("--execute", action="store_true", help="Collect bounded metadata in production-geometry mode")
+    parser.add_argument("--seconds", type=float, default=6)
+    parser.add_argument("--config", type=Path, default=ROOT/"dashboard/config/dashboard.json")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--count", type=int, default=12)
     parser.add_argument("--interval-seconds", type=float, default=0.25)
     args = parser.parse_args(argv)
     try:
-        result = audit(args.base_url, _load(args.profile), max(1, args.count), max(0, args.interval_seconds))
+        if args.production_geometry:
+            profile_path = args.profile or ROOT/"dashboard/data/approach-calibration.json"
+            result = production_audit(args.base_url,
+                _load(profile_path),
+                _load(args.config)["person_approach"], execute=args.execute, seconds=args.seconds)
+            result["input_files"] = {name:{"path":str(path.resolve()),"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+                for name,path in (("profile",profile_path),("config",args.config))}
+        else:
+            if args.profile is None:
+                parser.error("--profile is required for the legacy horizontal component audit")
+            result = audit(args.base_url, _load(args.profile), max(1, args.count), max(0, args.interval_seconds))
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True,
                                           allow_nan=False) + "\n", encoding="utf-8")
@@ -170,6 +407,9 @@ def main(argv=None):
         print(f"audit failed: {error}", file=sys.stderr)
         return 2
     print(f"audit written to {args.output.resolve()}")
+    if args.production_geometry:
+        print(json.dumps({k:result.get(k) for k in ("executed","passed","matching_observations","cleanup_confirmed","error","cleanup_error","final_state_error")},ensure_ascii=False))
+        return 1 if args.execute and not result["passed"] else 0
     print("decision=" + result["decision"])
     print("checks=" + json.dumps(result["checks"], ensure_ascii=False, sort_keys=True))
     return 0
