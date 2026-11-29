@@ -16,10 +16,11 @@ export function isExplicitApproachIntent(text) {
 }
 
 export class ApproachIntentBridge {
-  constructor({ tools, delayMs = 250, setTimer = setTimeout, clearTimer = clearTimeout,
+  constructor({ tools, delayMs = 250, toolFallbackDelayMs = 3_000,
+    setTimer = setTimeout, clearTimer = clearTimeout,
     onResult = () => {} } = {}) {
     if (!tools?.approachCallerForTurn) throw new TypeError('approach tools are required')
-    Object.assign(this, { tools, delayMs, setTimer, clearTimer, onResult })
+    Object.assign(this, { tools, delayMs, toolFallbackDelayMs, setTimer, clearTimer, onResult })
     this.pending = new Map()
     this.handled = new Set()
   }
@@ -28,15 +29,33 @@ export class ApproachIntentBridge {
     if (metadata.replayed) return
     const turnId = String(event.turnId || event.turn_id || '')
     if (!turnId) return
+    const toolName = String(event.name || '').replace(/^client\.tool\./u, '')
     if (event.type === 'tool.call' && event.status === 'received'
-      && APPROACH_TOOL_NAMES.has(String(event.name || '').replace(/^client\.tool\./u, ''))) {
-      this.#cancel(turnId)
-      this.handled.add(turnId)
+      && APPROACH_TOOL_NAMES.has(toolName)) {
+      if (toolName !== 'm1_approach_caller') {
+        this.#cancel(turnId)
+        this.handled.add(turnId)
+        return
+      }
+      // The model can issue the tool call before the final transcript and
+      // speaker segment have reached the local turn store.  Keep a delayed,
+      // idempotent retry instead of treating receipt of the call as proof that
+      // the caller-bound Dashboard request actually started.
+      this.#schedule(turnId, this.toolFallbackDelayMs, { replace: true })
       return
     }
     if (event.type !== 'transcript.final' || event.role !== 'user'
       || !isExplicitApproachIntent(event.content) || this.handled.has(turnId)
       || this.pending.has(turnId)) return
+    this.#schedule(turnId, this.delayMs)
+  }
+
+  #schedule(turnId, delayMs, { replace = false } = {}) {
+    if (this.handled.has(turnId)) return
+    if (this.pending.has(turnId)) {
+      if (!replace) return
+      this.#cancel(turnId)
+    }
     const timer = this.setTimer(() => {
       this.pending.delete(turnId)
       if (this.handled.has(turnId)) return
@@ -48,7 +67,7 @@ export class ApproachIntentBridge {
         result => this.onResult({ turnId, result }),
         error => this.onResult({ turnId, error }),
       )
-    }, this.delayMs)
+    }, delayMs)
     timer?.unref?.()
     this.pending.set(turnId, timer)
     while (this.handled.size > 64) this.handled.delete(this.handled.values().next().value)

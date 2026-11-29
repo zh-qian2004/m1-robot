@@ -150,8 +150,64 @@ test('deterministic intent starts the same caller-bound vendor path', async () =
   tools.observeGatewayEvent({ type: 'tool.call', name: 'm1_approach_caller', callId: 'late-call',
     turnId: 'turn-deterministic', status: 'received', arguments: args })
   await tools.handle({ name: 'm1_approach_caller', arguments: args })
-  assert.equal(dashboard.calls[1].approach.client_request_id,
-    dashboard.calls[0].approach.client_request_id)
+  assert.equal(dashboard.calls.length, 1)
+})
+
+test('overlapping model and deterministic caller paths share one Dashboard request', async () => {
+  const dashboard = dashboardFixture()
+  let release
+  dashboard.approachPerson = payload => new Promise(resolve => {
+    dashboard.calls.push({ approach: payload })
+    release = () => resolve({
+      operation_id: 'approach-operation-shared', state: 'approaching',
+      accepted: true, started: true, completion_confirmed: false,
+    })
+  })
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+  const args = { reason: 'model selected approach' }
+  bindCallerTool(tools, args)
+
+  const model = tools.handle({ name: 'm1_approach_caller', arguments: args })
+  const deterministic = tools.approachCallerForTurn({
+    turnId: 'turn-1', reason: 'deterministic retry',
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(dashboard.calls.length, 1)
+  release()
+
+  const [modelResult, deterministicResult] = await Promise.all([model, deterministic])
+  assert.equal(modelResult.output.status, 'moving')
+  assert.equal(deterministicResult.status, 'moving')
+  assert.equal(dashboard.calls.length, 1)
+})
+
+test('deterministic retry recovers after the model call races caller evidence', async () => {
+  const dashboard = dashboardFixture()
+  let bindingCalls = 0
+  const speakers = speakerFixture()
+  const ready = speakers.approachUtterance
+  speakers.approachUtterance = async value => {
+    bindingCalls += 1
+    return bindingCalls === 1
+      ? { status: 'needs_target', reason: 'speaker_segment_not_ready' }
+      : ready(value)
+  }
+  const tools = new M1RobotTools({ dashboard, speakers })
+  await tools.initialize()
+  const args = { reason: 'model selected approach before evidence was ready' }
+  bindCallerTool(tools, args)
+
+  const first = await tools.handle({ name: 'm1_approach_caller', arguments: args })
+  assert.equal(first.output.status, 'not_found')
+  assert.equal(first.output.reason, 'current_call_unavailable')
+  assert.equal(dashboard.calls.length, 0)
+
+  const retried = await tools.approachCallerForTurn({
+    turnId: 'turn-1', reason: 'deterministic retry after evidence arrived',
+  })
+  assert.equal(retried.status, 'moving')
+  assert.equal(dashboard.calls.length, 1)
 })
 
 test('approach-caller without an exact current tool-call binding never falls back to moving', async () => {

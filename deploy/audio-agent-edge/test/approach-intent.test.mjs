@@ -37,7 +37,52 @@ test('a final explicit transcript starts the bound caller approach without model
   assert.equal(completed.result.status, 'moving')
 })
 
-test('a model approach tool call cancels the deterministic fallback', async () => {
+test('a model approach tool call keeps one delayed deterministic retry', async () => {
+  const scheduled = new Map()
+  let nextTimer = 0
+  const cancelled = []
+  const calls = []
+  const bridge = new ApproachIntentBridge({
+    tools: { approachCallerForTurn: async value => calls.push(value) },
+    setTimer: (callback, delay) => {
+      const id = ++nextTimer
+      scheduled.set(id, { callback, delay })
+      return id
+    },
+    clearTimer: id => { cancelled.push(id); scheduled.delete(id) },
+  })
+  bridge.observe({ type: 'transcript.final', role: 'user', turnId: 'turn-3', content: '靠近我' })
+  bridge.observe({ type: 'tool.call', status: 'received', name: 'm1_approach_caller', turnId: 'turn-3' })
+  assert.deepEqual(cancelled, [1])
+  assert.equal(scheduled.get(2).delay, 3_000)
+  scheduled.get(2).callback()
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.deepEqual(calls, [{
+    turnId: 'turn-3', reason: 'explicit voice request to approach the current caller',
+  }])
+})
+
+test('a tool call received before the final transcript retains the delayed retry', async () => {
+  let scheduled
+  const calls = []
+  const bridge = new ApproachIntentBridge({
+    tools: { approachCallerForTurn: async value => calls.push(value) },
+    setTimer: (callback, delay) => { scheduled = { callback, delay }; return 1 },
+    clearTimer: () => {},
+  })
+
+  bridge.observe({ type: 'tool.call', status: 'received', name: 'm1_approach_caller', turnId: 'turn-4' })
+  bridge.observe({ type: 'transcript.final', role: 'user', turnId: 'turn-4', content: '靠近我' })
+  assert.equal(scheduled.delay, 3_000)
+  scheduled.callback()
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].turnId, 'turn-4')
+})
+
+test('the separate associated-person tool still cancels caller fallback', async () => {
   let scheduled
   let cancelled = false
   const calls = []
@@ -46,8 +91,9 @@ test('a model approach tool call cancels the deterministic fallback', async () =
     setTimer: callback => { scheduled = callback; return 1 },
     clearTimer: () => { cancelled = true },
   })
-  bridge.observe({ type: 'transcript.final', role: 'user', turnId: 'turn-3', content: '靠近我' })
-  bridge.observe({ type: 'tool.call', status: 'received', name: 'm1_approach_caller', turnId: 'turn-3' })
+
+  bridge.observe({ type: 'transcript.final', role: 'user', turnId: 'turn-5', content: '靠近我' })
+  bridge.observe({ type: 'tool.call', status: 'received', name: 'm1_approach_person', turnId: 'turn-5' })
   scheduled()
   await new Promise(resolve => setImmediate(resolve))
 

@@ -437,6 +437,10 @@ export class M1RobotTools {
     this.textDisplay = textDisplay
     this.approachContext = new ApproachToolContext()
     this.approachLifecycle = approachLifecycle || new ApproachLifecycle({ dashboard, publishEvent: publishApproachEvent })
+    // Model-selected and deterministic caller intents can overlap.  Keep one
+    // promise per caller turn so their shared idempotency key also covers the
+    // pre-operation HeadOnly search performed by Dashboard.
+    this.callerApproaches = new Map()
     this.maxMoveMs = maxMoveMs
     this.delay = delay
     this.commands = []
@@ -672,6 +676,9 @@ export class M1RobotTools {
       else if (name === 'm1_set_volume') output = await this.#setVolume(args)
       else if (name === 'm1_show_text' && this.textDisplay) output = await this.textDisplay.show(args)
       else return { status: 'unsupported', error: { code: 'unknown_m1_tool', message: `Unknown M1 tool: ${name}` } }
+      if (name === 'm1_approach_caller') console.info(
+        `[m1] approach_tool ${output?.status || 'unknown'} reason=${output?.reason || 'none'} started=${output?.started === true}`,
+      )
       return { status: 'completed', output }
     } catch (error) {
       return {
@@ -777,21 +784,31 @@ export class M1RobotTools {
   }
 
   async #startCallerApproach(binding, requestId, reason) {
-    try {
-      const operation = await this.dashboard.approachPerson({
-        client_request_id: approachRequestId(binding.utterance.session_id, requestId),
-        reason: String(reason || 'voice requested approach to the current caller').slice(0, 200),
-        utterance: binding.utterance,
-      })
-      return summarizeCallerApproach(await this.approachLifecycle.startup(operation))
-    } catch (error) {
-      if (!(error instanceof DashboardError)) throw error
-      return {
-        status: 'not_found', caller_found: false, started: false,
-        completion_confirmed: false, reason: publicApproachReason(error.code),
-        user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
+    const clientRequestId = approachRequestId(binding.utterance.session_id, requestId)
+    const existing = this.callerApproaches.get(clientRequestId)
+    if (existing) return existing
+    const pending = (async () => {
+      try {
+        const operation = await this.dashboard.approachPerson({
+          client_request_id: clientRequestId,
+          reason: String(reason || 'voice requested approach to the current caller').slice(0, 200),
+          utterance: binding.utterance,
+        })
+        return summarizeCallerApproach(await this.approachLifecycle.startup(operation))
+      } catch (error) {
+        if (!(error instanceof DashboardError)) throw error
+        return {
+          status: 'not_found', caller_found: false, started: false,
+          completion_confirmed: false, reason: publicApproachReason(error.code),
+          user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
+        }
       }
+    })()
+    this.callerApproaches.set(clientRequestId, pending)
+    while (this.callerApproaches.size > 64) {
+      this.callerApproaches.delete(this.callerApproaches.keys().next().value)
     }
+    return pending
   }
 
   async #assertLocomotionAllowed(direction) {
