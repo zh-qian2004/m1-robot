@@ -120,6 +120,15 @@ try {
         (New-Object Text.UTF8Encoding($false))
     )
     Invoke-Checked 'D:/js/node.exe' @((Join-Path $bundle 'verify-release.mjs'), $stage)
+    # Exercise the assembled release, including repository overlays, before
+    # contacting the robot or publishing. A ready Gateway or a rejected call
+    # alone cannot prove that the positive approach path is wired correctly.
+    $replayReport = Join-Path $work "$release-approach-replay.json"
+    Invoke-Checked 'D:/js/node.exe' @((Join-Path $base 'test/replay-approach-chain.mjs'),
+        '--source-directory', (Join-Path $stage 'examples/m1-robot'),
+        '--python', (Join-Path $repositoryRoot '.test-venv/Scripts/python.exe'),
+        '--output', $replayReport)
+    Write-Output "Offline approach integration passed: $replayReport"
 
     $activeName = (& ssh @sshOptions $Robot 'cat /userdata/developer/audio-agent/run/active-release 2>/dev/null || echo candidate-20261112').Trim()
     if ($LASTEXITCODE -ne 0 -or $activeName -notmatch '^[A-Za-z0-9._-]+$') {

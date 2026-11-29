@@ -6,11 +6,11 @@
 
 声音方向、讲话事件、视觉人员、2D LiDAR、呼叫者关联和运动控制都是服务于该 Target 的子能力。声音方向只提供粗方向线索，不能单独决定身份、距离或直接驱动运动。
 
-## 当前状态（2026-11-28）
+## 当前状态（2026-11-29）
 
-**有问题：尚未形成独立的端到端成功证据。**
+**有问题：前半球 V2 尚未形成独立的端到端成功证据。**
 
-当前已打通呼叫/音频/视觉/LiDAR 的观测链，生成了显式不可运动的候选标定 profile，并新增只读几何路线审计。实机审计保持 `movement_authorized=false`，在运动轴、车体包络、行程观测、障碍余量、独立停止、目标位置和装车/充电状态未验证前拒绝移动。下一主线是验证这些运动安全门，再做低速短距离停止验收，最后做独立端到端验收。
+正前方固定动作 MVP 已实测成功。当前默认链路为“本轮呼叫绑定 → 厂家 HeadOnly 寻人 → 视觉/LiDAR 与厂家 polar 一致性预锁 → FullPlan → 到达停止”，不再假设用户在正前方。已增加发布包正向集成回放，覆盖真实讲话时间记录、重启遗留状态、头姿时序、目标丢失和停止反馈；硬件反馈为模拟，不能替代实机验收。厂家独立 StopHold 阈值为 1.35 米，仍需与项目 0.8 米目标对齐。当前优先级见 [TODO](TODO.md)。
 
 ## 仓库结构
 
@@ -35,7 +35,13 @@ Set-Location D:\projects\m1-robot
 .\.test-venv\Scripts\python.exe -m pytest dashboard\tests
 ```
 
-2026-11-28 最新完整 Dashboard 回归：`341 passed, 8 skipped, 31 subtests passed`。
+完整软件链离线验证（不会连接机器人或放音）：
+
+```powershell
+node deploy/audio-agent-edge/test/replay-approach-chain.mjs
+```
+
+`sync-edge.ps1` 对实际组装后的发布包强制执行同一回放，失败时禁止部署。
 
 ## 文档入口
 
@@ -43,5 +49,7 @@ Set-Location D:\projects\m1-robot
 - [当前工程 TODO](TODO.md)
 - [现场 TODO](FIELD_TODO.md)
 - [2026-11-28 工作日志](docs/worklogs/2026-11-28/README.md)
+- [2026-11-29 工作日志](docs/worklogs/2026-11-29/README.md)
+- [前半球厂家接近链路](docs/architecture/caller-prelock-v2.md)
 - [几何路线只读审计](docs/architecture/geometric-route-audit.md)
 

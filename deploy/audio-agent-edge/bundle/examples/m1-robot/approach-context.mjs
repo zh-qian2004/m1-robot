@@ -146,6 +146,11 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
     const segmentEnd = finite(segment.endedReceivedAt) ? segment.endedReceivedAt : now
     const possible = turns.filter(item => {
       if (!finite(item.start)) return false
+      // Gateway turns are persisted too. A restart or lost transcript event
+      // can leave an old turn open just like an orphaned speaker segment;
+      // it must not make every later, complete command look ambiguous.
+      // Recent open turns still participate in the overlap check.
+      if (!finite(item.end) && (now < item.start || now - item.start > maxAgeMs)) return false
       const itemEnd = finite(item.end) ? item.end : now
       return Math.min(segmentEnd, itemEnd) > Math.max(segment.startedReceivedAt, item.start)
     })

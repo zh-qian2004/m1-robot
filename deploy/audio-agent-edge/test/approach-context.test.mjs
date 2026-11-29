@@ -78,6 +78,52 @@ test('fails closed when one speaker segment overlaps two Agent turns', () => {
   assert.equal(result.reason, 'ambiguous_utterance_audio')
 })
 
+test('a persisted unfinished Gateway turn does not block a new complete command after restart', () => {
+  const result = resolveApproachUtterance({
+    turns: [
+      { id: 'orphan-turn', start: 1000, end: null, transcript_status: 'pending', text: '' },
+      { id: 'current', start: 20_000, end: 21_000, transcript_status: 'valid', text: '过来' },
+    ],
+    segments: [{ id: 'speaker-current', startedReceivedAt: 19_800, endedReceivedAt: 20_900,
+      audioComplete: true, capture: capture(20) }],
+    sessionId: 'session-1', turnId: 'current', now: 21_500,
+  })
+
+  assert.equal(result.status, 'ready')
+  assert.equal(result.utterance.turn_id, 'current')
+  assert.equal(result.utterance.speaker_turn_id, 'speaker-current')
+})
+
+test('a recent unfinished Gateway turn still prevents an ambiguous command binding', () => {
+  const result = resolveApproachUtterance({
+    turns: [
+      { id: 'pending-turn', start: 19_000, end: null, transcript_status: 'pending', text: '' },
+      { id: 'current', start: 20_000, end: 21_000, transcript_status: 'valid', text: '过来' },
+    ],
+    segments: [{ id: 'speaker-current', startedReceivedAt: 19_800, endedReceivedAt: 20_900,
+      audioComplete: true, capture: capture(20) }],
+    sessionId: 'session-1', turnId: 'current', now: 21_500,
+  })
+
+  assert.equal(result.status, 'needs_target')
+  assert.equal(result.reason, 'ambiguous_utterance_audio')
+})
+
+test('an older completed Gateway turn that really overlaps the command remains ambiguous', () => {
+  const result = resolveApproachUtterance({
+    turns: [
+      { id: 'long-turn', start: 1000, end: 20_500, transcript_status: 'valid', text: 'earlier speech' },
+      { id: 'current', start: 20_000, end: 21_000, transcript_status: 'valid', text: '过来' },
+    ],
+    segments: [{ id: 'speaker-current', startedReceivedAt: 19_800, endedReceivedAt: 20_900,
+      audioComplete: true, capture: capture(20) }],
+    sessionId: 'session-1', turnId: 'current', now: 21_500,
+  })
+
+  assert.equal(result.status, 'needs_target')
+  assert.equal(result.reason, 'ambiguous_utterance_audio')
+})
+
 test('merges adjacent speaker segments that uniquely overlap one command turn', () => {
   const result = resolveApproachUtterance({
     turns: [{ id: 'current', start: 1500, end: 3100, transcript_status: 'valid', text: '到我这边来' }],

@@ -533,8 +533,8 @@ export class M1RobotTools {
     if (this.speakers) {
       if (!includeBackgroundTools && process.env.M1_ENABLE_ASSOCIATED_APPROACH === '1') definitions.push(tool('m1_approach_person', '后续增强用的多传感器闭环靠近工具；仅在明确启用 M1_ENABLE_ASSOCIATED_APPROACH 时可用。当前实验室 MVP 使用 m1_approach_caller。', {
         type: 'object', properties: {
-          stop_distance_m: { type: 'number', minimum: 1.2, maximum: 2, default: 1.2,
-            description: '外层目标停止距离，范围 1.2 到 2.0 米；厂商约 1.35 米进入停留，实际到达以测距及停稳为准。' },
+          stop_distance_m: { type: 'number', minimum: 1.2, maximum: 2,
+            description: '可选的外层停止距离，范围 1.2 到 2.0 米；省略时使用 Dashboard 配置。该参数不修改厂家停止阈值，实际到达以测距及停稳为准。' },
           reason: { type: 'string', maxLength: 200 },
         }, additionalProperties: false,
       }, 'auto', 1))
@@ -704,8 +704,8 @@ export class M1RobotTools {
     if (!context || !this.speakers?.approachUtterance) return {
       status: 'needs_target', reason: 'trusted_voice_turn_unavailable', started: false, completion_confirmed: false,
     }
-    const distance = args.stop_distance_m ?? 1.2
-    if (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 1.2 || distance > 2) {
+    const distance = args.stop_distance_m
+    if (distance !== undefined && (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 1.2 || distance > 2)) {
       throw new DashboardError('invalid_stop_distance', '停止距离需在 1.2 到 2.0 米之间；实际到达以测距及停稳为准。')
     }
     const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
@@ -716,7 +716,7 @@ export class M1RobotTools {
     const operation = await this.dashboard.approachPerson({
       client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
       reason: String(args.reason || 'voice requested approach to the current speaker').slice(0, 200),
-      stop_distance_m: distance, utterance: binding.utterance,
+      ...(distance === undefined ? {} : { stop_distance_m: distance }), utterance: binding.utterance,
     })
     return this.approachLifecycle.startup(operation)
   }
@@ -766,7 +766,6 @@ export class M1RobotTools {
       const operation = await this.dashboard.approachPerson({
         client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
         reason: String(args.reason || 'voice requested approach to the current caller').slice(0, 200),
-        stop_distance_m: 1.2,
         utterance: binding.utterance,
       })
       return summarizeCallerApproach(await this.approachLifecycle.startup(operation))

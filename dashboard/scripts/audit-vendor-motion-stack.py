@@ -137,6 +137,8 @@ def main():
         navigation_action = ActionClient(node, StartToNavigation, "/start_to_navigation")
         keywords = (
             "follow",
+            "stop_hold",
+            "head_buffer",
             "target",
             "track",
             "navigation",

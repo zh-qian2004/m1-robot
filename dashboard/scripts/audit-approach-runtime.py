@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FILES = {
     "audio_main": ("audio_service/src/main.py", "/userdata/audio_service/src/main.py"),
     "localization_main": ("audio_service/src/localization_main.py", "/userdata/audio_service/src/localization_main.py"),
+    "localization_service": ("audio_service/src/localization/service.py", "/userdata/audio_service/src/localization/service.py"),
     "localization_dsp": ("audio_service/src/localization/dsp.py", "/userdata/audio_service/src/localization/dsp.py"),
     "recent_observation": ("audio_service/src/localization/recent_observation.py", "/userdata/audio_service/src/localization/recent_observation.py"),
     "localization_config": ("audio_service/config/localization.json", "/userdata/audio_service/config/localization.json"),

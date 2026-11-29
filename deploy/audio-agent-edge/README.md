@@ -154,6 +154,22 @@ Agent turn、属于同一音频实例和时序源，且相邻间隔不超过 500
 
 ## 云端源码与端侧版本同步
 
+2026-11-29 增加发布前正向集成闸门：`sync-edge.ps1` 对实际组装 stage 检查 Gateway 讲话观察、
+断线清理、lifecycle 接线与 native wake 配置，并运行 `test/replay-approach-chain.mjs`。
+回放使用仓库 `.test-venv` 的 Python，报告保留在 `.sync-work/<release>-approach-replay.json`；
+失败时不连接部署步骤。它验证真实软件链，但传感器与厂家执行反馈为模拟，不代表物理成功。
+默认检查模式也执行回放；单独运行回放脚本时可通过 `--python` 指定已有 Python 环境。
+
+直接运行：
+
+```powershell
+node deploy/audio-agent-edge/test/replay-approach-chain.mjs
+```
+
+未闭合 speaker 段及 Gateway turn 超过 10 秒关联窗口后不再污染新呼叫。靠近工具默认停止距离
+由 Dashboard `person_approach.stop_distance_m` 配置；厂家 1.35 米 StopHold 与项目 0.8 米目标
+尚未对齐，`arrival_contract` 只在内部诊断中列出差异，不向实时模型播报。
+
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
 从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和
 端侧专用配置，并在打包时应用本仓库版本化的 M1 主入口生命周期补丁，随后覆盖 `robot-tools.mjs`、

@@ -1,0 +1,117 @@
+"""Cross-module checks: real routes/fusion/controller with simulated hardware."""
+import unittest
+
+from approach_replay_bridge import ReplayBridge
+
+
+class ApproachReplayBridgeTest(unittest.TestCase):
+    def run_scenario(self, scenario, **kwargs):
+        bridge = ReplayBridge(scenario=scenario, **kwargs)
+        self.addCleanup(bridge.close)
+        utterance = {
+            "session_id": "integration-session", "turn_id": "integration-turn",
+            "start_captured_mono": 99., "end_captured_mono": 100.,
+            "discontinuity": False, "timing_source": "ros_arrival_rechunked",
+            "audio_rechunk_uncertainty_ms": 20.,
+        }
+        status, result = bridge.request("POST", "/api/approach/start", {
+            "utterance": utterance, "client_request_id": "integration-call",
+            "reason": "offline replay, simulated hardware",
+        })
+        self.assertEqual(status, 202, result)
+        self.assertFalse(result["started"])
+        for _ in range(160):
+            status, result = bridge.request("GET", "/api/approach/status")
+            self.assertEqual(status, 200, result)
+            if not result.get("active"):
+                break
+        self.assertFalse(result.get("active"), result)
+        return bridge, result
+
+    def test_positive_software_chain_uses_real_fusion_and_confirms_both_stops(self):
+        for bearing in (25., 0., -25.):
+            with self.subTest(bearing=bearing):
+                bridge, result = self.run_scenario("arrival", bearing_deg=bearing)
+                self.assertEqual(result["state"], "arrived", result)
+                self.assertTrue(result["completion_confirmed"])
+                self.assertTrue(result["physical_stop_confirmed"])
+                self.assertTrue(result["native_stop_confirmed"])
+                self.assertAlmostEqual(result["target"]["bearing_deg"], bearing, delta=.5)
+                self.assertTrue(result["native_target_evidence"]["verified"])
+                self.assertTrue(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+                self.assertTrue(any(x["action"] == "MOTION_STOP" for x in bridge.motion.calls))
+                report = bridge.report()
+                self.assertTrue(report["hardware_simulated"])
+                self.assertFalse(report["physical_success_evidence"])
+
+    def test_head_not_found_does_not_start_fullplan(self):
+        bridge, result = self.run_scenario("head_not_found")
+        self.assertEqual(result["state"], "blocked", result)
+        self.assertEqual(result["reason"], "utterance_sound_measurements_insufficient")
+        self.assertFalse(result["head_search"]["person_observed"])
+        self.assertEqual(result["head_search"]["feedback"], 6)
+        self.assertTrue(result["call_event_id"].startswith("call-"))
+        self.assertFalse(result["completion_confirmed"])
+        self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_target_loss_after_start_stops_without_claiming_arrival(self):
+        bridge, result = self.run_scenario("target_lost")
+        self.assertEqual(result["state"], "failed", result)
+        self.assertTrue(result["started"])
+        self.assertFalse(result["completion_confirmed"])
+        self.assertTrue(result["physical_stop_confirmed"])
+        self.assertTrue(result["native_stop_confirmed"])
+        self.assertTrue(any(x["action"] == "MOTION_STOP" for x in bridge.motion.calls))
+
+    def test_latest_head_feedback_can_cover_previous_frame_receipt_uncertainty(self):
+        # All three receipt timestamps equal the poll timestamp. The next
+        # already-received head sample must cover the previous frame's +80ms
+        # uncertainty, without fabricating future feedback or changing clocks.
+        bridge, result = self.run_scenario("zero_latency_receipts")
+        self.assertEqual(result["state"], "arrived", result)
+        self.assertTrue(result["completion_confirmed"])
+        self.assertTrue(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_delayed_head_window_selection_never_masks_latest_target_loss(self):
+        bridge, result = self.run_scenario("zero_latency_target_lost")
+        self.assertEqual(result["state"], "failed", result)
+        self.assertTrue(result["started"])
+        self.assertFalse(result["completion_confirmed"])
+        self.assertTrue(result["physical_stop_confirmed"])
+        self.assertTrue(result["native_stop_confirmed"])
+        # Once loss is present, no subsequent frame may continue approaching.
+        started = next(i for i, row in enumerate(bridge.trace) if row["state"] == "approaching")
+        self.assertEqual(bridge.trace[started+1]["state"], "stopping")
+
+    def test_unrelated_routes_cannot_reach_real_services(self):
+        bridge = ReplayBridge()
+        self.addCleanup(bridge.close)
+        status, result = bridge.request("POST", "/api/audio/speak", {"text": "must never play"})
+        self.assertEqual(status, 403)
+
+    def test_deferred_head_coverage_does_not_hide_new_native_target_mismatch(self):
+        bridge = ReplayBridge(scenario="zero_latency_receipts")
+        self.addCleanup(bridge.close)
+        status, result = bridge.request("POST", "/api/approach/start", {
+            "utterance": {"session_id": "integration", "turn_id": "native-mismatch",
+                "start_captured_mono": 99., "end_captured_mono": 100.,
+                "discontinuity": False, "timing_source": "ros_arrival_rechunked",
+                "audio_rechunk_uncertainty_ms": 20.}})
+        self.assertEqual(status, 202)
+        for _ in range(20):
+            _, result = bridge.request("GET", "/api/approach/status")
+            if result["started"]:
+                break
+        self.assertEqual(result["state"], "approaching", result)
+        original = bridge.sources.frame
+        def mismatched_frame():
+            original()
+            bridge.sources.native["raw"]["angle"] += 60
+        bridge.sources.frame = mismatched_frame
+        _, result = bridge.request("GET", "/api/approach/status")
+        self.assertEqual(result["state"], "stopping", result)
+        self.assertFalse(result["completion_confirmed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

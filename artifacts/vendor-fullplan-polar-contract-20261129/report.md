@@ -17,7 +17,9 @@
 - 实机安装的
   `/app/joyin/bin/audio_track/install/audio_track/share/audio_track/config/planner_params.yaml`
   表明 FullPlan 使用局部规划、Pure Pursuit、障碍检查、目标丢失确认和距离保持；配置速度上界
-  `0.30 m/s`、跟随距离 `0.8 m`。这些是厂家配置值，不是仓库独立测得的物理上界。
+  `0.30 m/s`、跟随点距离 `0.8 m`。复核原始配置发现独立 StopHold 阈值为 `1.35 m`，
+  且人员图像边缘阈值 `70 px` 可提前停止；0.8 米不能当作实际停止承诺。这些是厂家配置值，
+  不是仓库独立测得的物理上界。
 - 实机厂家二进制字符串与运行关系确认 FullPlan 消费 `/audio_track/polar_target`，字段日志以
   `dist=...m angle=...deg` 输出。已有单人保存帧中，画面左侧人物对应厂家正角，支持开发阶段
   使用“左正右负、角度 degree、距离 metre”的映射；该单样本不能升级为产品级标定。
@@ -49,6 +51,7 @@
 
 - 厂家 polar 在转头后的前左、正前、前右三点都与 `base_link` 几何目标同号、同距；
 - FullPlan 在三方向都能维持同一人物、形成合理路径并停到目标距离带；
-- Agent 的 `m1_approach_caller` 仍停在无底盘预锁入口，尚未切换到运动 start/status/cancel。
+- Agent 的 `m1_approach_caller` 已接通运动 start/status/cancel；完整软件链模拟通过，实机 FullPlan
+  接近与停止仍无成功证据。
 
 上述三项完成前，项目状态仍为“有问题”，也不应切换到 Navigation 或自研底盘控制。

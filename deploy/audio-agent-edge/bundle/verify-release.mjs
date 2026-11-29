@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const root = process.argv[2] || process.cwd()
 const manifest = JSON.parse(await readFile(join(root, 'release-manifest.json'), 'utf8'))
@@ -18,25 +19,69 @@ for (const file of manifest.files) {
 }
 const tree = createHash('sha256').update(lines.join('')).digest('hex')
 if (tree !== manifest.sourceTreeSha256) throw new Error('Release tree mismatch')
-const m1Main = await readFile(join(root, 'examples/m1-robot/main.mjs'), 'utf8')
+const files = new Set(manifest.files.map(file => file.path))
+const readReleaseFile = async path => {
+  if (!files.has(path)) throw new Error(`Required release file is not checksummed: ${path}`)
+  return readFile(join(root, path), 'utf8')
+}
+const m1Main = await readReleaseFile('examples/m1-robot/main.mjs')
 for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH',
-  'robotTools.closeApproachObservation()']) {
+  'robotTools.closeApproachObservation()', 'robotTools.observeGatewayEvent(event, metadata)',
+  'speakers.observeGatewayEvent(event)', 'robotTools.resetActionContext()',
+  'python: config.wakeWordPython', 'enabled: config.wakeWordEnabled']) {
   if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
 }
-const wakeWord = await readFile(join(root, 'examples/m1-robot/wake-word.mjs'), 'utf8')
+const wakeWord = await readReleaseFile('examples/m1-robot/wake-word.mjs')
 if (!wakeWord.includes('retained_command_audio_ms: this.ringBytes / 32')
   || !wakeWord.includes("source === 'local_asr' && Number.isFinite(replayMs)")) {
   throw new Error('M1 local wake keyword suppression is not present in the release')
 }
-const wakeAsr = await readFile(join(root, 'examples/m1-robot/wake_asr.py'), 'utf8')
+const wakeAsr = await readReleaseFile('examples/m1-robot/wake_asr.py')
 if (!wakeAsr.includes('def command_tail_ms(text, audio_ms):')
   || !wakeAsr.includes("'replay_ms': elapsed_ms + 200 + tail_ms if tail_ms else 0")) {
   throw new Error('M1 same-utterance wake command retention is not present in the release')
 }
-const realtimeRuntime = await readFile(join(root, 'server/src/voice/realtime-session-runtime.mjs'), 'utf8')
+const realtimeRuntime = await readReleaseFile('server/src/voice/realtime-session-runtime.mjs')
 if (!realtimeRuntime.includes('first local')
   || !realtimeRuntime.includes('keyword does not pay the cold Realtime connection cost')) {
   throw new Error('M1 sleeping Realtime prewarm is not present in the release')
 }
+
+// Resolve the packaged configuration through the packaged loader and construct
+// its wake controller without starting it. This catches a config rollback that
+// silently selects the wrong runtime; no worker, model download or audio runs.
+const edgeConfig = JSON.parse(await readReleaseFile('examples/m1-robot/m1-robot.config.edge.json'))
+await readReleaseFile('examples/m1-robot/config.mjs')
+await readReleaseFile('examples/m1-robot/native-wake-word.mjs')
+await readReleaseFile('examples/m1-robot/native-wake-word.py')
+const moduleUrl = name => pathToFileURL(join(root, 'examples/m1-robot', name)).href
+const { loadM1Config } = await import(moduleUrl('config.mjs'))
+const config = loadM1Config(edgeConfig.connector?.environment || {})
+if (!config.wakeWordEnabled || !config.wakeWordPython) {
+  throw new Error('Edge release must enable the configured native wake runtime')
+}
+if (config.wakeWordAsrModelRoot) {
+  const providerConfig = await readReleaseFile('examples/m1-robot/wake-asr-onnxruntime.conf')
+  if (!providerConfig.split(/\r?\n/).some(line => line.trim() && !line.trim().startsWith('#'))) {
+    throw new Error('Configured native wake ASR provider file is empty')
+  }
+}
+const packageJson = JSON.parse(await readReleaseFile('package.json'))
+const packageLock = JSON.parse(await readReleaseFile('package-lock.json'))
+const sherpaDependency = packageJson.dependencies?.['sherpa-onnx']
+if (!sherpaDependency || packageLock.packages?.['']?.dependencies?.['sherpa-onnx'] !== sherpaDependency
+  || !packageLock.packages?.['node_modules/sherpa-onnx']?.version) {
+  throw new Error('Wake model support requires sherpa-onnx in both package.json and package-lock.json')
+}
+const { M1WakeWord } = await import(moduleUrl('wake-word.mjs'))
+const { NativeWakeWordRuntime } = await import(moduleUrl('native-wake-word.mjs'))
+const wake = new M1WakeWord({ enabled: config.wakeWordEnabled, python: config.wakeWordPython,
+  asrModelRoot: config.wakeWordAsrModelRoot, modelRoot: config.wakeWordModelRoot,
+  threshold: config.wakeWordThreshold, idleMs: config.wakeWordIdleMs, sendGateway: () => false })
+if (!(wake.runtime instanceof NativeWakeWordRuntime)) {
+  throw new Error('Packaged wake configuration did not select NativeWakeWordRuntime')
+}
 console.log(JSON.stringify({ release: manifest.release, commit: manifest.sourceCommit,
-  dirty: manifest.sourceDirty, files: manifest.files.length, tree }))
+  dirty: manifest.sourceDirty, files: manifest.files.length, tree,
+  wake: { enabled: wake.enabled, runtime: wake.runtime.constructor.name,
+    asrConfigured: Boolean(config.wakeWordAsrModelRoot), workerStarted: false } }))

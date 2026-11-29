@@ -108,6 +108,34 @@ scan 超过 0.8 秒未更新时触发，失败后至少等待 5 秒再试；scan
 
 ## 当前剩余
 
+- 厂家独立 StopHold 距离/人员边缘提前停规则与项目 0.8 米目标的配置对齐；
 - HeadOnly 在前半球边缘找不到人时的有限补扫，以及结束后的中位姿态恢复；
 - 前左、正前、前右三点的头部 yaw 符号、几何位置和厂家 polar 一致性实测；
 - 前左、正前、前右三次 Agent → HeadOnly → FullPlan → 到达停止的端到端实测。
+
+## 发布前集成回放与时序补全（2026-11-29）
+
+`deploy/audio-agent-edge/test/replay-approach-chain.mjs` 使用已保存的两次真实讲话时间记录，执行实际
+Agent 工具、DashboardClient、FastAPI 路由、生产 profile、融合、控制器和 lifecycle。原始视觉框、
+LaserScan、头姿和厂家动作反馈由 `dashboard/tests/approach_replay_bridge.py` 模拟；报告明确声明
+`hardware_simulated=true`、`physical_success_evidence=false`，不验证 KWS/ASR 准确率或实际位移。
+它不连接机器人、不录音、不放音。发布脚本对最终组装 stage 强制执行同一回放；回放失败不部署。
+
+时间回放暴露了此前局部测试遗漏的条件：当视觉/LiDAR receipt 很新，±80 ms 不确定度窗口可能超出
+当前头姿反馈。预锁现以调用时刻评估，允许已经收到的后续头姿覆盖较早的视觉/雷达帧，并保持原有
+新鲜度、头姿稳定和最大时间差。运行中只有头姿窗口暂未覆盖时才择取较早完整帧；最新视觉必须仍是
+同一 epoch/唯一人物，且最新厂家 polar 必须仍与目标一致。最新人物消失或厂家目标变化立即停止。
+预锁的暂态窗口缺口在既有 8 秒期限内静止重试，不生成未来反馈或放宽阈值。
+
+重启遗留的未闭合 speaker 段和 Gateway turn 都按既有 10 秒关联窗口排除；近期 pending turn 与
+真实跨轮重叠仍失败关闭。每个任务内部状态保存稳定 `call_event_id`、本次 `head_search` 和
+`prelock_diagnostics`，避免后来一次寻人覆盖前次失败证据；这些字段不注入普通用户对话。
+
+## 到达距离合同
+
+厂家 `follow_distance_=0.8` 表示跟随点距离；另有 `stop_hold_distance_threshold_=1.35`，且
+`enable_head_buffer_stop_=true / head_buffer_stop_thresh_=70` 可提前触发停住。配置值不是实测
+距离，也不能由外层停止判定覆盖。当前执行距离集中在 `person_approach.stop_distance_m=1.2`，
+保留此前行为及 ±0.2 米判定带；Agent 不再硬编码该默认值。`arrival_contract` 同时列出项目目标
+0.8±0.2 米和厂家的配置差异。当前配置下 `arrived` 仅代表当前执行距离/停稳判定，不能据此把 V2
+的 0.6–1.0 米验收勾选完成。下一步需核对并调整厂家有效停止参数，再进行实际距离验收。

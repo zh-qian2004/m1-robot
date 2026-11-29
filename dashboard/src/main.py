@@ -120,7 +120,8 @@ def _check_base_gate(expected_epoch=None):
 
 class ApproachRequest(BaseModel):
     utterance: dict
-    stop_distance_m: float = Field(default=1.2, ge=1.2, le=2.0)
+    # Omission uses the controller's configured native execution contract.
+    stop_distance_m: float | None = Field(default=None, ge=1.2, le=2.0)
     client_request_id: str | None = Field(default=None, max_length=200)
     reason: str | None = Field(default=None, max_length=200)
 

@@ -851,11 +851,12 @@ class ApproachPerception:
         # Newest successful synchronized observation wins.  Requiring the
         # record to postdate the sound window prevents pre-turn camera frames
         # from being relabelled as a post-aim lock.
+        evaluation_time = self.clock()
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
             association = self._resolve_record(
-                record, records, sound=sound, now=record["collected_mono"],
+                record, records, sound=sound, now=evaluation_time,
                 development=True, association_mode="post_vendor_head_aim")
             if association.get("available"):
                 result.update(
@@ -1181,7 +1182,35 @@ class ApproachPerception:
         records = self._records(recent_seconds=recent_seconds)
         if not records:
             return self._remember(self._unavailable("perception_history_unavailable"))
-        return self._remember(self._resolve_record(
-            records[-1], records, lock_context=lock_context, now=self.clock(),
+        now = self.clock()
+        result = self._resolve_record(records[-1], records, lock_context=lock_context, now=now,
             development=development,
-            association_mode="post_vendor_head_aim" if development else None))
+            association_mode="post_vendor_head_aim" if development else None)
+        if development and result.get("reason") == "head_pose_window_uncovered":
+            # Receipt-time uncertainty may extend beyond the newest head
+            # sample. An older frame can be complete *now*, once later head
+            # feedback has arrived. Do not use this to hide target loss in
+            # the latest frame, a changed epoch, or contradictory head motion.
+            latest = _frame(records[-1].get("vision") or {})
+            people = _people(records[-1].get("vision") or {})
+            if (latest.get("tracking_epoch") == lock_context.get("tracking_epoch")
+                    and len(people) == 1 and people[0].get("track_id") == lock_context.get("track_id")):
+                for record in reversed(records[:-1]):
+                    candidate = self._resolve_record(record, records, lock_context=lock_context,
+                        now=now, development=True, association_mode="post_vendor_head_aim")
+                    if candidate.get("available"):
+                        # The completed older geometry must still match the
+                        # newest factory target; a timing delay is not a lease
+                        # to ignore a fresh target_lost or target switch.
+                        native_ok, evidence = self._native_match(records[-1], candidate["target"],
+                            records[-1].get("vision") or {}, self.profile.get("transforms") or {},
+                            now, development=True)
+                        candidate.update(native_target_lock_verified=native_ok,
+                            native_target_evidence=evidence, reason=None if native_ok else evidence["reason"],
+                            blocking_reasons=[] if native_ok else [evidence["reason"]])
+                        candidate["deferred_head_coverage"] = True
+                        result = candidate
+                        break
+                    if candidate.get("reason") != "head_pose_window_uncovered":
+                        break
+        return self._remember(result)

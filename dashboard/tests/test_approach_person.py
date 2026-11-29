@@ -1,4 +1,5 @@
 import copy
+import json
 import sys
 import threading
 import unittest
@@ -199,6 +200,43 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertEqual(self.motion.calls, [])
         self.assertEqual(self.controller.snapshot()["state"], "idle")
         self.assertEqual(self.start(stop_distance_m=1.2)["state"], "acquiring")
+
+    def test_default_stop_distance_comes_from_controller_config_and_override_is_explicit(self):
+        self.controller.config["stop_distance_m"] = 1.6
+        self.assertEqual(self.controller.snapshot()["arrival_contract"]["configured_stop_distance_m"], 1.6)
+        accepted = self.start()
+        self.assertEqual(accepted["stop_distance_m"], 1.6)
+        self.assertEqual(accepted["arrival_contract"]["configured_range_m"], [1.4, 1.8])
+        self.assertEqual(self.start()["operation_id"], accepted["operation_id"])
+        self.setUp()
+        self.controller.config["stop_distance_m"] = 1.6
+        self.assertEqual(self.start(stop_distance_m=1.4)["stop_distance_m"], 1.4)
+
+    def test_shipped_distance_contract_reports_project_goal_mismatch_without_changing_motion(self):
+        config_path = Path(__file__).resolve().parents[1] / "config" / "dashboard.json"
+        self.controller.config = json.loads(config_path.read_text(encoding="utf-8"))["person_approach"]
+        contract = self.controller.snapshot()["arrival_contract"]
+        self.assertEqual(contract["configured_stop_distance_m"], 1.2)
+        self.assertEqual(contract["target_range_m"], [.6, 1.])
+        self.assertEqual(contract["vendor_stop_hold_distance_m"], 1.35)
+        self.assertFalse(contract["target_contract_compatible"])
+        self.assertEqual(contract["mismatch_reasons"], [
+            "configured_arrival_range_outside_target", "vendor_stop_hold_outside_target",
+            "vendor_head_buffer_may_stop_early"])
+        self.assertEqual(self.session.calls, [])
+        self.assertEqual(self.motion.calls, [])
+
+    def test_native_stop_at_135_does_not_prove_configured_arrival(self):
+        self.controller.config["stop_distance_m"] = 1.6
+        self.running()
+        self.perception.distance = 1.35
+        self.session.feedback = 11
+        self.step()
+        self.confirm_stop()
+        result = self.step(4.1)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["reason"], "arrival_range_unconfirmed")
+        self.assertFalse(result["completion_confirmed"])
 
     def test_front_hemisphere_development_mode_starts_fullplan_only_after_native_prelock(self):
         perception=DevelopmentPerception(self.clock)

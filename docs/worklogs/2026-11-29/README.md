@@ -270,3 +270,34 @@
   备份 `/userdata/developer/dashboard/backups/before-receipt-fusion-20261129T172928/`，新 PID `16601`。
 - V2 仍为“有问题”：修复已发布，下一步需前左复测确认预锁和 FullPlan，不把本次代码回归冒充实机成功。
 
+### 完整软件链回放、发布闸门与运行版本核验（晚间）
+
+- 复用两次已保存的真实讲话时间记录，新增可复用 `replay-approach-chain.mjs` 和 Python JSONL
+  bridge。链路经过实际工具、HTTP 客户端、FastAPI、生产标定/profile、视觉/LiDAR 融合、控制器和
+  lifecycle；只模拟原始传感器输入、HeadOnly/FullPlan 与车辆反馈，不录音、不放音、不启动实机动作。
+- 实际组装包回放 8 项通过：两次真实绑定、注入重启孤儿 turn，以及正向、目标丢失、HeadOnly 未见人、
+  新鲜 receipt 的头姿覆盖延后、覆盖延后后目标丢失。Python 另验证左/中/右模拟几何与最新 polar 变化。
+  这些是软件集成证据，不能证明真人唤醒率、真实规划或物理到达。
+- 修复过期未闭合 Gateway turn 污染新命令的问题。现有真人记录没有这种孤儿 turn，故这是回放发现
+  的潜在缺陷，不追加为最近现场失败的已证实原因。
+- 回放发现视觉/LiDAR receipt 接近当前时刻时，±80 ms 窗口会要求尚未来到的头姿反馈。预锁现在用
+  当前时刻评估，使用已经收到的后续头姿覆盖较早帧；运行中仅对此暂态择取先前完整帧，最新人物、
+  epoch、厂家 polar 仍必须一致。未覆盖窗口进入原有有界静止重试，不放宽时间差与稳定门。
+- 新读取的 18:33 operation `8b7e0edf2f9640b79268d3ca1329421f` 已通过讲话绑定，但 HeadOnly
+  feedback `6`、未看到人（6.46 秒），且短指令无足够自研 DOA，最终 blocked；FullPlan 未启动。
+  控制器现保存每次 `head_search`、`call_event_id` 和 `prelock_diagnostics`，对话仍只接收简短结果。
+- 停止距离改为 Dashboard 单一配置，当前维持 1.2±0.2 米执行带。只读 ROS 参数复核确认厂家
+  `follow_distance_=0.8`、`stop_hold_distance_threshold_=1.35`、`enable_head_buffer_stop_=true`、
+  `head_buffer_stop_thresh_=70`；项目 0.8±0.2 米目标尚未满足，后续需调整厂家有效停止合同。
+- 发布校验增加实际 native wake 配置解析、依赖/配置清单及 Gateway observe/reset 接线；对配置回退、
+  reset 缺失、sherpa 缺失、ASR 配置未入清单四种故障均拒绝。`sync-edge.ps1` 在部署前强制完整回放。
+- Dashboard 全量 `379 passed, 8 skipped, 40 subtests passed`；Agent 定向 `18/18`。发布
+  `edge-20261129-110034-fa27703-a0fc5af7`，Dashboard PID `8616`；重启后麦克风、Gateway、backend、
+  speaker 服务和唤醒 waiting 均恢复。60 秒在线只读检查记录 119 个不同雷达序列，HTTP 无错误，
+  仅通过开发用检查，不激活严格标定 profile。
+- 运行版本审计额外发现 `recent_observation.py` 未部署，缺失原始 analysis window、观测 ID 和时间戳；
+  已确认线上 `localization/service.py` 与本地一致，并仅补发缓存模块。现网 DSP 保留现有版本与算法，
+  不为消除哈希差异切换实验几何 SRP。音频缓存/service 定向测试通过。
+- 已同步根 README、工程/现场 TODO、架构、部署说明与厂家契约报告。当前无新增用户采样 TODO。
+  V2 仍为“有问题”：剩余厂家停止合同、未见人时有限搜索，以及真实左/中/右接近与停止验收。
+

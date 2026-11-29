@@ -1,0 +1,137 @@
+{
+  "schema": "m1-approach-recorded-turns/v1",
+  "cases": [
+    {
+      "id": "voice-1795946848162-4",
+      "provenance": {
+        "kind": "recorded_timing_metadata",
+        "date": "2026-11-29",
+        "source": ".tmp/m1-speaker-turns.json",
+        "limitations": "Persisted timing records; no PCM, KWS/ASR recognition or sensor motion replay."
+      },
+      "sessionId": "debug-20261112-2310",
+      "turnId": "voice-1795946848162-4",
+      "now": 1795946850129,
+      "turns": [
+        {
+          "id": "voice-1795946848162-4",
+          "start": 1795946848168,
+          "end": 1795946849629,
+          "text": "到我这边来。",
+          "transcript_status": "valid",
+          "discard_reason": null
+        }
+      ],
+      "segments": [
+        {
+          "id": "speaker-402b92b04256-1118",
+          "startedReceivedAt": 1795945448700,
+          "capture": {
+            "audio_instance_id": "d9a9247012364bc09ba620e60d41bae7",
+            "audio_start_sequence": 2508922,
+            "audio_end_sequence": 2508936,
+            "sequence_end_inclusive": true,
+            "audio_start_captured_mono": 50245.553009708005,
+            "audio_end_captured_mono": 50245.853009708,
+            "audio_start_time_ms": 1795945448301.231,
+            "audio_end_time_ms": 1795945448601.231,
+            "audio_timing_available": true,
+            "audio_timing_source": "monotonic_sample_clock_anchored_to_ros_arrival",
+            "audio_timing_uncertainty_ms": null,
+            "audio_rechunk_uncertainty_ms": 20,
+            "audio_upstream_latency_verified": false,
+            "audio_discontinuity": false
+          }
+        },
+        {
+          "id": "speaker-402b92b04256-1194",
+          "startedReceivedAt": 1795946847452,
+          "endedReceivedAt": 1795946848606,
+          "audioComplete": true,
+          "capture": {
+            "audio_instance_id": "d9a9247012364bc09ba620e60d41bae7",
+            "audio_start_sequence": 2578868,
+            "audio_end_sequence": 2578941,
+            "sequence_end_inclusive": true,
+            "audio_start_captured_mono": 51644.309101549006,
+            "audio_end_captured_mono": 51645.789101549,
+            "audio_start_time_ms": 1795946847057.323,
+            "audio_end_time_ms": 1795946848537.323,
+            "audio_timing_available": true,
+            "audio_timing_source": "monotonic_sample_clock_anchored_to_ros_arrival",
+            "audio_timing_uncertainty_ms": null,
+            "audio_rechunk_uncertainty_ms": 20,
+            "audio_upstream_latency_verified": false,
+            "audio_discontinuity": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "voice-1795948382602-1",
+      "provenance": {
+        "kind": "recorded_timing_metadata",
+        "date": "2026-11-29",
+        "source": "artifacts/approach-integration-20261129/speaker-turns.json",
+        "limitations": "Persisted timing records; no PCM, KWS/ASR recognition or sensor motion replay."
+      },
+      "sessionId": "debug-20261112-2310",
+      "turnId": "voice-1795948382602-1",
+      "now": 1795948386834,
+      "turns": [
+        {
+          "id": "voice-1795948382602-1",
+          "start": 1795948382621,
+          "end": 1795948386334,
+          "text": "现在你到我这边来。",
+          "transcript_status": "valid",
+          "discard_reason": null
+        }
+      ],
+      "segments": [
+        {
+          "id": "speaker-402b92b04256-1118",
+          "startedReceivedAt": 1795945448700,
+          "capture": {
+            "audio_instance_id": "d9a9247012364bc09ba620e60d41bae7",
+            "audio_start_sequence": 2508922,
+            "audio_end_sequence": 2508936,
+            "sequence_end_inclusive": true,
+            "audio_start_captured_mono": 50245.553009708005,
+            "audio_end_captured_mono": 50245.853009708,
+            "audio_start_time_ms": 1795945448301.231,
+            "audio_end_time_ms": 1795945448601.231,
+            "audio_timing_available": true,
+            "audio_timing_source": "monotonic_sample_clock_anchored_to_ros_arrival",
+            "audio_timing_uncertainty_ms": null,
+            "audio_rechunk_uncertainty_ms": 20,
+            "audio_upstream_latency_verified": false,
+            "audio_discontinuity": false
+          }
+        },
+        {
+          "id": "speaker-402b92b04256-1298",
+          "startedReceivedAt": 1795948381881,
+          "endedReceivedAt": 1795948383569,
+          "audioComplete": true,
+          "capture": {
+            "audio_instance_id": "d9a9247012364bc09ba620e60d41bae7",
+            "audio_start_sequence": 2655597,
+            "audio_end_sequence": 2655698,
+            "sequence_end_inclusive": true,
+            "audio_start_captured_mono": 53178.774006605,
+            "audio_end_captured_mono": 53180.814006605,
+            "audio_start_time_ms": 1795948381522.228,
+            "audio_end_time_ms": 1795948383562.228,
+            "audio_timing_available": true,
+            "audio_timing_source": "monotonic_sample_clock_anchored_to_ros_arrival",
+            "audio_timing_uncertainty_ms": null,
+            "audio_rechunk_uncertainty_ms": 20,
+            "audio_upstream_latency_verified": false,
+            "audio_discontinuity": false
+          }
+        }
+      ]
+    }
+  ]
+}

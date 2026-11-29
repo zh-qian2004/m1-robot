@@ -118,7 +118,8 @@ test('approach-caller binds the current utterance and starts the vendor approach
   assert.equal(result.status, 'completed')
   assert.equal(dashboard.calls.length, 1)
   assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-1')
-  assert.equal(dashboard.calls[0].approach.stop_distance_m, 1.2)
+  // Dashboard owns the default; the voice entry must not override it.
+  assert.equal(Object.hasOwn(dashboard.calls[0].approach, 'stop_distance_m'), false)
   assert.equal(result.output.status, 'moving')
   assert.equal(result.output.caller_found, true)
   assert.equal(result.output.reason, null)

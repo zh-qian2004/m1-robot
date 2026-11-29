@@ -65,10 +65,40 @@ class ApproachController:
             return self.perception.track(lock_context, development=True)
         return self.perception.track(lock_context)
 
-    def start(self, utterance, stop_distance_m=1.2, client_request_id=None, reason=None, actor="unknown",
+    def arrival_contract(self, stop_distance_m=None):
+        """Expose the execution setting separately from the project's acceptance goal.
+
+        The native follow point is 0.8 m, but its independent StopHold threshold
+        is 1.35 m and an image-edge rule may stop it even earlier. An outer range
+        check cannot reconfigure those rules. Preserve the current execution
+        contract until the vendor settings and effective stop are verified.
+        """
+        distance = self.config.get("stop_distance_m", 1.2) if stop_distance_m is None else stop_distance_m
+        tolerance = self.config.get("range_tolerance_m", .2)
+        contract = copy.deepcopy(self.config.get("arrival_contract") or {})
+        target = contract.get("target_distance_m", .8)
+        target_tolerance = contract.get("target_tolerance_m", .2)
+        actual_range = [round(distance - tolerance, 6), round(distance + tolerance, 6)]
+        target_range = [round(target - target_tolerance, 6), round(target + target_tolerance, 6)]
+        reasons = []
+        if actual_range[0] < target_range[0] or actual_range[1] > target_range[1]:
+            reasons.append("configured_arrival_range_outside_target")
+        vendor_distance = contract.get("vendor_stop_hold_distance_m")
+        if finite(vendor_distance) and not target_range[0] <= vendor_distance <= target_range[1]:
+            reasons.append("vendor_stop_hold_outside_target")
+        if contract.get("vendor_head_buffer_stop_enabled") is True:
+            reasons.append("vendor_head_buffer_may_stop_early")
+        return {**contract, "configured_stop_distance_m": distance,
+                "configured_range_m": actual_range, "target_distance_m": target,
+                "target_range_m": target_range, "target_contract_compatible": not reasons,
+                "mismatch_reasons": reasons, "evidence_scope": "configuration_only"}
+
+    def start(self, utterance, stop_distance_m=None, client_request_id=None, reason=None, actor="unknown",
               *, vendor_head_search=None):
         if not isinstance(utterance, dict) or not utterance:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
+        if stop_distance_m is None:
+            stop_distance_m = self.config.get("stop_distance_m", 1.2)
         if not finite(stop_distance_m) or not 1.2 <= stop_distance_m <= 2:
             raise ApproachError("invalid_stop_distance", "Stop distance must be within 1.2 to 2.0 metres", 422)
         request_id = str(client_request_id or uuid.uuid4())
@@ -92,6 +122,7 @@ class ApproachController:
                   "physical_stop_confirmed": False, "reason": None, "actor": str(actor),
                   "request_reason": str(reason or "approach requested"), "stop_distance_m": float(stop_distance_m),
                   "range_tolerance_m": float(self.config.get("range_tolerance_m", .2)),
+                  "arrival_contract": self.arrival_contract(stop_distance_m),
                   "created_mono": now, "updated_mono": now, "utterance": copy.deepcopy(utterance),
                   "target": None, "session_id": None, "distance_travelled_m": 0., "travel_upper_bound_m": 0.,
                   "distance_travelled_scope": "fresh odometry samples observed while approaching",
@@ -100,6 +131,10 @@ class ApproachController:
                   "_session_attempted": False, "_start_inflight": False, "_stop_generation": 0,
                   "_preparation_attempted": False, "_preparation_inflight": False, "_preparation_id": None,
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
+                  "head_search": {key: copy.deepcopy(vendor_head_search[key]) for key in (
+                      "completed", "person_observed", "reason", "feedback", "stop_confirmed",
+                      "head_after", "started_mono", "completed_mono", "elapsed_ms")
+                      if isinstance(vendor_head_search, dict) and key in vendor_head_search},
                   "_acquire_retry_deadline": now + retry_seconds,
                   "_last_vehicle_sequence": None,
                   "acquire_retries": 0, "last_acquire_retry_reason": None,
@@ -177,6 +212,7 @@ class ApproachController:
             identifier = operation_id or self.current_id
             if identifier is None:
                 return {"state": "idle", "active": False, "started": False, "completion_confirmed": False,
+                        "arrival_contract": self.arrival_contract(),
                         "travel_limit_fallback_verified": self._verified_speed() is not None,
                         "travel_limit_fallback_available": self._travel_speed_bound() is not None,
                         "motion_profile_evidence": copy.deepcopy(self.config.get("motion_profile_evidence"))}
@@ -387,6 +423,11 @@ class ApproachController:
         with self.lock:
             if op["state"] != "acquiring":
                 return
+            diagnostic = observation if isinstance(observation, dict) else {}
+            op["call_event_id"] = diagnostic.get("call_event_id", op.get("call_event_id"))
+            op["prelock_diagnostics"] = {key: copy.deepcopy(diagnostic[key]) for key in (
+                "status", "reason", "blocking_reasons", "direction", "native_target_evidence")
+                if key in diagnostic}
             if preflight:
                 failure = preflight[0]
             elif self._external_full_business(sensors):
@@ -440,7 +481,8 @@ class ApproachController:
         # target, so keep the robot stationary and retry within the same
         # bounded acquisition deadline.
         retryable = {"scan_unavailable", "lidar_stale",
-                     "sensor_time_mismatch", "range_history_unavailable"}
+                     "sensor_time_mismatch", "range_history_unavailable",
+                     "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered"}
         reasons = [str(reason) for reason in reasons if reason]
         if not reasons or any(reason not in retryable for reason in reasons):
             return False
