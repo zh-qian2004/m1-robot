@@ -81,10 +81,10 @@ class ApproachApiTest(unittest.TestCase):
 
     def test_distance_range_matches_native_stop_hold_capability(self):
         self.assertIsNone(self.payload.stop_distance_m)
-        for distance in (.79, 2.1):
+        for distance in (.29, 2.1):
             with self.subTest(distance=distance), self.assertRaises(ValueError):
                 main.ApproachRequest(utterance={'turn_id': 'turn-1'}, stop_distance_m=distance)
-        for distance in (.8, 1., 1.2, 2.):
+        for distance in (.3, .8, 1., 1.2, 2.):
             self.assertEqual(main.ApproachRequest(utterance={'turn_id': 'turn-1'},
                 stop_distance_m=distance).stop_distance_m, distance)
         self.approach.start.assert_not_called()

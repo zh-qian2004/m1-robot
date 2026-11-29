@@ -1,10 +1,13 @@
 """Exercise reversible vendor config deployment without ROS or robot access."""
 import base64
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("vendor_config", Path(__file__).resolve().parents[1]
                                             / "scripts" / "configure-vendor-approach.py")
@@ -35,6 +38,33 @@ HEAD_PROFILES = b"""    head_only:
 
 
 class VendorConfigurationTests(unittest.TestCase):
+    def test_thirty_centimetres_changes_standoff_but_preserves_waypoint_radii(self):
+        original = (SOURCE + HEAD_PROFILES).replace(b"      follow_distance_: 0.8", b"      follow_min_radius_: 0.4\n"
+            b"      follow_max_radius_: 1.0\n      follow_distance_: 0.8")
+        candidate, changes, expected = config.prepare(original, .3, head_pitch=25)
+        self.assertEqual(expected["data_source.follow_distance_"], .3)
+        self.assertEqual(expected["data_source.stop_hold_distance_threshold_"], .3)
+        self.assertIn(b"follow_min_radius_: 0.4", candidate)
+        self.assertIn(b"follow_max_radius_: 1.0", candidate)
+        self.assertEqual({row["parameter"] for row in changes}, {
+            "data_source.follow_distance_", "data_source.stop_hold_distance_threshold_",
+            "data_source.enable_head_buffer_stop_", "head_only.startup_head_pitch_cmd_",
+            "head_plan.startup_head_pitch_cmd_"})
+
+    def test_plan_default_distance_does_not_restore_old_eighty_centimetres(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "planner.yaml"
+            original, _, _ = config.prepare(SOURCE + HEAD_PROFILES, .3, head_pitch=25)
+            path.write_bytes(original)
+            output = io.StringIO()
+            with mock.patch("sys.argv", ["configure-vendor-approach.py", "plan", "--config", str(path),
+                                         "--head-pitch", "25"]), redirect_stdout(output):
+                self.assertEqual(config.main(), 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["changes"], [])
+            self.assertEqual(report["expected_parameters"]["data_source.stop_hold_distance_threshold_"], .3)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_optional_head_pitch_preserves_yaw_and_realign_parameters(self):
         original = SOURCE + HEAD_PROFILES
         baseline, _, baseline_expected = config.prepare(original, .8)

@@ -97,8 +97,8 @@ class ApproachController:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
         if stop_distance_m is None:
             stop_distance_m = self.config.get("stop_distance_m", 1.2)
-        if not finite(stop_distance_m) or not .8 <= stop_distance_m <= 2:
-            raise ApproachError("invalid_stop_distance", "Stop distance must be within 0.8 to 2.0 metres", 422)
+        if not finite(stop_distance_m) or not .3 <= stop_distance_m <= 2:
+            raise ApproachError("invalid_stop_distance", "Stop distance must be within 0.3 to 2.0 metres", 422)
         request_id = str(client_request_id or uuid.uuid4())
         fingerprint = hashlib.sha256(json.dumps({"utterance": utterance, "distance": stop_distance_m},
             sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()

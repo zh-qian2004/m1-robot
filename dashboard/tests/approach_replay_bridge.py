@@ -45,10 +45,13 @@ class ExternalSources:
         bearing = self.bridge.bearing
         instantaneous = self.bridge.scenario in ("zero_latency_receipts", "zero_latency_target_lost")
         model = profile["camera"]["horizontal_bearing_model"]
-        # A centered person spans +/- 3.3 degrees after the head has aimed.
+        # A fixed physical torso/foreground width occupies a wider angle as the
+        # robot approaches. Keeping a fixed image angle would manufacture a
+        # shrinking person and incorrectly fail close-range cluster width gates.
+        half_angle = math.degrees(math.atan2(.105, self.distance)) + .3
         pixels = [(math.tan(math.radians(angle)) / model["robot_bearing_sign"]
                    - model["tan_intercept"]) / model["tan_slope_per_pixel"]
-                  for angle in (-3.3, 3.3)]
+                  for angle in (-half_angle, half_angle)]
         track_id = 8 if getattr(self.bridge, "replace_search_target", False) else 7
         tracks = [] if self.lost else [{
             "label": "person", "track_id": track_id, "tracking_epoch": "simulated-camera-epoch",
@@ -69,7 +72,8 @@ class ExternalSources:
             x = matrix[0][0]*math.cos(angle)+matrix[0][1]*math.sin(angle)
             y = -(matrix[1][0]*math.cos(angle)+matrix[1][1]*math.sin(angle))
             theta = math.degrees(math.atan2(y, x))
-            ranges.append(self.distance if abs((theta-bearing+180)%360-180) <= 3.0 else 4.0)
+            ranges.append(self.distance if abs((theta-bearing+180)%360-180) <=
+                          math.degrees(math.atan2(.105, self.distance)) else 4.0)
         self.sensors = {
             "scan": {"frame_id": transforms["lidar_frame"], "angle_min": -math.pi,
                      "angle_increment": math.pi/360, "range_min": .05, "range_max": 10.,
@@ -251,7 +255,7 @@ class ReplayBridge:
             else:
                 # 0.2 m/s virtual hardware progression; no override of the
                 # target computation, arrival criterion, or controller state.
-                self.sources.distance = max(before["stop_distance_m"]+.05, self.sources.distance-.02)
+                self.sources.distance = max(before["stop_distance_m"], self.sources.distance-.02)
         self.frames(1)
         self.controller.tick()
         for thread in list(self.controller.stop_threads):

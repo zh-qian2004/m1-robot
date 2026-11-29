@@ -24,6 +24,7 @@ DEFAULT_FILES = {
     "dashboard_main": ("dashboard/src/main.py", "/userdata/developer/dashboard/src/main.py"),
     "approach_perception": ("dashboard/src/approach_perception.py", "/userdata/developer/dashboard/src/approach_perception.py"),
     "approach_controller": ("dashboard/src/approach_person.py", "/userdata/developer/dashboard/src/approach_person.py"),
+    "person_fusion": ("dashboard/src/person_fusion.py", "/userdata/developer/dashboard/src/person_fusion.py"),
     "dashboard_config": ("dashboard/config/dashboard.json", "/userdata/developer/dashboard/config/dashboard.json"),
     "head_tracking": ("dashboard/src/head_tracking.py", "/userdata/developer/dashboard/src/head_tracking.py"),
     "head_tracking_ros": ("dashboard/src/head_tracking_ros.py", "/userdata/developer/dashboard/src/head_tracking_ros.py"),

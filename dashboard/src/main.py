@@ -139,7 +139,7 @@ def _search_head(epoch):
 class ApproachRequest(BaseModel):
     utterance: dict
     # Omission uses the controller's configured native execution contract.
-    stop_distance_m: float | None = Field(default=None, ge=0.8, le=2.0)
+    stop_distance_m: float | None = Field(default=None, ge=0.3, le=2.0)
     client_request_id: str | None = Field(default=None, max_length=200)
     reason: str | None = Field(default=None, max_length=200)
 

@@ -359,31 +359,42 @@ class PersonFusion:
                 groups.append([])
             groups[-1].append(item)
         groups = [group for group in groups if len(group) >= self.min_points]
-        _require(len(groups) == 1, "range_clusters_ambiguous" if len(groups) > 1 else "insufficient_lidar_support")
-        group = groups[0]
-        first, last = group[0][0], group[-1][0]
-        radial = statistics.median(item[1] for item in group)
+        _require(groups, "insufficient_lidar_support")
         jump = float(policy.get("min_depth_jump_m", .25))
-        boundaries = []
         circular = abs(inc) * len(ranges) >= 2 * math.pi - 2 * abs(inc)
-        for index in (first - 1, last + 1):
-            if circular:
-                index %= len(ranges)
-            neighbour = points.get(index)
-            if neighbour is None:
-                _require(policy.get("allow_no_return_boundary") is True, "foreground_boundary_unavailable")
-                boundaries.append("validated_no_return")
-            else:
-                _require(neighbour[0] - radial >= jump, "surface_extends_beyond_person_box")
-                boundaries.append("depth_jump")
-        xy = [(item[2][0], item[2][1]) for item in group]
-        width = max(math.dist(a, b) for a in xy for b in xy)
-        _require(float(policy.get("min_width_m", .05)) <= width <= float(policy.get("max_width_m", .8)), "foreground_shape_unverified")
-        position = [statistics.median(item[2][axis] for item in group) for axis in range(3)]
-        spread = statistics.median(abs(item[1] - radial) for item in group)
-        return {"point": position, "distance_m": math.hypot(*position[:2]), "points": len(group),
-                "width_m": width, "spread_m": spread, "boundaries": boundaries,
-                "bearing_interval_deg": interval}
+        candidates, rejected = [], []
+        # A person's angular box grows during approach. Applying that box to
+        # the previous scan can include wall groups beside the narrower older
+        # foreground. Those groups are not alternative person ranges unless
+        # they pass the same boundary and shape checks as the foreground.
+        for group in groups:
+            try:
+                first, last = group[0][0], group[-1][0]
+                radial = statistics.median(item[1] for item in group)
+                boundaries = []
+                for index in (first - 1, last + 1):
+                    if circular:
+                        index %= len(ranges)
+                    neighbour = points.get(index)
+                    if neighbour is None:
+                        _require(policy.get("allow_no_return_boundary") is True, "foreground_boundary_unavailable")
+                        boundaries.append("validated_no_return")
+                    else:
+                        _require(neighbour[0] - radial >= jump, "surface_extends_beyond_person_box")
+                        boundaries.append("depth_jump")
+                xy = [(item[2][0], item[2][1]) for item in group]
+                width = max(math.dist(a, b) for a in xy for b in xy)
+                _require(float(policy.get("min_width_m", .05)) <= width <= float(policy.get("max_width_m", .8)), "foreground_shape_unverified")
+                position = [statistics.median(item[2][axis] for item in group) for axis in range(3)]
+                spread = statistics.median(abs(item[1] - radial) for item in group)
+                candidates.append({"point": position, "distance_m": math.hypot(*position[:2]), "points": len(group),
+                    "width_m": width, "spread_m": spread, "boundaries": boundaries,
+                    "bearing_interval_deg": interval})
+            except FusionUnavailable as error:
+                rejected.append(str(error))
+        _require(candidates, rejected[0] if rejected else "insufficient_lidar_support")
+        _require(len(candidates) == 1, "range_clusters_ambiguous")
+        return candidates[0]
 
     def resolve(self, vision, scan, camera, transforms, sound_context=None,
                 target_track_id=None, lock_context=None, now_mono=None,

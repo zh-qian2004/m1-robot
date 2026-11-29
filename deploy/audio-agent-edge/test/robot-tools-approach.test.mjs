@@ -146,6 +146,19 @@ test('approach-caller without an exact current tool-call binding never falls bac
   assert.equal(dashboard.calls.length, 0)
 })
 
+test('associated approach accepts the requested 0.3 metre distance', async () => {
+  const dashboard = dashboardFixture()
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+  const args = { stop_distance_m: 0.3 }
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-1' })
+  tools.observeGatewayEvent({ type: 'tool.call', name: 'm1_approach_person', callId: 'call-1',
+    turnId: 'turn-1', status: 'received', arguments: args })
+  const result = await tools.handle({ name: 'm1_approach_person', arguments: args })
+  assert.equal(result.status, 'completed')
+  assert.equal(dashboard.calls[0].approach.stop_distance_m, 0.3)
+})
+
 test('approach-caller converts charging rejection to one actionable public reason', async () => {
   const dashboard = dashboardFixture()
   dashboard.approachPerson = async () => {

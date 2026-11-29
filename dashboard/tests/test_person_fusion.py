@@ -120,6 +120,59 @@ class PersonFusionTest(unittest.TestCase):
         self.assertAlmostEqual(result["target"]["bearing_deg"], 0, delta=.1)
         self.assertIn("bearing_interval_deg", result["candidates"][0])
 
+    def test_near_person_accepts_background_sides_in_the_prior_scan(self):
+        values = fixture()
+        config, frame, scan, camera, _, _ = values
+        camera["horizontal_bearing_model"] = {
+            "verified": True, "evidence_id": "synthetic-near-person",
+            "kind": "detector_pixel_tangent_affine", "source_width": 640, "source_height": 480,
+            "tan_slope_per_pixel": 1/400, "tan_intercept": -.8, "robot_bearing_sign": -1,
+        }
+        config["range_association_profile"].update(
+            mode="empirical_horizontal_bearing_lidar_2d", lidar_bearing_sign=1)
+        # The same physical 21 cm foreground widens in view while approaching.
+        # The current box consequently includes >=3 wall returns on each side
+        # of the older foreground; those wall fragments must not cause ambiguity.
+        frame["tracks"][0]["bbox_normalized"].update(
+            x1=(320-400*math.tan(.35))/640, x2=(320+400*math.tan(.35))/640)
+        for current, distance in ((scan, .3), (scan["history"][0], .38)):
+            half_angle = math.atan2(.105, distance)
+            current["ranges"] = [distance if abs(-.6+index*.01) <= half_angle else 4.
+                                 for index in range(121)]
+
+        result = self.resolve(values)
+
+        self.assertTrue(result["available"], result)
+        self.assertAlmostEqual(result["target"]["distance_m"], .3, delta=.01)
+        self.assertEqual(result["target"]["evidence"]["foreground_boundaries"], ["depth_jump"]*2)
+        self.assertGreater(result["target"]["evidence"]["range_delta_m"], .07)
+
+    def test_bearing_path_keeps_two_valid_foregrounds_ambiguous(self):
+        config, _, scan, _, transforms, _ = fixture()
+        policy = {**config["range_association_profile"], "lidar_bearing_sign": 1}
+        # Both groups have two depth jumps and valid physical widths. They
+        # remain ambiguous even though one is closer than the other.
+        scan["ranges"] = [4.]*121
+        for index in range(32, 53):
+            scan["ranges"][index] = .35
+        for index in range(68, 89):
+            scan["ranges"][index] = .5
+        with self.assertRaisesRegex(FusionUnavailable, "^range_clusters_ambiguous$"):
+            PersonFusion(config)._range_bearing(scan, [-25., 25.], transforms,
+                transforms["T_base_from_lidar"], policy)
+
+    def test_bearing_path_does_not_promote_background_when_no_group_is_foreground(self):
+        config, _, scan, _, transforms, _ = fixture()
+        policy = {**config["range_association_profile"], "lidar_bearing_sign": 1}
+        # A nearer surface covers the entire angular box, with background
+        # outside it; no enclosed foreground can be established at either edge.
+        for ranges in ([2.]*121, [2. if index < 60 else 4. for index in range(121)]):
+            scan["ranges"] = ranges
+            with self.subTest(ranges=ranges[:1]), self.assertRaisesRegex(
+                    FusionUnavailable, "^surface_extends_beyond_person_box$"):
+                PersonFusion(config)._range_bearing(scan, [-20., 20.], transforms,
+                    transforms["T_base_from_lidar"], policy)
+
     def test_stable_head_yaw_rotates_empirical_camera_bearing_into_base_frame(self):
         values = fixture()
         config, frame, scan, camera, transforms, sound = values
