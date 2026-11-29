@@ -396,6 +396,228 @@ class HeadSweepTest(unittest.TestCase):
         self.assertFalse(result["sweep"]["restoration"]["attempted"])
         self.assertLessEqual(result["elapsed_ms"],15000.)
 
+    def test_two_independent_fresh_empty_frames_advance_pose_and_restore(self):
+        self.people = 0
+        result = self.search()
+        self.assertFalse(result["person_observed"])
+        self.assertEqual(result["feedback"],6)
+        self.assertEqual([pose[0] for pose in self.moves],[-38.,0.,38.,0.])
+        self.assertEqual(result["sweep"]["unvisited_yaws_deg"],[])
+        for pose in result["sweep"]["poses"]:
+            self.assertEqual(pose["reason"],"fresh_empty_frames")
+            first,second = pose["empty_frames"]
+            self.assertGreater(first["received_monotonic"],pose["head_settled_mono"])
+            self.assertGreater(second["received_monotonic"],first["received_monotonic"])
+            self.assertNotEqual(second["source_frame_sequence"],first["source_frame_sequence"])
+            self.assertLess(pose["completed_mono"]-pose["sent_mono"],3.)
+        self.assertTrue(result["sweep"]["restoration"]["confirmed"])
+        self.assertLessEqual(self.now,115.)
+
+    def test_center_transient_restarts_stability_and_discards_old_empty_frame(self):
+        self.people = 0
+        center_reads = []
+        def transient():
+            data = self.vision()
+            if len(self.moves) == 2:
+                center_reads.append(self.now)
+                if len(center_reads) == 2:
+                    # A fresh first empty frame arrives just before the servo
+                    # shifts within its command envelope but beyond stability.
+                    self.pose["head_yaw"] += 1.5
+            return data
+        self.controller.search_vision = transient
+        result = self.search()
+        self.assertEqual([pose[0] for pose in self.moves],[-38.,0.,38.,0.])
+        center = result["sweep"]["poses"][1]
+        self.assertEqual(center["resettle_count"],1)
+        self.assertEqual(center["last_resettle_reason"],"head_changed_after_settle")
+        self.assertEqual(center["reason"],"fresh_empty_frames")
+        self.assertGreater(center["head_settled_mono"],center_reads[1])
+        self.assertTrue(all(frame["received_monotonic"] > center["head_settled_mono"]
+                            for frame in center["empty_frames"]))
+        self.assertTrue(result["sweep"]["restoration"]["confirmed"])
+        self.assertLessEqual(self.now,115.)
+
+    def test_person_hit_followed_by_transient_requires_new_person_evidence(self):
+        reads = []
+        def transient():
+            data = self.vision()
+            if len(self.moves) == 1:
+                reads.append(self.now)
+                data["result"]["tracks"] = [{"label":"person","track_id":"old" if len(reads)<=2 else "new",
+                    "track_state":"confirmed","missed_frames":0}]
+                if len(reads) == 2:
+                    self.pose["head_yaw"] += 1.5
+            return data
+        self.controller.search_vision = transient
+        result = self.search()
+        self.assertTrue(result["person_observed"])
+        self.assertEqual(len(self.moves),1)
+        pose = result["sweep"]["poses"][0]
+        self.assertEqual(pose["resettle_count"],1)
+        evidence = result["sweep"]["visual_evidence"]
+        self.assertEqual(evidence["track_id"],"new")
+        self.assertGreater(evidence["head_settled_mono"],reads[1])
+        self.assertGreater(evidence["received_monotonic"],evidence["head_settled_mono"])
+
+    def test_unsettled_transient_uses_only_original_pose_deadline(self):
+        self.people = 0
+        reads = []
+        def transient():
+            data = self.vision()
+            if len(self.moves) == 1:
+                reads.append(self.now)
+                if len(reads) == 2:
+                    self.pose["head_yaw"] += 5.
+            return data
+        self.controller.search_vision = transient
+        result = self.search()
+        first = result["sweep"]["poses"][0]
+        self.assertEqual(first["resettle_count"],1)
+        self.assertEqual(first["reason"],"head_not_restabilized")
+        self.assertAlmostEqual(self.moves[1][2]-self.moves[0][2],3.,places=5)
+        self.assertEqual([pose[0] for pose in self.moves],[-38.,0.,38.,0.])
+        self.assertTrue(result["sweep"]["restoration"]["confirmed"])
+        self.assertLessEqual(self.now,115.)
+
+    def test_stop_during_restabilization_does_not_send_another_command(self):
+        reads = []
+        drift_at = []
+        def transient():
+            data = self.vision()
+            if self.moves:
+                reads.append(self.now)
+                if len(reads)==2:
+                    self.pose["head_yaw"] += 1.5
+                    drift_at.append(self.now)
+            return data
+        def observe():
+            if drift_at and self.now >= drift_at[0]+.1:
+                self.cancelled = True
+            return self.pose
+        self.controller.search_vision = transient
+        self.controller.observe = observe
+        with self.assertRaisesRegex(RuntimeError,"cancelled"):
+            self.search()
+        self.assertEqual(len(self.moves),1)
+        self.assertFalse(self.controller.last_search["sweep"]["restoration"]["attempted"])
+
+    def test_unknown_or_repeated_frames_do_not_advance_as_empty(self):
+        for fault in ("stale","duplicate","same_stamp","missing_tracks","missing_stale",
+                      "null_tracks","unconfirmed_person","multiple_people","old_capture"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.people = 0
+                fixed_stamp = []
+                def uncertain():
+                    data = self.vision()
+                    frame = data["result"]
+                    if fault == "stale":
+                        data["stale"] = True
+                    elif fault == "duplicate":
+                        frame["source_frame_sequence"] = 1 if self.moves else 0
+                    elif fault == "same_stamp" and self.moves:
+                        if self.now-self.moves[0][2] > .3 and not fixed_stamp:
+                            fixed_stamp.append(self.now-.01)
+                        frame["received_monotonic"] = fixed_stamp[0] if fixed_stamp else self.now-.01
+                    elif fault == "missing_tracks":
+                        frame.pop("tracks")
+                    elif fault == "missing_stale":
+                        data.pop("stale")
+                    elif fault == "null_tracks":
+                        frame["tracks"] = None
+                    elif fault in ("unconfirmed_person","multiple_people"):
+                        frame["tracks"] = [{"label":"person","track_id":"uncertain",
+                            "track_state":"tentative","missed_frames":0}]
+                        if fault == "multiple_people":
+                            frame["tracks"].append({"label":"person","track_id":"other"})
+                    elif fault == "old_capture":
+                        frame["source_capture_mono"] = 99.
+                    return data
+                self.controller.search_vision = uncertain
+                result = self.search()
+                self.assertTrue(all(pose["reason"] != "fresh_empty_frames" for pose in result["sweep"]["poses"]))
+                self.assertGreaterEqual(self.moves[1][2]-self.moves[0][2],3.)
+                self.assertFalse(result["person_observed"])
+                self.assertLessEqual(self.now,115.)
+
+    def test_unknown_between_empty_frames_breaks_consecutive_empty_evidence(self):
+        reads = []
+        def interrupted():
+            data = self.vision()
+            frame = data["result"]
+            if not self.moves:
+                return data
+            reads.append(self.now)
+            frame["source_frame_sequence"] = len(reads)
+            # Read 1 predates settling. Fresh empty -> unknown -> fresh empty
+            # must not stop observing before the subsequent confirmed person.
+            if len(reads) == 3:
+                frame.pop("tracks")
+            elif len(reads) >= 5:
+                frame["tracks"] = [{"label":"person","track_id":"late-person",
+                    "track_state":"confirmed","missed_frames":0}]
+            else:
+                frame["tracks"] = []
+            return data
+        self.controller.search_vision = interrupted
+        result = self.search()
+        self.assertTrue(result["person_observed"])
+        self.assertEqual(len(self.moves),1)
+        self.assertEqual(result["sweep"]["visual_evidence"]["track_id"],"late-person")
+
+    def test_measured_pose_delays_and_slow_playback_reads_leave_time_for_both_sides(self):
+        self.people = 0
+        pending = []
+        def slow_playback():
+            self.sleep(.28)  # Slower than the old 0.25-second polling interval.
+            return False
+        move = self.controller.head_move
+        def delayed_move(**args):
+            old = dict(self.pose)
+            move(**args)
+            self.pose.update(old)
+            # Real search.json settles its first pose in 1.96 s and center in
+            # 1.17 s. These travel delays plus the unchanged stability window
+            # approximate that evidence without requiring new robot sampling.
+            pending[:] = [self.now+(1.7 if len(self.moves)==1 else .9),args["yaw"],args["pitch"]+3.]
+        def observed():
+            if pending and self.now >= pending[0]:
+                self.pose.update(head_yaw=pending[1],head_pitch=pending[2])
+                pending.clear()
+            return self.pose
+        def frames():
+            data = self.vision()
+            data["result"].update(source_frame_sequence=int(self.now*10),
+                                  received_monotonic=int(self.now*10)/10-.01)
+            return data
+        self.controller.head_move = delayed_move
+        self.controller.observe = observed
+        self.controller.search_vision = frames
+        self.controller.playback_reader = slow_playback
+        result = self.search()
+        self.assertEqual([pose[0] for pose in self.moves],[-38.,0.,38.,0.])
+        self.assertEqual(result["sweep"]["unvisited_yaws_deg"],[])
+        self.assertTrue(all(pose["reason"]=="fresh_empty_frames" for pose in result["sweep"]["poses"]))
+        self.assertTrue(result["sweep"]["restoration"]["confirmed"])
+        self.assertLessEqual(self.now,115.)
+
+    def test_stop_on_empty_confirmation_prevents_next_pose_and_reset(self):
+        self.people = 0
+        reads = []
+        def stop_on_empty():
+            data = self.vision()
+            if self.moves:
+                reads.append(self.now)
+                if len(reads) == 3:
+                    self.cancelled = True
+            return data
+        self.controller.search_vision = stop_on_empty
+        with self.assertRaisesRegex(RuntimeError,"cancelled"):
+            self.search()
+        self.assertEqual(len(self.moves),1)
+        self.assertFalse(self.controller.last_search["sweep"]["restoration"]["attempted"])
+
     def test_ambiguous_or_stale_frames_fail_and_restore_center(self):
         for field,value in (("people",2),("stale_capture",True),("fixed_frame",True)):
             with self.subTest(field=field):

@@ -469,6 +469,18 @@ python dashboard/scripts/audit-vendor-motion-stack.py --timeout 3
 脚本不发布消息、不发送 Action Goal、不切换生命周期也不修改参数。审计结论见
 `artifacts/vendor-motion-reuse-audit-20261129/report.md`。
 
+`audit-approach-runtime.py --output <目录>`还输出`input-state.json`和五路输入表，列出声音、人员视觉、头部、
+LiDAR及车辆反馈的采集估计年龄、接收年龄和配置坐标。它使用机器人时钟，顺序快照不等于同步采样或新的物理标定。
+
+无人场景下可使用无底盘搜索诊断，默认只生成计划；加`--execute`会有限转头，不录音、不放音：
+
+```powershell
+.\.test-venv\Scripts\python.exe -X utf8 dashboard/scripts/verify-caller-search.py --execute --output artifacts/search-check/search.json
+```
+
+脚本复用无底盘`prelock`入口并明确传空讲话上下文，预期最终拒绝呼叫绑定；只检查搜索覆盖、归中与释放控制权，
+不把该诊断当作用户呼叫或靠近成功。既有任务活动时拒绝运行，停止使用Dashboard Stop或等待15秒搜索期限。
+
 ## 三麦声源定位与标定
 
 Audio Service 页的“三麦声源定位”面板显示六通道共享采集中的三路麦克风

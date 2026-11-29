@@ -87,34 +87,43 @@ class BoundedHeadSweep:
             self._wait(deadline)
         return None
 
-    def _person(self, settled, after_frame, now):
+    def _visual_observation(self, settled, after_frame, now):
+        """Return a person or an explicitly empty fresh frame; unknown is neither."""
         payload = self.vision()
         if not isinstance(payload, dict) or payload.get("available") is not True or payload.get("stale") is True:
-            return None
+            return None, None
         frame = payload.get("result") or {}
         if not isinstance(frame, dict):
-            return None
+            return None, None
         stamp, sequence = frame.get("received_monotonic"), frame.get("source_frame_sequence")
         if (not finite(stamp) or not settled["head_settled_mono"] < stamp <= now+.001
                 or now-stamp > .8 or sequence is None or sequence == after_frame):
-            return None
+            return None, None
         captured = frame.get("source_capture_mono")
         if captured is not None and (not finite(captured)
                 or not settled["head_settled_mono"] < captured <= stamp+.001):
-            return None
-        tracks = [track for track in frame.get("tracks", []) if isinstance(track, dict)
+            return None, None
+        # Missing tracks, stale/unknown state, or even an unconfirmed person
+        # must never be treated as an empty view to accelerate the scan.
+        if (payload.get("stale") is False and not payload.get("error")
+                and frame.get("tracks") == []):
+            return None, {key:frame.get(key) for key in (
+                "source_frame_sequence", "received_monotonic", "source_capture_mono", "tracking_epoch")}
+        if not isinstance(frame.get("tracks"), list):
+            return None, None
+        tracks = [track for track in frame["tracks"] if isinstance(track, dict)
                   and track.get("label") == "person"]
         if len(tracks) != 1:
-            return None
+            return None, None
         track = tracks[0]
         if (track.get("track_id") is None or track.get("track_state") != "confirmed"
                 or track.get("missed_frames", 0) != 0):
-            return None
+            return None, None
         return {**settled, "track_id":track["track_id"], "tracking_epoch":track.get("tracking_epoch"),
                 "source_frame_sequence":sequence, "received_monotonic":stamp,
                 "source_capture_mono":captured,
                 "timestamp_kind":"post_settle_capture_and_receipt" if captured is not None
-                                  else "post_settle_receipt_single_person_development"}
+                                  else "post_settle_receipt_single_person_development"}, None
 
     def run(self, deadline, cancelled, *, initial_yaw=None):
         result = {"attempted":True, "person_observed":False, "poses":[], "visual_evidence":None,
@@ -159,21 +168,64 @@ class BoundedHeadSweep:
                 if settled is None:
                     continue
                 attempt.update(settled, reason="person_not_observed")
+                empty_frames = []
+
+                def resettle():
+                    nonlocal settled, empty_frames
+                    # A small servo transient is not a new position request.
+                    # Discard all pre-transient evidence and reuse only the
+                    # original pose budget, with no extra command or retry time.
+                    empty_frames = []
+                    attempt["resettle_count"] = attempt.get("resettle_count", 0)+1
+                    attempt["last_resettle_reason"] = "head_changed_after_settle"
+                    settled = self._settled(yaw, pose_deadline, self.clock())
+                    if settled is None:
+                        attempt["reason"] = "head_not_restabilized"
+                        return False
+                    attempt.update(settled, reason="person_not_observed")
+                    return True
+
                 while self.clock() < pose_deadline:
                     self.guard()
                     if not self._pose_matches(settled):
-                        attempt["reason"] = "head_changed_after_settle"
+                        if resettle():
+                            continue
                         break
-                    person = self._person(settled, previous_frame, self.clock())
+                    person, empty = self._visual_observation(settled, previous_frame, self.clock())
                     if person:
                         self.guard()
                         if not self._pose_matches(settled):
-                            attempt["reason"] = "head_changed_after_settle"
+                            if resettle():
+                                continue
                             break
                         attempt["reason"] = "unique_person_observed"
                         result.update(person_observed=True, visual_evidence=person,
                                       reason="unique_person_observed")
                         return result
+                    if empty is None:
+                        empty_frames = []
+                    elif not empty_frames:
+                        empty_frames.append(empty)
+                    else:
+                        previous = empty_frames[-1]
+                        if empty["source_frame_sequence"] != previous["source_frame_sequence"]:
+                            if (empty["received_monotonic"] > previous["received_monotonic"]
+                                    and empty["tracking_epoch"] == previous["tracking_epoch"]
+                                    and (empty["source_capture_mono"] is None and previous["source_capture_mono"] is None
+                                         or finite(empty["source_capture_mono"]) and finite(previous["source_capture_mono"])
+                                         and empty["source_capture_mono"] > previous["source_capture_mono"])):
+                                empty_frames.append(empty)
+                            else:
+                                empty_frames = [empty]
+                    if len(empty_frames) >= 2:
+                        self.guard()
+                        if not self._pose_matches(settled):
+                            if resettle():
+                                continue
+                            break
+                        attempt.update(reason="fresh_empty_frames", empty_frames=empty_frames,
+                                       completed_mono=self.clock())
+                        break
                     self._wait(pose_deadline)
             return result
         finally:

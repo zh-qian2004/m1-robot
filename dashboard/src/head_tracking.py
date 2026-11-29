@@ -273,8 +273,11 @@ class HeadTrackingController:
                         raise RuntimeError("A HeadOnly session acquired head control during sweep")
                     # Quiet playback remains required throughout the head sweep.
                     if clock()-last_playback_check >= .25:
-                        last_playback_check = clock()
                         sweep_playback_active = self.playback_reader()
+                        # Space requests after completion. A slow HTTP read
+                        # must not make every following guard immediately poll
+                        # again and consume the remaining pose/search budget.
+                        last_playback_check = clock()
                     if sweep_playback_active:
                         raise RuntimeError("Playback resumed during head search")
 

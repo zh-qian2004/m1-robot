@@ -22,6 +22,8 @@
 
 旧版 1.5 秒固定前进已实测通过，当前默认入口已经切换为 V2。18:33记录未看到人，FullPlan未启动；已补齐有限头部搜索并修正俯仰坐标差异。厂家停止距离按用户最新要求进一步调整为0.3米，图像边缘提前停止规则保持关闭。软件链回放和五次头部到位检查通过；仍缺前左/中/右实际接近与0.3米停止证据，不能用配置或模拟结果替代。
 
+晚间无底盘诊断发现并修复“单点空等耗尽预算漏扫最后一侧”和“头姿短暂变化就跳过当前点”。最终版本实机11.26秒在补扫中看到唯一人物并释放会话；这是搜索组件证据，空讲话上下文仍被拒绝，FullPlan没有启动。见`artifacts/v2-live-search-20261129/report.md`。
+
 ## 3. V2 最短实现方案（厂家执行优先）
 
 ```text
@@ -96,8 +98,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 为 LiDAR 增加启动和 scan 陈旧时的幂等 `/lidar_enable` 恢复机制；装车变化通过同一个 scan 新鲜度门覆盖。
 - [x] 实机验证恢复后 scan 序列持续增长；`preflight.ros.lidar_recovery` 暴露请求、响应、错误、最近 scan 和新鲜状态。
 - [x] 核验 capture discontinuity 恢复路径：DSP 已自动退出 `warming_up`；安静期 `recent_observation=capture_discontinuity` 表示没有新的有效讲话方向，不是服务卡死。
-- [ ] 冻结机身坐标约定：`x` 向前、`y` 向左、水平角左正右负；所有声源、视觉、LiDAR 和运动命令统一使用该约定。
-- [ ] 增加一份只读运行时报告，同时列出 sound、vision、head、scan、vehicle 的新鲜度和坐标系。
+- [x] 冻结机身坐标约定：`x` 向前、`y` 向左、水平角左正右负；架构文档列出各输入转换、经验LiDAR符号修正与实测范围，配置约定不冒充三方向物理标定。
+- [x] 运行审计新增sound、vision、head、scan、vehicle五路新鲜度与坐标表；区分采集估计与接收年龄，未知时保持空值，不替代运动前置判断。
 
 完成门槛：连续 60 秒内上述输入保持在线；人为重启相关服务后能自动恢复，不要求用户重启机器人。
 
@@ -112,7 +114,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
 - [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
 - [x] 短指令DOA不足时，可使用本地刚执行且正常停止的HeadOnly人员结果，或有限补扫的新鲜唯一人物证据；补扫保留原feedback，以标定视觉框+实测yaw取得方向，客户端不能注入后备证据。
-- [ ] 用已有前/左/右及四方向手机录音执行离线回放，报告方向符号、扇区混淆和可用角度范围。
+- [x] 复用已有前/左/右及四方向录音的离线回放，核验原始文件和结果哈希并报告符号/混淆/范围。现网指纹四方向6/8段有输出，两段正前均无输出；实验fusion的8/8未部署，不归作现网能力。见`artifacts/v2-existing-evidence-20261129/report.md`。
 - [ ] 若已有数据不能覆盖前半球边缘，再生成一个可复用采样计划；在确认缺口前不要求用户录新数据。
 
 完成门槛：保存样本的前半球方向符号全部正确；实时呼叫记录包含可审计的 `call_event_id`、音频时间窗和粗方向证据。
@@ -122,6 +124,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent
 
 - [x] 实现 `vendor_head_search → local_sweep → wait_for_fresh_frame → locked/not_found`，总预算15秒，失败有限归中，Stop之后不追加动作。
+- [x] 空画面需连续两张新鲜独立帧才能提前转下一点；头姿暂态在原单点预算内重新稳定，旧视觉证据作废。实机已看到补扫人物；最终版本的无人三点完整覆盖与实际三方向关联仍待验收。
 - [x] 厂家HeadOnly优先，停止自有goal后才借助厂家 `/ControlHeadMotion_topic` 补扫；不直发MCU、不伪造feedback5、不停止借用会话。
 - [x] 补扫及厂家HeadOnly/FullPlan统一俯仰命令25°；实测反馈接近标定-28.2°，开发容差1°，严格profile仍为0.5°。厂家原有俯仰回拉与yaw PID继续复用。
 - [x] 新增 `/api/approach/prelock` 无底盘边界；只使用声源窗之后的新帧，头姿在融合窗内变化或服务断开均不能产生人员锁。
@@ -142,7 +145,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 开发门不再混用视觉 receipt 与未标定 LiDAR header capture；二者统一为同机 monotonic receipt estimator 和 80 ms 开发不确定度。当前 scan/vision 仍满足原 `max_skew`；静止呼叫者的前一 scan 只需新鲜、早于当前 scan 且头姿窗口稳定。
 - [x] 用与人员角域相交的LiDAR前景簇输出相对位置、不确定度、年龄和关联证据；实机三方向完整链待验收。
 - [x] 建立 V2 development profile：保留严格产品门，同时允许单人实验室预锁使用有界 receipt-time 与稳定头姿补偿，并在输出中标明 development scope。
-- [ ] 用已有正前/左前联合会话和在线只读快照回放；新增右前证据仅在现有数据确实不能验证符号对称性时再采集。
+- [x] 重放已有正前/左前联合会话：与保存结果逐字段一致，唯一关联6/7、7/8，最大角差0.20°/0.91°。只证明原静态关联，不替代转头后的生产预锁。
+- [ ] 补齐右前人物—LiDAR—厂家polar联合实证；已有右侧相机留出可以复用，旧陈旧LiDAR不能充当右侧距离证据。优先保存自然交互中的诊断，不重复录音。
 
 完成门槛：前左、正前、前右静态点都能输出同一 `base_link` 坐标约定下的有限 `(x,y)`，并判断同期厂家 polar 是否指向同一目标；方向符号正确，距离足以区分“需要移动”和“已经在身边”。
 
@@ -181,7 +185,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 新路线禁止静默回退到固定前进；无可信 turn、方向或预锁时明确返回未移动。
 - [x] 旧固定前进已从 `m1_approach_caller` 生产默认移除；通用有限时长 `m1_move` 仍保留为独立诊断能力。
 - [x] 工具结果只向实时模型投影 `searching`、`moving`、`arrived`、`not_found` 和必要的可操作原因；传感器、track、规划器、内部状态与任务 ID 只留在日志/诊断接口，对话不得把“命令已受理”说成“已经到达”。
-- [x] 全链入口发布为 `edge-20261129-113529-fa27703-abdc202c`；组装包10项回放通过，Client Action预算28秒、Dashboard请求23秒，覆盖有限搜索及收尾；旧版保留回滚。
+- [x] 全链入口当前发布为 `edge-20261129-123415-fa27703-0bf83faa`；组装包10项回放通过，Client Action预算28秒、Dashboard请求23秒，覆盖有限搜索及收尾；旧版保留回滚。
 
 完成门槛：语音调用、状态、取消和 Dashboard operation 使用同一个任务 id；Agent 重连不会遗留无主运动。
 
