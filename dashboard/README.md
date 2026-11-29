@@ -350,6 +350,8 @@ LiDAR 前景距离，再启动厂商 `/start_to_audio_track` 的 `command=1,task
 | 接口 | 用途 |
 | --- | --- |
 | `GET /api/approach/preflight` | 只读检查小车、传感器、关联标定与原生会话条件 |
+| `POST /api/approach/direction` | 把本轮 `utterance` 绑定到前半球粗方向；背后返回 `caller_behind_not_supported`，不发头部或底盘命令 |
+| `POST /api/approach/prelock` | 短暂启用厂家 polar 生产者，使用厂家唤醒转头后的新鲜视觉、头姿和 LiDAR 做单人预锁；不启动 FullPlan 或底盘 |
 | `POST /api/approach/resolve` | 只读地把一次稳定 `call_event_id` 关联到视觉人员候选，不请求运动 |
 | `GET /api/approach/route-audit` | 诊断最近一次关联快照；因没有显式 `call_event_id`，不能形成 ready 路线 |
 | `POST /api/approach/route-audit` | 对请求中的本轮 `utterance` 重新关联，要求呼叫事件、讲话绑定与目标锁一致，再审计只读 dry-run；永远不下发命令 |
@@ -357,6 +359,11 @@ LiDAR 前景距离，再启动厂商 `/start_to_audio_track` 的 `command=1,task
 | `GET /api/approach/status?operation_id=...` | 查询 `acquiring/warming/starting/approaching/stopping/arrived/blocked/failed` 等真实状态 |
 | `POST /api/approach/cancel` | 按本任务ID取消，仍等待真实停稳反馈 |
 | `GET /api/approach/sensors` | 诊断用当前原始扫描、内参、TF、车辆反馈及帧头元数据；仅在显式传入 `include_histories=true` 时返回有界历史 |
+
+Dashboard 的 Approach ROS transport 会监测 scan 新鲜度。启动后或运行中超过 0.8 秒没有新
+scan 时，它以最多每 5 秒一次的频率调用厂家幂等服务 `/lidar_enable`
+（`std_srvs/srv/Trigger`）；请求、接受、超时、拒绝、最近 scan 和当前新鲜状态均在
+`GET /api/approach/preflight` 的 `ros.lidar_recovery` 中可审计。
 
 Audio Service 页面提供“靠近交互者”的状态、就绪检查和停止按钮。Agent 工具
 `m1_approach_person` 使用发起调用的真实语音 turn 上下文；状态查询为

@@ -141,6 +141,56 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertIsNone(result["target"])
         self.assertIn(result["reason"],result["blocking_reasons"])
 
+    def test_call_direction_binds_same_utterance_without_moving_or_needing_vision(self):
+        provider,source,_=self.build()
+        self.populate(provider,source,sound_angle=35.,sound_label="left")
+        captured=utterance()
+        result=provider.resolve_sound_direction(captured)
+        self.assertTrue(result["available"],result)
+        self.assertEqual(result["call_event_id"],call_event_id(captured))
+        self.assertAlmostEqual(result["azimuth_deg"],35.)
+        self.assertEqual(result["sector"],"left")
+        self.assertEqual(result["vendor_head_aim"]["action"],"AudioLocationHeadControl")
+        self.assertAlmostEqual(result["vendor_head_aim"]["expected_yaw_deg"],35.)
+        self.assertFalse(result["vendor_head_aim"]["commanded_by_repository"])
+        self.assertFalse(result["movement_requested"])
+        self.assertFalse(result["movement_started"])
+        self.assertFalse(result["head_command_requested"])
+
+    def test_call_direction_rejects_back_hemisphere_and_ambiguous_turn(self):
+        provider,source,_=self.build()
+        self.populate(provider,source,sound_angle=120.,sound_label="back")
+        behind=provider.resolve_sound_direction(utterance())
+        self.assertFalse(behind["available"])
+        self.assertEqual(behind["reason"],"caller_behind_not_supported")
+        provider,source,_=self.build()
+        for index in range(11):
+            contradictory=index == 7
+            source.set_frame(9.+index/10,
+                sound_angle=45. if contradictory else 0.,
+                sound_label="left" if contradictory else "front")
+            provider.poll_once()
+        ambiguous=provider.resolve_sound_direction(utterance())
+        self.assertFalse(ambiguous["available"])
+        self.assertEqual(ambiguous["reason"],"utterance_sound_direction_ambiguous")
+
+    def test_post_vendor_head_aim_prelock_uses_fresh_observation_without_motion(self):
+        profile=make_profile()
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development",
+            "yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        provider,source,_=self.build(profile)
+        self.populate(provider,source)
+        result=provider.prelock_call(utterance())
+        self.assertEqual(result["status"],"locked",result)
+        self.assertTrue(result["target_lock_verified"])
+        self.assertTrue(result["native_target_lock_verified"])
+        self.assertTrue(result["motion_ready"])
+        self.assertEqual(result["target"]["association_scope"],"post_vendor_head_aim_single_person")
+        self.assertFalse(result["movement_requested"])
+        self.assertFalse(result["movement_started"])
+
     def test_call_event_id_is_stable_and_requires_bound_turn(self):
         first={**utterance(),"audio_instance_id":"audio-a","audio_start_sequence":100,"audio_end_sequence":130}
         self.assertEqual(call_event_id(first),call_event_id(dict(reversed(list(first.items())))))

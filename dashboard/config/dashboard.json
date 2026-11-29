@@ -11,6 +11,16 @@
     "range_tolerance_m": 0.2,
     "minimum_clearance_m": 0.65,
     "verified_max_speed_m_s": 0.30,
+    "development_direction_binding": {
+      "allow_unverified_timing": true,
+      "time_uncertainty_ms": 80,
+      "scope": "single_person_front_hemisphere_development"
+    },
+    "development_perception": {
+      "allow_receipt_timing": true,
+      "time_uncertainty_ms": 80,
+      "scope": "single_person_front_hemisphere_development"
+    },
     "motion_profile_evidence": {
       "verified": false,
       "evidence_id": null,
@@ -19,7 +29,18 @@
       "basis": "loaded vendor configuration global_params maxSpeed_ and autonomySpeed_",
       "limit_kind": "configured upper bound, not a measured displacement"
     },
-    "ros": {"scan_topic": "/HardwareLidar_topic", "camera_info_topic": "/camera/camera_info", "odom_topic": "/odom_combined", "camera_header_history_size": 300}
+    "ros": {
+      "scan_topic": "/HardwareLidar_topic",
+      "camera_info_topic": "/camera/camera_info",
+      "odom_topic": "/odom_combined",
+      "camera_header_history_size": 300,
+      "lidar_recovery": {
+        "stale_seconds": 0.8,
+        "retry_seconds": 5.0,
+        "timeout_seconds": 2.0,
+        "startup_grace_seconds": 2.0
+      }
+    }
   },
   "battery_history_seconds": 21600,
   "battery_history_sample_seconds": 15,

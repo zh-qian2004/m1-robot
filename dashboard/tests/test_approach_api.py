@@ -28,6 +28,8 @@ class ApproachApiTest(unittest.TestCase):
         self.native = mock.Mock()
         self.native.snapshot.return_value = {'owns_session': False, 'pending_start': False,
                                              'acceptance_outstanding': False, 'cleanup_pending': False}
+        self.native.prepare_perception.return_value = {'preparation_id': 'prep-1', 'perception_prepared': True}
+        self.native.stop_preparation.return_value = {'perception_prepared': False}
         self.motion = mock.Mock(commands={})
         self.motion.status.return_value = {'command': None, 'emergency': {'active': False}}
         self.motion.stop.return_value = {'accepted': True, 'completion_confirmed': False}
@@ -39,6 +41,18 @@ class ApproachApiTest(unittest.TestCase):
             'status': 'needs_target', 'movement_requested': False, 'movement_started': False,
             'reason': 'target_unavailable', 'blocking_reasons': ['target_unavailable'],
             'association': {'available': False, 'reason': 'target_unavailable'},
+        }
+        self.perception.resolve_sound_direction.return_value = {
+            'schema': 'm1-call-direction/v1', 'call_event_id': 'call-test',
+            'available': True, 'azimuth_deg': 35.0, 'sector': 'left',
+            'movement_requested': False, 'movement_started': False,
+            'head_command_requested': False,
+        }
+        self.perception.prelock_call.return_value = {
+            'schema': 'm1-caller-prelock/v1', 'call_event_id': 'call-test',
+            'status': 'locked', 'target_lock_verified': True,
+            'native_target_lock_verified': False, 'motion_ready': False,
+            'movement_requested': False, 'movement_started': False,
         }
         self.perception.profile = {}
         for key, value in {'APPROACH': self.approach, 'APPROACH_ROS': self.ros, 'APPROACH_SESSION': self.native,
@@ -182,6 +196,28 @@ class ApproachApiTest(unittest.TestCase):
         self.assertEqual(body['reason'], 'approach_busy')
         self.assertFalse(body['movement_started'])
         self.perception.resolve_call.assert_not_called()
+
+    def test_direction_resolution_is_read_only(self):
+        payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
+        result = asyncio.run(main.approach_direction(payload))
+        self.assertTrue(result['available'])
+        self.assertEqual(result['azimuth_deg'], 35.0)
+        self.perception.resolve_sound_direction.assert_called_once_with(payload.utterance)
+        self.approach.start.assert_not_called()
+        self.head.yield_head.assert_not_called()
+        self.motion.command.assert_not_called()
+
+    def test_prelock_only_prepares_vendor_target_and_never_starts_full_or_base(self):
+        payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
+        with mock.patch.object(main.asyncio, 'sleep', new=mock.AsyncMock()):
+            result = asyncio.run(main.approach_prelock(payload))
+        self.assertEqual(result['status'], 'locked')
+        self.assertFalse(result['motion_ready'])
+        self.native.prepare_perception.assert_called_once_with(timeout=2)
+        self.native.stop_preparation.assert_called_once_with(preparation_id='prep-1', timeout=2)
+        self.perception.prelock_call.assert_called_once_with(payload.utterance)
+        self.approach.start.assert_not_called()
+        self.motion.command.assert_not_called()
 
     def test_calibration_sample_compaction_removes_histories_but_keeps_current_evidence(self):
         sensors = {

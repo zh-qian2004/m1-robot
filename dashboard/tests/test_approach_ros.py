@@ -7,7 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from approach_ros import ApproachRosTransport, ApproachTransportError, _BusinessParameterPoller, BUSINESS_PARAMETER_NAMES
+from approach_ros import (ApproachRosTransport, ApproachTransportError,
+                          _BusinessParameterPoller, _LidarRecovery,
+                          BUSINESS_PARAMETER_NAMES)
 
 
 class Clock:
@@ -407,6 +409,52 @@ class BusinessParameterPollTest(unittest.TestCase):
         self.assertEqual(value['received_mono'],100.01)
         self.assertAlmostEqual(value['received_age_ms'],190.)
         self.assertAlmostEqual(value['age_ms'],200.)
+
+
+class LidarRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.clock=Clock()
+        self.owner=ApproachRosTransport(clock=self.clock,backend_factory=Backend)
+        self.futures=[]
+        self.ready=True
+        self.client=NS(service_is_ready=lambda:self.ready,call_async=self.send)
+        self.recovery=_LidarRecovery(self.owner,self.client,lambda:NS(),
+            stale_seconds=.8,retry_seconds=5,timeout_seconds=2,startup_grace_seconds=0)
+        self.addCleanup(self.recovery.close)
+
+    def send(self,_request):
+        future=Future();self.futures.append(future);return future
+
+    def test_stale_or_missing_scan_triggers_vendor_service_and_fresh_scan_suppresses_retry(self):
+        self.recovery.tick()
+        self.assertEqual(len(self.futures),1)
+        self.futures[0].set_result(NS(success=True,message='enabled'))
+        self.assertEqual(self.recovery.snapshot()['accepted'],1)
+        self.clock.value+=5
+        self.owner.observe_scan([1,2,3],frame_id='laser',angle_min=-1,angle_increment=1,
+            range_min=.01,range_max=10,stamp_seconds=1000,ros_now_seconds=1000)
+        self.recovery.tick()
+        self.assertEqual(len(self.futures),1)
+        self.assertTrue(self.recovery.snapshot()['scan_fresh'])
+        self.clock.value+=1
+        self.recovery.tick()
+        self.assertEqual(len(self.futures),2)
+
+    def test_timeout_rejection_and_service_absence_are_reported_without_overlap(self):
+        self.recovery.tick();self.recovery.tick()
+        self.assertEqual(len(self.futures),1)
+        self.clock.value+=2.1
+        self.recovery.tick()
+        self.assertTrue(self.futures[0].cancelled())
+        self.assertEqual(self.recovery.snapshot()['timeouts'],1)
+        self.clock.value+=5
+        self.ready=False
+        self.recovery.tick()
+        self.assertEqual(self.recovery.snapshot()['last_error'],'lidar_enable_service_unavailable')
+        self.clock.value+=5;self.ready=True;self.recovery.tick()
+        self.futures[-1].set_result(NS(success=False,message='busy'))
+        self.assertEqual(self.recovery.snapshot()['rejected'],1)
+        self.assertIn('busy',self.recovery.snapshot()['last_error'])
 
 
 if __name__ == "__main__":

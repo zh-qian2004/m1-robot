@@ -107,6 +107,100 @@ class _BusinessParameterPoller:
                 pending["future"].cancel()
 
 
+class _LidarRecovery:
+    """Idempotently ask the vendor driver to resume scans when they go stale."""
+    def __init__(self, owner, client, request_factory, *, stale_seconds=.8,
+                 retry_seconds=5., timeout_seconds=2., startup_grace_seconds=2.):
+        self.owner, self.client, self.request_factory = owner, client, request_factory
+        self.clock = owner.clock
+        self.stale = max(.2, float(stale_seconds))
+        self.retry = max(1., float(retry_seconds))
+        self.timeout = max(.2, float(timeout_seconds))
+        self.started = self.clock()
+        self.grace = max(0., float(startup_grace_seconds))
+        self.lock = threading.RLock()
+        self.pending = None
+        self.next_request = self.started + self.grace
+        self.closed = False
+        self.metrics = {"requests":0, "accepted":0, "timeouts":0, "rejected":0,
+                        "last_error":None, "last_request_mono":None,
+                        "last_response_mono":None, "last_scan_mono":None}
+
+    def _scan_fresh(self, now):
+        with self.owner.lock:
+            scan = self.owner.cache.get("scan") or {}
+            received = scan.get("received_mono")
+        if _finite(received):
+            self.metrics["last_scan_mono"] = received
+        return _finite(received) and 0 <= now-received <= self.stale
+
+    def tick(self):
+        with self.lock:
+            now = self.clock()
+            if self.closed:
+                return
+            if self.pending is not None and now >= self.pending["deadline"]:
+                pending, self.pending = self.pending, None
+                if pending["future"] is not None:
+                    pending["future"].cancel()
+                self.metrics["timeouts"] += 1
+                self.metrics["last_error"] = "lidar_enable_timeout"
+                self.next_request = now+self.retry
+            if self._scan_fresh(now):
+                self.metrics["last_error"] = None
+                return
+            if self.pending is not None or now < self.next_request:
+                return
+            self.next_request = now+self.retry
+            if not self.client.service_is_ready():
+                self.metrics["last_error"] = "lidar_enable_service_unavailable"
+                return
+            request = self.request_factory()
+            token = self.metrics["requests"]+1
+            self.metrics.update(requests=token, last_request_mono=now)
+            self.pending = {"token":token, "deadline":now+self.timeout, "future":None}
+            try:
+                future = self.client.call_async(request)
+                self.pending["future"] = future
+                future.add_done_callback(lambda result:self._response(token,result))
+            except Exception as error:
+                self.pending = None
+                self.metrics["rejected"] += 1
+                self.metrics["last_error"] = "lidar_enable_request_failed: "+str(error)
+
+    def _response(self, token, future):
+        with self.lock:
+            pending = self.pending
+            if self.closed or pending is None or pending["token"] != token:
+                return
+            self.pending = None
+            now = self.clock()
+            try:
+                result = future.result()
+                if result is None or result.success is not True:
+                    raise RuntimeError(getattr(result, "message", "vendor rejected lidar enable"))
+                self.metrics.update(accepted=self.metrics["accepted"]+1,
+                                    last_error=None, last_response_mono=now)
+            except Exception as error:
+                self.metrics["rejected"] += 1
+                self.metrics["last_error"] = "lidar_enable_rejected: "+str(error)
+
+    def snapshot(self):
+        with self.lock:
+            now = self.clock()
+            return {**self.metrics, "pending":self.pending is not None,
+                    "service":"/lidar_enable", "service_type":"std_srvs/srv/Trigger",
+                    "scan_fresh":self._scan_fresh(now), "stale_seconds":self.stale,
+                    "retry_seconds":self.retry, "startup_grace_seconds":self.grace}
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            pending, self.pending = self.pending, None
+            if pending is not None and pending["future"] is not None:
+                pending["future"].cancel()
+
+
 class ApproachTransportError(ValueError):
     def __init__(self, code, message, status_code=409):
         super().__init__(message)
@@ -498,6 +592,7 @@ class _RosBackend:
         from navigation_msgs.action import StartToNavigation
         from lifecycle_msgs.srv import GetState
         from rcl_interfaces.srv import GetParameters
+        from std_srvs.srv import Trigger
         from tf2_ros import Buffer, TransformListener
         self.rclpy, self.Goal = rclpy, StartToNavigation.Goal
         self.context = Context()
@@ -512,6 +607,14 @@ class _RosBackend:
         self.GetState = GetState
         self.business_parameter_client = self.node.create_client(GetParameters, "/business/get_parameters")
         self.business_poller = _BusinessParameterPoller(self.owner, self.business_parameter_client, GetParameters.Request)
+        self.lidar_enable_client = self.node.create_client(Trigger, "/lidar_enable")
+        recovery = self.config.get("lidar_recovery") or {}
+        self.lidar_recovery = _LidarRecovery(
+            self.owner, self.lidar_enable_client, Trigger.Request,
+            stale_seconds=recovery.get("stale_seconds", .8),
+            retry_seconds=recovery.get("retry_seconds", 5.),
+            timeout_seconds=recovery.get("timeout_seconds", 2.),
+            startup_grace_seconds=recovery.get("startup_grace_seconds", 2.))
         best = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         def stamp(message):
@@ -559,6 +662,7 @@ class _RosBackend:
             try:
                 with self.lock:
                     self.business_poller.tick()
+                    self.lidar_recovery.tick()
                     if time.monotonic() >= self.next_lifecycle and self.lifecycle_client.service_is_ready():
                         self.next_lifecycle = time.monotonic()+2
                         future = self.lifecycle_client.call_async(self.GetState.Request())
@@ -579,7 +683,8 @@ class _RosBackend:
                     "scan_publishers": self.node.count_publishers(self.config.get("scan_topic", "/HardwareLidar_topic")),
                     "pose_publishers": self.node.count_publishers("/tracked_pose"), "map_publishers": self.node.count_publishers("/map"),
                     "context_isolated": True, "domain_id": int(self.config.get("domain_id", 0)),
-                    "business_parameter_poll": self.business_poller.snapshot()}
+                    "business_parameter_poll": self.business_poller.snapshot(),
+                    "lidar_recovery": self.lidar_recovery.snapshot()}
 
     def lookup_transform(self, target, source, stamp_seconds):
         from rclpy.time import Time
@@ -654,6 +759,8 @@ class _RosBackend:
         self.stopping.set()
         if hasattr(self,"business_poller"):
             self.business_poller.close()
+        if hasattr(self,"lidar_recovery"):
+            self.lidar_recovery.close()
         if self.thread:
             self.thread.join(timeout=2)
         if self.node is not None:

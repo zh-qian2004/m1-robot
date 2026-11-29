@@ -106,6 +106,49 @@ class PersonFusionTest(unittest.TestCase):
         self.assertAlmostEqual(result["target"]["bearing_deg"], 0, delta=.1)
         self.assertIn("bearing_interval_deg", result["candidates"][0])
 
+    def test_stable_head_yaw_rotates_empirical_camera_bearing_into_base_frame(self):
+        values = fixture()
+        config, frame, scan, camera, transforms, sound = values
+        camera.pop("image_mapping")
+        camera["horizontal_bearing_model"] = {
+            "verified": True, "evidence_id": "synthetic-horizontal-holdout",
+            "kind": "detector_pixel_tangent_affine", "source_width": 640, "source_height": 480,
+            "tan_slope_per_pixel": 1/400, "tan_intercept": -0.8, "robot_bearing_sign": -1,
+        }
+        config["range_association_profile"].update(
+            mode="empirical_horizontal_bearing_lidar_2d", lidar_bearing_sign=1)
+        transforms["head_yaw_compensation"] = {
+            "enabled": True, "scope": "single_person_development",
+            "yaw_sign": 1, "max_abs_yaw_deg": 45,
+        }
+        for sample in transforms["head_pose_samples"]:
+            sample["yaw_deg"] = 30
+        sound["azimuth_deg"] = 30
+        for current in (scan, scan["history"][0]):
+            current["ranges"] = [5.0] * 121
+            for index in range(106, 119):
+                current["ranges"][index] = 2.0
+        result = self.resolve(values)
+        self.assertTrue(result["available"], result)
+        self.assertAlmostEqual(result["target"]["bearing_deg"], 30, delta=1)
+        head = result["target"]["evidence"]["head_pose"]
+        self.assertTrue(head["dynamic_head_extrinsics_supported"])
+        self.assertAlmostEqual(head["base_yaw_offset_deg"], 30)
+
+    def test_dynamic_head_yaw_is_bounded_and_must_be_stable(self):
+        for yaw, expected in ((50, "head_yaw_outside_development_scope"),
+                              (30, "head_pose_changed_during_window")):
+            values = fixture()
+            values[4]["head_yaw_compensation"] = {
+                "enabled": True, "scope": "single_person_development",
+                "yaw_sign": 1, "max_abs_yaw_deg": 45,
+            }
+            for sample in values[4]["head_pose_samples"]:
+                sample["yaw_deg"] = yaw
+            if expected == "head_pose_changed_during_window":
+                values[4]["head_pose_samples"][-1]["yaw_deg"] = 35
+            self.assertEqual(self.resolve(values)["reason"], expected)
+
     def test_missing_calibration_mapping_or_real_capture_time_is_unavailable(self):
         for modification, reason in [("camera", "camera_calibration_unavailable"),
                                      ("mapping", "image_mapping_unverified"),

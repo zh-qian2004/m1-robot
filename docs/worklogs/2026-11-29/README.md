@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-**有问题。** 2026-11-29 00:18 后用户将当前完成标准调整为实验室 MVP：单人位于机器人正前方，在 Agent 交互中唤醒机器人并说“过来”后，机器人明显前进一小段即可；安全性、鲁棒性和完整导航不阻塞第一版。机器人已经离开充电桩并装车，软件实现与唤醒链修复已发布；当前只差一次“唤醒 → 过来 → 位移 → 自动停止”的现场确认。
+**有问题。** 正前方固定前进 MVP 已于 02:09 实机通过；当前 Target 已升级为前半球 V2。新的缺口是前左/正前/前右尚未形成“本轮呼叫 → 声源引导 → 唯一人物与 LiDAR 预锁 → 厂家 FullPlan → 到达停止”的独立端到端成功证据。
 
 ## 已完成
 
@@ -75,4 +75,19 @@
 - Vision Service 回归：`37 passed`。
 
 证据：[视觉序列映射跨 epoch 审计](../../../artifacts/vision-sequence-mapping-audit-20261129/report.md)
+
+### 前半球 V2：呼叫方向、转头后几何与 LiDAR 自恢复
+
+- 确认厂家已有 `audioLocationHeadControlTree`：唤醒时读取 `audio_angle`、转成有符号角度并限幅到 ±38°，因此仓库复用厂家高层动作，不直接发布低层头部电机话题。
+- 新增 `POST /api/approach/direction`：只从本轮 utterance 的确定时间窗选取一致声源观测，生成稳定 `call_event_id`；背后方向返回 `caller_behind_not_supported`，不移动。
+- 新增 `POST /api/approach/prelock`：短暂准备厂家 polar 生产者，仅使用转头后的新鲜视觉/头姿/LiDAR 做单人预锁，不启动 FullPlan 或底盘。
+- `PersonFusion` 新增稳定头部 yaw 补偿：经验相机方位加实时 yaw 差后再与机身固定 LiDAR 关联；头姿在融合窗内变化、超出开发角度或 pitch 离开标定姿态均拒绝。
+- 新增单人实验室 development timing 门；它允许 80 ms 有界 receipt-time 参与首版演示，但输出保留 development scope，严格产品标定门仍未被宣称完成。
+- 新增 `/lidar_enable`（`std_srvs/srv/Trigger`）自守护：scan 超过 0.8 秒未更新时最多每 5 秒请求一次，禁止重叠请求，记录接受/拒绝/超时和最近 scan。
+- 实机首次检查时 scan 缺失；恢复器成功调用一次后，scan 序列持续增长，约 447 个有效点，`lidar_recovery.scan_fresh=true`。
+- 部署后 Dashboard PID `13529`；`/api/approach/direction` 冒烟验证返回新 schema 且 `movement_started=false`，本轮未启动 FullPlan 或底盘。
+- `/api/approach/prelock` 无效讲话冒烟确认厂家 `/audio_track/follow_polar_control` 可成功启用并由本次请求成功关闭；收尾 `perception_prepared=false`、控制器 `idle`、双轮速度 `0/0`。
+- Dashboard 完整回归：`351 passed, 8 skipped, 31 subtests passed`。
+
+设计说明：[前半球呼叫者预锁 V2](../../architecture/caller-prelock-v2.md)
 

@@ -29,6 +29,7 @@
     "max_age_seconds": 0.5,
     "max_skew_seconds": 0.25,
     "max_sound_age_seconds": 1.0,
+    "max_post_aim_sound_age_seconds": 10.0,
     "min_cluster_points": 3,
     "range_association_profile": {
       "allow_no_return_boundary": false,
@@ -158,6 +159,14 @@
       "verified": true,
       "yaw_deg": 0.3,
       "yaw_tolerance_deg": 2.0
+    },
+    "head_yaw_compensation": {
+      "enabled": true,
+      "scope": "single_person_development",
+      "yaw_sign": 1,
+      "max_abs_yaw_deg": 45.0,
+      "basis": "camera-relative empirical bearing plus stable HardwareHeadPosition yaw delta",
+      "field_validation_required": true
     },
     "lidar_frame": "laser_frame",
     "mic_frame": "base_link",

@@ -20,6 +20,7 @@ from person_fusion import PersonFusion
 
 SCHEMA = "m1-approach-perception-profile/v1"
 CALL_EVENT_SCHEMA = "m1-call-event/v1"
+CALL_DIRECTION_SCHEMA = "m1-call-direction/v1"
 def call_event_id(utterance):
     """Return a stable audit id for one captured voice turn.
 
@@ -408,7 +409,7 @@ class ApproachPerception:
         return {"start_mono":start-timing["bias_ms"]/1000, "end_mono":end-timing["bias_ms"]/1000,
                 "time_uncertainty_ms":timing["time_uncertainty_ms"], "timing":timing}
 
-    def _normal_time(self, item, name, received_key="received_mono"):
+    def _normal_time(self, item, name, received_key="received_mono", development=False):
         result = copy.deepcopy(item)
         timing = self._timing(name)
         stamp = next((result.get(key) for key in ("source_capture_mono", "captured_mono", "stamp_mono")
@@ -420,35 +421,50 @@ class ApproachPerception:
                 raise ValueError(name+"_timestamp_source_mismatch")
             if not _finite(uncertainty):
                 if not _verified(timing) or not _finite(timing.get("time_uncertainty_ms")):
-                    raise ValueError(name+"_capture_uncertainty_unverified")
-                uncertainty = timing["time_uncertainty_ms"]
+                    policy = self.config.get("development_perception") or {}
+                    bound = policy.get("time_uncertainty_ms")
+                    if not development or policy.get("allow_receipt_timing") is not True or not _finite(bound):
+                        raise ValueError(name+"_capture_uncertainty_unverified")
+                    uncertainty = float(bound)
+                else:
+                    uncertainty = timing["time_uncertainty_ms"]
             bias = timing.get("bias_ms", 0.) if _verified(timing) else 0.
-            if not _finite(bias) or not isinstance(kind, str) or "receipt" in kind or "unavailable" in kind:
+            if (not _finite(bias) or not isinstance(kind, str)
+                    or (("receipt" in kind or "unavailable" in kind) and not development)):
                 raise ValueError(name+"_capture_time_unavailable")
             stamp -= bias/1000
         else:
             received = result.get(received_key)
-            if not (_verified(timing) and _finite(timing.get("latency_bound_ms"))
+            if (_verified(timing) and _finite(timing.get("latency_bound_ms"))
                     and 0 <= timing["latency_bound_ms"] <= self.fusion.max_skew*2000 and _finite(received)):
-                raise ValueError(name+"_capture_time_unavailable")
-            uncertainty = timing["latency_bound_ms"]/2
-            stamp = received-uncertainty/1000
-            kind = "independently_bounded_receipt_interval"
+                uncertainty = timing["latency_bound_ms"]/2
+                stamp = received-uncertainty/1000
+                kind = "independently_bounded_receipt_interval"
+            else:
+                policy = self.config.get("development_perception") or {}
+                bound = policy.get("time_uncertainty_ms")
+                if (not development or policy.get("allow_receipt_timing") is not True
+                        or not _finite(bound) or not 0 <= bound <= self.fusion.max_skew*1000
+                        or not _finite(received)):
+                    raise ValueError(name+"_capture_time_unavailable")
+                uncertainty = float(bound)
+                stamp = received
+                kind = "local_receipt_single_person_development"
         if not _finite(uncertainty) or uncertainty < 0:
             raise ValueError(name+"_capture_uncertainty_unverified")
         result.update(source_capture_mono=stamp, source_time_uncertainty_ms=uncertainty,
                       source_timestamp_kind=kind, stamp_mono=stamp, time_uncertainty_ms=uncertainty, timestamp_kind=kind)
         return result
 
-    def _inputs(self, record, records):
+    def _inputs(self, record, records, development=False):
         vision = copy.deepcopy(record.get("vision") or {})
-        frame = self._normal_time(_frame(vision), "vision", "received_monotonic")
+        frame = self._normal_time(_frame(vision), "vision", "received_monotonic", development=development)
         if "result" in vision:
             vision["result"] = frame
         else:
             vision = frame
         sensors = record.get("sensors") or {}
-        scan = self._normal_time(sensors.get("scan") or {}, "lidar")
+        scan = self._normal_time(sensors.get("scan") or {}, "lidar", development=development)
         history, seen = [], {scan.get("sequence", scan.get("stamp_mono"))}
         for old in reversed(records):
             if old["collected_mono"] > record["collected_mono"]:
@@ -459,7 +475,7 @@ class ApproachPerception:
                 continue
             seen.add(key)
             try:
-                previous = self._normal_time(previous, "lidar")
+                previous = self._normal_time(previous, "lidar", development=development)
                 if previous["stamp_mono"] < scan["stamp_mono"]:
                     history.append(previous)
             except ValueError:
@@ -538,15 +554,223 @@ class ApproachPerception:
         payload.setdefault("pid", parent.get("pid"))
         return payload
 
-    def _resolve_record(self, record, records, sound=None, lock_context=None, now=None):
+    def resolve_sound_direction(self, utterance):
+        """Bind the command turn to one coarse front-hemisphere direction.
+
+        This boundary intentionally does not require a visible person.  The
+        vendor wake pipeline has already used the microphone angle to aim the
+        head; the repository only records which direction belongs to this call
+        and whether it is inside the supported front hemisphere.  Historical
+        ``recent_observation`` values retain their original analysis windows,
+        so they can be used only when that window is contained in this exact
+        utterance—not merely because they are the latest value.
+        """
+        event_id = call_event_id(utterance)
+        base = {
+            "schema": CALL_DIRECTION_SCHEMA,
+            "call_event_id": event_id,
+            "available": False,
+            "reason": None,
+            "movement_requested": False,
+            "movement_started": False,
+            "head_command_requested": False,
+        }
+        if self.closed:
+            return {**base, "reason": "perception_closed"}
+        records = self._records()
+        if not records:
+            return {**base, "reason": "perception_history_unavailable"}
+        if not isinstance(utterance, dict) or event_id is None:
+            return {**base, "reason": "captured_utterance_required"}
+        start, end = utterance.get("start_captured_mono"), utterance.get("end_captured_mono")
+        if (not _finite(start) or not _finite(end) or not 0 <= start < end <= self.clock()+.001
+                or end-start > self.max_utterance_seconds or self.clock()-end > self.history_seconds
+                or utterance.get("discontinuity") is not False):
+            return {**base, "reason": "utterance_capture_interval_invalid"}
+        development = self.config.get("development_direction_binding") or {}
+        development_timing = development.get("allow_unverified_timing") is True
         try:
-            vision, scan, camera, transforms = self._inputs(record, records)
+            utterance_timing = self._audio_timing_parameters("utterance", utterance.get("timing_source"))
+        except ValueError as error:
+            if not development_timing:
+                return {**base, "reason": str(error)}
+            uncertainty = development.get("time_uncertainty_ms", 80.0)
+            if not _finite(uncertainty) or not 0 <= uncertainty <= 250:
+                return {**base, "reason": "development_timing_policy_invalid"}
+            utterance_timing = {
+                "source": utterance.get("timing_source"), "evidence_id": None,
+                "bias_ms": 0.0, "time_uncertainty_ms": float(uncertainty),
+                "upstream_latency_verified": False,
+                "scope": "single_person_development",
+            }
+        rechunk = utterance.get("audio_rechunk_uncertainty_ms", 0.0)
+        if not _finite(rechunk) or rechunk < 0:
+            return {**base, "reason": "utterance_rechunk_uncertainty_unavailable"}
+        total_uncertainty = utterance_timing["time_uncertainty_ms"] + rechunk
+        start -= utterance_timing["bias_ms"]/1000
+        end -= utterance_timing["bias_ms"]/1000
+        inner_start, inner_end = start+total_uncertainty/1000, end-total_uncertainty/1000
+        if inner_start >= inner_end:
+            return {**base, "reason": "utterance_timing_uncertainty_exceeds_interval"}
+        uid = str(utterance["session_id"])+":"+str(utterance["turn_id"])
+        observations, seen, conflicts, timing_failures = [], set(), set(), []
+        for record in records:
+            current = record.get("sound") or {}
+            payloads = [current]
+            recent = self._recent_sound_payload(current)
+            if recent is not None:
+                payloads.append(recent)
+            for payload in payloads:
+                try:
+                    window = self._sound_window(payload)
+                except ValueError as error:
+                    raw = payload.get("analysis_window") or {}
+                    a, b = raw.get("start_mono"), raw.get("end_mono")
+                    if (not development_timing or not _finite(a) or not _finite(b)
+                            or not 0 < b-a <= 1):
+                        if payload.get("valid") is True:
+                            timing_failures.append(str(error))
+                        continue
+                    window = {
+                        "start_mono": a, "end_mono": b,
+                        "time_uncertainty_ms": utterance_timing["time_uncertainty_ms"],
+                        "timing": {"source": raw.get("timestamp_kind"),
+                                   "evidence_id": None, "bias_ms": 0.0,
+                                   "time_uncertainty_ms": utterance_timing["time_uncertainty_ms"],
+                                   "upstream_latency_verified": False,
+                                   "scope": "single_person_development"},
+                    }
+                a, b = window["start_mono"], window["end_mono"]
+                sound_uncertainty = window["time_uncertainty_ms"]/1000
+                if (b > record["collected_mono"]+.001
+                        or a-sound_uncertainty < inner_start-1e-9
+                        or b+sound_uncertainty > inner_end+1e-9):
+                    continue
+                if payload.get("candidate_accepted") is True and payload.get("candidate_label") is not None:
+                    conflicts.add(payload["candidate_label"])
+                value = self._sound_observation(payload, uid, corrected_window=window)
+                if value is None:
+                    continue
+                key = payload.get("observation_id") or (
+                    value["analysis_end_mono"], value.get("processing_version"),
+                    value.get("noise_profile_id"), value.get("azimuth_deg"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                observations.append(value)
+        if len(observations) < self.min_sound_observations:
+            return {**base,
+                    "reason": timing_failures[-1] if timing_failures else "utterance_sound_measurements_insufficient",
+                    "sound_measurements": len(observations)}
+        labels = {item.get("label") for item in observations}
+        versions = {(item.get("processing_version"), item.get("noise_profile_id")) for item in observations}
+        pids = {item.get("pid") for item in observations if item.get("pid") is not None}
+        angles = [float(item["azimuth_deg"]) for item in observations]
+        if len(pids) > 1:
+            return {**base, "reason": "sound_service_restarted"}
+        if (len(labels) != 1 or len(versions) != 1 or conflicts-labels
+                or any(abs((angle-angles[0]+180)%360-180) > 15 for angle in angles)):
+            return {**base, "reason": "utterance_sound_direction_ambiguous"}
+        sine = sum(math.sin(math.radians(value)) for value in angles)
+        cosine = sum(math.cos(math.radians(value)) for value in angles)
+        angle = math.degrees(math.atan2(sine, cosine))
+        angle = (angle+180)%360-180
+        if abs(angle) > 90:
+            return {**base, "reason": "caller_behind_not_supported",
+                    "azimuth_deg": angle, "sound_measurements": len(observations),
+                    "frame": observations[0].get("frame")}
+        return {**base,
+                "available": True, "reason": None, "azimuth_deg": angle,
+                "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
+                "frame": observations[0].get("frame"), "utterance_id": uid,
+                "sound_measurements": len(observations),
+                "analysis_interval_mono": [min(item["analysis_start_mono"] for item in observations),
+                                           max(item["analysis_end_mono"] for item in observations)],
+                "timing_scope": "single_person_development" if development_timing else "verified",
+                "vendor_head_aim": {
+                    "owner": "vendor_audio_wake_pipeline",
+                    "action": "AudioLocationHeadControl",
+                    "expected_yaw_deg": max(-38.0, min(38.0, angle)),
+                    "commanded_by_repository": False,
+                }}
+
+    def prelock_call(self, utterance):
+        """Resolve the caller after the vendor wake pipeline has aimed the head.
+
+        This is a no-base, single-person development boundary.  It consumes
+        fresh post-aim visual/head/LiDAR observations, while the sound angle
+        remains tied to the original call event.
+        """
+        direction = self.resolve_sound_direction(utterance)
+        result = {
+            "schema": "m1-caller-prelock/v1",
+            "call_event_id": direction.get("call_event_id"),
+            "status": "not_found",
+            "movement_requested": False,
+            "movement_started": False,
+            "direction": direction,
+            "target_lock_verified": False,
+            "native_target_lock_verified": False,
+            "motion_ready": False,
+            "reason": direction.get("reason"),
+            "association": None,
+        }
+        if not direction.get("available"):
+            self._remember(self._unavailable(result["reason"] or "call_direction_unavailable"))
+            return result
+        records = self._records()
+        interval = direction.get("analysis_interval_mono") or []
+        sound_end = interval[1] if len(interval) == 2 and _finite(interval[1]) else None
+        if sound_end is None:
+            result["reason"] = "bound_sound_interval_unavailable"
+            self._remember(self._unavailable(result["reason"]))
+            return result
+        sound = {
+            "valid": True, "calibrated": True,
+            "utterance_id": direction["utterance_id"],
+            "azimuth_deg": direction["azimuth_deg"], "frame": direction["frame"],
+            "stamp_mono": sum(interval)/2,
+            "timestamp_kind": "bound_call_analysis_interval",
+            "time_uncertainty_ms": max(0., (interval[1]-interval[0])*500),
+            "association_mode": "post_vendor_head_aim",
+        }
+        failures = []
+        # Newest successful synchronized observation wins.  Requiring the
+        # record to postdate the sound window prevents pre-turn camera frames
+        # from being relabelled as a post-aim lock.
+        for record in reversed(records):
+            if record.get("collected_mono", 0) <= sound_end:
+                continue
+            association = self._resolve_record(
+                record, records, sound=sound, now=record["collected_mono"],
+                development=True, association_mode="post_vendor_head_aim")
+            if association.get("available"):
+                result.update(
+                    status="locked", reason=None, association=association,
+                    target_lock_verified=association.get("target_lock_verified") is True,
+                    native_target_lock_verified=association.get("native_target_lock_verified") is True,
+                    motion_ready=association.get("native_target_lock_verified") is True,
+                    target=copy.deepcopy(association.get("target")),
+                    head_pose=copy.deepcopy(association.get("head_pose_evidence")))
+                self._remember(association)
+                return result
+            failures.append(association.get("reason"))
+        result["reason"] = failures[0] if failures else "fresh_post_aim_observation_unavailable"
+        result["blocking_reasons"] = sorted({reason for reason in failures if reason})
+        self._remember(self._unavailable(result["reason"], blocking_reasons=result["blocking_reasons"]))
+        return result
+
+    def _resolve_record(self, record, records, sound=None, lock_context=None, now=None,
+                        development=False, association_mode=None):
+        try:
+            vision, scan, camera, transforms = self._inputs(record, records, development=development)
             evaluation_time = record["collected_mono"] if now is None else now
             reference = transforms.get("head_reference") or {}
             earliest = min(_frame(vision)["source_capture_mono"], scan["stamp_mono"])
             for previous in scan["history"]:
                 earliest = min(earliest, previous["stamp_mono"])
-            if isinstance(sound, dict) and _finite(sound.get("stamp_mono")) and _finite(sound.get("time_uncertainty_ms")):
+            if (association_mode != "post_vendor_head_aim" and isinstance(sound, dict)
+                    and _finite(sound.get("stamp_mono")) and _finite(sound.get("time_uncertainty_ms"))):
                 earliest = min(earliest, sound["stamp_mono"]-sound["time_uncertainty_ms"]/1000)
             padding = reference.get("max_sample_gap_ms", self.fusion.max_skew*1000)
             if not _finite(padding) or padding < 0:
@@ -562,7 +786,8 @@ class ApproachPerception:
             transforms["head_pose_samples"] = list(samples.values())
             result = self.fusion.resolve(vision, scan, camera, transforms, sound_context=sound,
                 target_track_id=None if lock_context is None else lock_context.get("track_id"),
-                lock_context=lock_context, now_mono=record["collected_mono"] if now is None else now)
+                lock_context=lock_context, now_mono=record["collected_mono"] if now is None else now,
+                association_mode=association_mode)
         except (TypeError, KeyError, ValueError, OverflowError) as error:
             return self._unavailable(str(error))
         if not result.get("available"):

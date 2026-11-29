@@ -78,8 +78,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 负责人：Agent；当前无需用户操作。
 
-- [ ] 为 LiDAR 增加启动、装车状态变化和 scan 陈旧时的幂等 `/lidar_enable` 恢复机制。
-- [ ] 验证恢复后 scan 序列持续增长，并把陈旧原因暴露到 Dashboard，而不是只返回 `scan_unavailable`。
+- [x] 为 LiDAR 增加启动和 scan 陈旧时的幂等 `/lidar_enable` 恢复机制；装车变化通过同一个 scan 新鲜度门覆盖。
+- [x] 实机验证恢复后 scan 序列持续增长；`preflight.ros.lidar_recovery` 暴露请求、响应、错误、最近 scan 和新鲜状态。
 - [ ] 修复声源定位在 capture discontinuity 后长期没有 recent observation 的恢复路径。
 - [ ] 冻结机身坐标约定：`x` 向前、`y` 向左、水平角左正右负；所有声源、视觉、LiDAR 和运动命令统一使用该约定。
 - [ ] 增加一份只读运行时报告，同时列出 sound、vision、head、scan、vehicle 的新鲜度和坐标系。
@@ -91,8 +91,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent；优先复用已有录音，不默认新采集。
 
 - [ ] `m1_approach_caller` 创建或取得本轮 `call_event_id`、utterance id 和讲话时间窗。
-- [ ] 从同一时间窗选择声源观测，不使用“最近有一个方向”代替本轮绑定。
-- [ ] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
+- [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
+- [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
 - [ ] 用已有前/左/右及四方向手机录音执行离线回放，报告方向符号、扇区混淆和可用角度范围。
 - [ ] 若已有数据不能覆盖前半球边缘，再生成一个可复用采样计划；在确认缺口前不要求用户录新数据。
 
@@ -103,8 +103,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent
 
 - [ ] 新增搜索状态机：`aim_to_sound → wait_for_fresh_frame → local_sweep → locked/not_found`。
-- [ ] 首先把头部 yaw 指向粗声源方向；目标不在当前视野时，只在前半球内做有限左右扫描。
-- [ ] 搜索期间底盘保持停止，任何旧帧、头姿不一致或服务断开都不能产生人员锁。
+- [ ] 首先复用厂家唤醒时自动执行的 `AudioLocationHeadControl`（已确认角度输入和 ±38° 限幅）；目标仍不在视野时的有限左右补扫尚待实现。
+- [x] 新增 `/api/approach/prelock` 无底盘边界；只使用声源窗之后的新帧，头姿在融合窗内变化或服务断开均不能产生人员锁。
 - [ ] 单人场景选择与粗声源方向最一致的 `person` track，并保存 track id、epoch、框、视觉方位、头姿和证据时间。
 - [ ] 人物锁定后准备厂家 `/audio_track/follow_polar_control`，确认 `/audio_track/polar_target` 从 `target_lost` 恢复为有限角度/距离。
 - [ ] 将厂家 polar 与仓库 person + LiDAR 目标做有界几何一致性核对；不要求厂家接收外部 track id，但两条目标链必须指向同一个唯一人物。
@@ -117,9 +117,9 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 负责人：Agent
 
 - [ ] 复用已验证的经验视觉水平角映射和 `empirical_horizontal_bearing_lidar_2d` 簇关联。
-- [ ] 把实时头部 yaw 纳入视觉方位到 `base_link` 的转换，避免把转头后的画面仍当作正前方。
+- [x] 把实时头部 yaw 纳入视觉方位到 `base_link` 的转换，避免把转头后的画面仍当作正前方；当前符号配置为开发配置，等待三方向现场证据验收。
 - [ ] 用与人员角域相交的 LiDAR 前景簇估计距离，输出 `position_base_m`、不确定度、年龄和关联证据 id。
-- [ ] 建立 V2 development profile，只要求单人实验室目标一致性实际使用的相机映射、头姿、LiDAR 和声源字段；不让产品级时序门阻塞第一版演示。
+- [x] 建立 V2 development profile：保留严格产品门，同时允许单人实验室预锁使用有界 receipt-time 与稳定头姿补偿，并在输出中标明 development scope。
 - [ ] 用已有正前/左前联合会话和在线只读快照回放；新增右前证据仅在现有数据确实不能验证符号对称性时再采集。
 
 完成门槛：前左、正前、前右静态点都能输出同一 `base_link` 坐标约定下的有限 `(x,y)`，并判断同期厂家 polar 是否指向同一目标；方向符号正确，距离足以区分“需要移动”和“已经在身边”。

@@ -488,6 +488,53 @@ async def approach_resolve(payload: ApproachResolveRequest):
     return await asyncio.to_thread(APPROACH_PERCEPTION.resolve_call, payload.utterance)
 
 
+@app.post("/api/approach/direction")
+async def approach_direction(payload: ApproachResolveRequest):
+    """Bind this call to a coarse front-hemisphere direction; never moves."""
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={
+            "schema": "m1-call-direction/v1",
+            "available": False,
+            "reason": "approach_busy",
+            "movement_requested": False,
+            "movement_started": False,
+            "head_command_requested": False,
+        })
+    return await asyncio.to_thread(APPROACH_PERCEPTION.resolve_sound_direction, payload.utterance)
+
+
+@app.post("/api/approach/prelock")
+async def approach_prelock(payload: ApproachResolveRequest):
+    """Enable the vendor polar producer briefly and prelock without base motion."""
+    if APPROACH.snapshot().get("active"):
+        return JSONResponse(status_code=409, content={
+            "schema": "m1-caller-prelock/v1", "status": "not_found",
+            "reason": "approach_busy", "movement_requested": False,
+            "movement_started": False, "motion_ready": False,
+        })
+    preparation = None
+    try:
+        preparation = await asyncio.to_thread(APPROACH_SESSION.prepare_perception, timeout=2)
+        # The producer must publish a frame newer than the enable response.
+        await asyncio.sleep(.8)
+        result = await asyncio.to_thread(APPROACH_PERCEPTION.prelock_call, payload.utterance)
+        result["vendor_preparation"] = copy.deepcopy(preparation)
+        return result
+    except (RuntimeError, ValueError) as error:
+        return JSONResponse(status_code=409, content={
+            "schema": "m1-caller-prelock/v1", "status": "not_found",
+            "reason": "vendor_perception_preparation_failed",
+            "detail": str(error), "movement_requested": False,
+            "movement_started": False, "motion_ready": False,
+        })
+    finally:
+        if isinstance(preparation, dict):
+            with suppress(RuntimeError, ValueError):
+                await asyncio.to_thread(
+                    APPROACH_SESSION.stop_preparation,
+                    preparation_id=preparation.get("preparation_id"), timeout=2)
+
+
 @app.get("/api/approach/preflight")
 async def approach_preflight():
     # Inspection only: never starts a vendor interaction session or moves a base.

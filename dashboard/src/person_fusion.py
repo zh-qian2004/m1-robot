@@ -107,7 +107,7 @@ def _camera_box(track, frame, camera):
     return result
 
 
-def _bearing_interval(track, frame, camera):
+def _bearing_interval(track, frame, camera, base_yaw_offset_deg=0.0):
     box = track.get("bbox_normalized")
     _require(isinstance(box, dict) and all(_number(box.get(k)) for k in ("x1", "y1", "x2", "y2")), "invalid_person_box")
     _require(0 <= box["x1"] < box["x2"] <= 1 and 0 <= box["y1"] < box["y2"] <= 1, "invalid_person_box")
@@ -118,7 +118,8 @@ def _bearing_interval(track, frame, camera):
              and model.get("source_height") == frame.get("source_height"), "horizontal_bearing_model_mismatch")
     slope, intercept, sign = model.get("tan_slope_per_pixel"), model.get("tan_intercept"), model.get("robot_bearing_sign")
     _require(_number(slope) and slope > 0 and _number(intercept) and sign in (-1, 1), "invalid_horizontal_bearing_model")
-    values = [sign * math.degrees(math.atan(slope * box[key] * frame["source_width"] + intercept))
+    _require(_number(base_yaw_offset_deg), "invalid_head_yaw_compensation")
+    values = [base_yaw_offset_deg + sign * math.degrees(math.atan(slope * box[key] * frame["source_width"] + intercept))
               for key in ("x1", "x2")]
     return [min(values), max(values)]
 
@@ -234,18 +235,46 @@ class PersonFusion:
         max_gap = reference["max_sample_gap_ms"]/1000
         _require(now-latest <= max_gap and all(0 < right["received_mono"]-left["received_mono"] <= max_gap+1e-9
             for left, right in zip(window, window[1:])), "head_pose_feedback_gap")
-        for sample in window:
-            _require(_angle_difference(sample["yaw_deg"], reference["yaw_deg"]) <= reference["yaw_tolerance_deg"]
-                     and abs(sample["pitch_deg"]-reference["pitch_deg"]) <= reference["pitch_tolerance_deg"], "outside_calibrated_head_pose")
-        _require(all(_angle_difference(sample["yaw_deg"], window[0]["yaw_deg"]) <= reference["yaw_tolerance_deg"]
-                     and abs(sample["pitch_deg"]-window[0]["pitch_deg"]) <= reference["pitch_tolerance_deg"]
-                     for sample in window), "head_pose_changed_during_window")
+        compensation = transforms.get("head_yaw_compensation") or {}
+        dynamic = compensation.get("enabled") is True
+        if dynamic:
+            # The empirical camera model produces a bearing relative to the
+            # calibrated straight-ahead head pose.  A stable yaw is therefore
+            # sufficient to rotate that interval into base_link; pitch remains
+            # constrained because a 2-D LiDAR cannot compensate vertical aim.
+            _require(compensation.get("scope") == "single_person_development"
+                     and compensation.get("yaw_sign") in (-1, 1)
+                     and _number(compensation.get("max_abs_yaw_deg"))
+                     and 0 < compensation["max_abs_yaw_deg"] <= 90,
+                     "head_yaw_compensation_unverified")
+            _require(all(abs(sample["pitch_deg"]-reference["pitch_deg"])
+                         <= reference["pitch_tolerance_deg"] for sample in window),
+                     "outside_calibrated_head_pitch")
+            _require(all(abs((sample["yaw_deg"]-window[0]["yaw_deg"]+180)%360-180)
+                         <= reference["yaw_tolerance_deg"]
+                         and abs(sample["pitch_deg"]-window[0]["pitch_deg"])
+                         <= reference["pitch_tolerance_deg"] for sample in window),
+                     "head_pose_changed_during_window")
+            yaw_delta = (ordered[-1]["yaw_deg"]-reference["yaw_deg"]+180)%360-180
+            _require(abs(yaw_delta) <= compensation["max_abs_yaw_deg"],
+                     "head_yaw_outside_development_scope")
+            base_yaw_offset = compensation["yaw_sign"] * yaw_delta
+        else:
+            for sample in window:
+                _require(_angle_difference(sample["yaw_deg"], reference["yaw_deg"]) <= reference["yaw_tolerance_deg"]
+                         and abs(sample["pitch_deg"]-reference["pitch_deg"]) <= reference["pitch_tolerance_deg"], "outside_calibrated_head_pose")
+            _require(all(_angle_difference(sample["yaw_deg"], window[0]["yaw_deg"]) <= reference["yaw_tolerance_deg"]
+                         and abs(sample["pitch_deg"]-window[0]["pitch_deg"]) <= reference["pitch_tolerance_deg"]
+                         for sample in window), "head_pose_changed_during_window")
+            base_yaw_offset = 0.0
         return {"reference_evidence_id":reference["evidence_id"], "reference_yaw_deg":reference["yaw_deg"],
             "reference_pitch_deg":reference["pitch_deg"], "latest_yaw_deg":ordered[-1]["yaw_deg"],
             "latest_pitch_deg":ordered[-1]["pitch_deg"], "feedback_age_ms":max(0.,now-latest)*1000,
             "samples":len(window), "coverage_start_mono":window[0]["received_mono"],
             "coverage_end_mono":latest, "timing_basis":"profile_verified_receipt_time_feedback",
-            "dynamic_head_extrinsics_supported":False}
+            "dynamic_head_extrinsics_supported":dynamic,
+            "base_yaw_offset_deg":base_yaw_offset,
+            "compensation_scope":compensation.get("scope") if dynamic else None}
 
     def _range(self, scan, box, camera, transforms, camera_from_base, base_from_lidar, policy):
         _require(scan.get("frame_id") == transforms.get("lidar_frame"), "lidar_transform_frame_mismatch")
@@ -357,7 +386,8 @@ class PersonFusion:
                 "bearing_interval_deg": interval}
 
     def resolve(self, vision, scan, camera, transforms, sound_context=None,
-                target_track_id=None, lock_context=None, now_mono=None):
+                target_track_id=None, lock_context=None, now_mono=None,
+                association_mode=None):
         now = time.monotonic() if now_mono is None else now_mono
         base = {"available": False, "reason": None, "candidates": [], "target": None,
                 "association_scope": "sound_visual_candidate", "identity_verified": False}
@@ -386,7 +416,8 @@ class PersonFusion:
             _require(previous, "range_history_unavailable")
             pt, past = max(previous, key=lambda item: item[0])
             window_start, window_end = min(pt, st-su, vt-vu), max(st+su, vt+vu)
-            if isinstance(sound_context, dict):
+            post_aim = association_mode == "post_vendor_head_aim"
+            if isinstance(sound_context, dict) and not post_aim:
                 sound_stamp = sound_context.get("stamp_mono", sound_context.get("source_capture_mono"))
                 sound_uncertainty = sound_context.get("time_uncertainty_ms", sound_context.get("source_time_uncertainty_ms"))
                 if _number(sound_stamp) and _number(sound_uncertainty) and sound_uncertainty >= 0:
@@ -402,7 +433,9 @@ class PersonFusion:
                 try:
                     _require(track.get("tracking_epoch", frame["tracking_epoch"]) == frame["tracking_epoch"], "track_epoch_mismatch")
                     if policy.get("mode") == "empirical_horizontal_bearing_lidar_2d":
-                        box = _bearing_interval(track, frame, camera)
+                        box = _bearing_interval(
+                            track, frame, camera,
+                            base["head_pose_evidence"].get("base_yaw_offset_deg", 0.0))
                         current = self._range_bearing(scan, box, transforms, bfl, policy)
                         before = self._range_bearing(past, box, transforms, bfl, policy)
                         box_key = "bearing_interval_deg"
@@ -445,8 +478,14 @@ class PersonFusion:
             else:
                 _require(isinstance(sound_context, dict) and sound_context.get("valid") is True
                          and sound_context.get("calibrated") is True and bool(sound_context.get("utterance_id")), "current_utterance_sound_unavailable")
-                at, au = self._time(sound_context, now, "sound")
-                _require(now-at <= self.sound_age and abs(at-vt)+au+vu <= self.max_skew, "utterance_vision_time_mismatch")
+                if post_aim:
+                    at = sound_context.get("stamp_mono")
+                    _require(_number(at) and at <= vt and now-at <= float(
+                        self.config.get("max_post_aim_sound_age_seconds", 10.0)),
+                        "post_aim_sound_stale")
+                else:
+                    at, au = self._time(sound_context, now, "sound")
+                    _require(now-at <= self.sound_age and abs(at-vt)+au+vu <= self.max_skew, "utterance_vision_time_mismatch")
                 _require(sound_context.get("frame") == transforms.get("mic_frame")
                          and _number(sound_context.get("azimuth_deg")), "sound_frame_unavailable")
                 mic = _matrix(transforms.get("T_base_from_mic"))
@@ -462,7 +501,8 @@ class PersonFusion:
                 _require(len(compatible) == 1, "sound_visual_ambiguous" if compatible else "sound_visual_mismatch")
                 chosen = compatible[0]
                 utterance_id = sound_context["utterance_id"]
-                payload = [utterance_id, at, frame["tracking_epoch"], chosen["track_id"], frame.get("source_frame_sequence")]
+                payload = [utterance_id, at, frame["tracking_epoch"], chosen["track_id"],
+                           frame.get("source_frame_sequence"), association_mode]
                 association_id = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()[:24]
             point = chosen["point"]
             lock = {"schema": "m1-person-geometric-lock/v1", "association_evidence_id": association_id,
@@ -474,7 +514,8 @@ class PersonFusion:
                       "distance_m": chosen["distance_m"], "bearing_deg": math.degrees(math.atan2(point[1], point[0])),
                       "age_ms": (now-min(st, vt))*1000, "uncertainty_m": chosen["uncertainty_m"],
                       "range_scope": "projected_lidar_surface_candidate", "identity_verified": False,
-                      "association_scope": "sound_visual_candidate", "evidence": chosen["evidence"], "lock_context": lock}
+                      "association_scope": "post_vendor_head_aim_single_person" if post_aim else "sound_visual_candidate",
+                      "evidence": chosen["evidence"], "lock_context": lock}
             target["evidence"]["head_pose"] = base["head_pose_evidence"]
             base.update(available=True, target=target, lock_context=lock)
         except FusionUnavailable as error:
