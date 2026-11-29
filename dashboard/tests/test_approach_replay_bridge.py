@@ -167,7 +167,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 "discontinuity":False, "timing_source":"ros_arrival_rechunked",
                 "audio_rechunk_uncertainty_ms":20.}})
         self.assertEqual(status, 409, result)
-        self.assertIn("Visual centering target identity changed", result["error"]["message"])
+        self.assertIn("Visual centering residual exceeds tolerance", result["error"]["message"])
         self.assertFalse(bridge.head.controller.last_search["completed"])
         self.assertEqual([row["action"] for row in bridge.head.calls],
                          ["HeadOnly.start", "HeadOnly.stop", "head_move"])

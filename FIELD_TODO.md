@@ -13,12 +13,12 @@
 
 ## WAITING_AGENT
 
-### FIELD-V2-01F 前左真实接近复测
+### FIELD-V2-01G 前左真实接近复测
 
 停止合同、有限补扫、视觉快速路径和校准视觉居中均已部署。厂家HeadOnly停止后俯仰复位的适配已修复；
 大角度水平转头导致detector重编号时，只允许一次方向一致迁移，纯俯仰恢复换人会拒绝。
-上一轮已证明讲话转写准确，但模型只口头答应、没有调用靠近工具。该入口已改为确定性后备触发；
-下一次自然呼叫用于确认Dashboard任务、预锁和FullPlan真实启动，不重复采集数据。
+上一轮已证明入口会创建Dashboard任务并完成左转居中，但tracker在准备阶段再次换号。稳定同人重编号门
+现已部署；下一次自然呼叫用于确认人物—LiDAR—polar预锁和FullPlan真实启动，不重复采集数据。
 呼叫者需面向机器人，因为厂家polar日志证明其目标入口依赖人脸。
 
 ### FIELD-V2-02 厂家 FullPlan 三方向受限靠近验证
@@ -30,6 +30,14 @@
 目的：在约 `+75°/+35°/0°/-35°/-75°` 五个前半球代表点各完成一次呼叫、搜索、接近和当前0.3米目标的到达停止。依赖前两项通过以及Agent工具已切换到V2；转为READY时会一次写清全部站位、呼叫内容、成功标准和重试规则。
 
 ## COMPLETED
+
+### FIELD-V2-01F 前左真实接近复测（定位到准备阶段track再次重编号）
+
+已完成：本轮模型调用`m1_approach_caller`并创建operation。头部从约`0.3°`转到左侧`32.9°`，
+同一tracking epoch内唯一人物从track `1226`迁移到`1233`；polar准备期间tracker再次换号，旧预锁以
+`head_search_target_changed`停止。FullPlan未启动、行程为0。现已部署稳定重编号门：同epoch、连续
+至少3帧/150 ms、唯一confirmed person、头姿稳定且机身方位误差≤5°才迁移；真正换人仍拒绝。
+证据见[`artifacts/v2-prelock-track-churn-20261130/report.md`](artifacts/v2-prelock-track-churn-20261130/report.md)。
 
 ### FIELD-V2-01E 前左真实接近验收（定位到模型未调用工具）
 

@@ -64,9 +64,13 @@ class ExternalSources:
         # robot approaches. Keeping a fixed image angle would manufacture a
         # shrinking person and incorrectly fail close-range cluster width gates.
         half_angle = math.degrees(math.atan2(.105, self.distance)) + .3
+        # A changed-target scenario represents another physical person, not
+        # tracker churn for the same centered person. Keep it visibly off the
+        # original call direction so the production reassociation gate rejects.
+        person_offset = 20. if getattr(self.bridge, "replace_search_target", False) else 0.
         pixels = [(math.tan(math.radians(angle)) / model["robot_bearing_sign"]
                    - model["tan_intercept"]) / model["tan_slope_per_pixel"]
-                  for angle in (-half_angle, half_angle)]
+                  for angle in (person_offset-half_angle, person_offset+half_angle)]
         track_id = 8 if getattr(self.bridge, "replace_search_target", False) else 7
         visible = now >= self.bridge.person_visible_at
         tracks = [] if self.lost or not visible else [{

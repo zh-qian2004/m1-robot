@@ -1161,9 +1161,15 @@ class ApproachPerception:
             latest_people = _people(latest_vision)
             if (len(latest_people) != 1 or latest_people[0].get("track_id") != identity["track_id"]
                     or _frame(latest_vision).get("tracking_epoch") != identity["tracking_epoch"]):
-                result["reason"] = "head_search_target_changed"
-                self._remember(self._unavailable(result["reason"]))
-                return result
+                transition = self._stable_prelock_identity_transition(
+                    direction, records, sound_end)
+                if transition is None:
+                    result["reason"] = "head_search_target_changed"
+                    self._remember(self._unavailable(result["reason"]))
+                    return result
+                identity = transition["to_identity"]
+                direction["search_target_identity"] = copy.deepcopy(identity)
+                direction["prelock_identity_transition"] = transition
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
@@ -1195,6 +1201,93 @@ class ApproachPerception:
         result["blocking_reasons"] = sorted({reason for reason in failures if reason})
         self._remember(self._unavailable(result["reason"], blocking_reasons=result["blocking_reasons"]))
         return result
+
+    def _stable_prelock_identity_transition(self, direction, records, anchor_mono):
+        """Accept detector churn only when one physical, centered target persists.
+
+        A large owned camera turn can cause the short-lived tracker ID selected
+        during centering to expire once more while vendor polar preparation is
+        starting.  In the single-person development scope this is not a new
+        identity when the replacement is the only confirmed person for several
+        independent frames, remains in the same tracker epoch and resolves to
+        the same calibrated base bearing.  One frame, a new epoch, an off-axis
+        replacement or unstable head feedback still fails closed.
+        """
+        identity = direction.get("search_target_identity") or {}
+        if (direction.get("timing_scope") != "local_visual_search_single_person_development"
+                or identity.get("track_id") is None or not identity.get("tracking_epoch")
+                or not _finite(anchor_mono) or not records):
+            return None
+        latest_vision = records[-1].get("vision") or {}
+        latest_frame = _frame(latest_vision)
+        latest_people = _people(latest_vision)
+        if (latest_vision.get("available") is not True or latest_vision.get("stale") is True
+                or len(latest_people) != 1
+                or latest_people[0].get("track_state") != "confirmed"
+                or latest_frame.get("tracking_epoch") != identity["tracking_epoch"]
+                or latest_people[0].get("tracking_epoch") != identity["tracking_epoch"]
+                or latest_people[0].get("track_id") is None
+                or latest_people[0].get("track_id") == identity["track_id"]):
+            return None
+        replacement = latest_people[0]["track_id"]
+        run = []
+        for record in reversed(records):
+            if record.get("collected_mono", 0) <= anchor_mono:
+                break
+            vision = record.get("vision") or {}
+            frame = _frame(vision)
+            people = _people(vision)
+            if (vision.get("available") is not True or vision.get("stale") is True
+                    or len(people) != 1 or people[0].get("track_state") != "confirmed"
+                    or frame.get("tracking_epoch") != identity["tracking_epoch"]
+                    or people[0].get("tracking_epoch") != identity["tracking_epoch"]
+                    or people[0].get("track_id") != replacement):
+                break
+            head = (record.get("sensors") or {}).get("head") or {}
+            if not all(_finite(head.get(key)) for key in ("received_mono", "yaw_deg", "pitch_deg")):
+                return None
+            run.append((record, frame, people[0], head))
+        sequences = {frame.get("source_frame_sequence") for _, frame, _, _ in run}
+        receipts = [frame.get("received_monotonic") for _, frame, _, _ in run]
+        if (len(run) < 3 or len(sequences) < 3 or not all(_finite(value) for value in receipts)
+                or max(receipts)-min(receipts) < .15):
+            return None
+        yaws = [head["yaw_deg"] for _, _, _, head in run]
+        pitches = [head["pitch_deg"] for _, _, _, head in run]
+        if max(yaws)-min(yaws) > 1 or max(pitches)-min(pitches) > 1:
+            return None
+        transforms = self.profile.get("transforms") or {}
+        reference = transforms.get("head_reference") or {}
+        compensation = transforms.get("head_yaw_compensation") or {}
+        sign = compensation.get("yaw_sign")
+        expected = direction.get("azimuth_deg")
+        if (compensation.get("enabled") is not True
+                or compensation.get("scope") != "single_person_development"
+                or sign not in (-1, 1) or not _finite(reference.get("yaw_deg"))
+                or not _finite(expected)):
+            return None
+        errors = []
+        try:
+            for _, frame, person, head in run:
+                bearing = _bearing_center(person, frame, self.profile.get("camera") or {},
+                    (head["yaw_deg"]-reference["yaw_deg"])*sign)
+                errors.append(abs((bearing-expected+180)%360-180))
+        except (FusionUnavailable, ValueError, KeyError, TypeError):
+            return None
+        tolerance = 5.
+        if not errors or max(errors) > tolerance:
+            return None
+        return {
+            "confirmed": True,
+            "basis": "stable_single_person_post_centering_direction_consistency",
+            "from_identity": copy.deepcopy(identity),
+            "to_identity": {"track_id": replacement,
+                            "tracking_epoch": identity["tracking_epoch"]},
+            "frame_count": len(run),
+            "span_ms": round((max(receipts)-min(receipts))*1000, 1),
+            "max_direction_error_deg": max(errors),
+            "tolerance_deg": tolerance,
+        }
 
     def _resolve_record(self, record, records, sound=None, lock_context=None, now=None,
                         development=False, association_mode=None):

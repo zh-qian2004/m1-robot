@@ -153,13 +153,35 @@ class VisualAimTest(unittest.TestCase):
                 # completed search remains an anchor for newer actual geometry.
                 self.assertFalse(provider.visual_aim(search["visual_evidence"])["available"])
                 result = provider.prelock_call(fixtures.utterance(), vendor_head_search=search)
+                self.assertTrue(result["available"], result)
+                self.assertTrue(result["native_target_lock_verified"])
+                self.assertEqual(result["direction"]["association_anchor_mono"], 9.81)
                 if changed:
-                    self.assertFalse(result["available"], result)
-                    self.assertEqual(result["reason"], "head_search_target_changed")
-                else:
-                    self.assertTrue(result["available"], result)
-                    self.assertTrue(result["native_target_lock_verified"])
-                    self.assertEqual(result["direction"]["association_anchor_mono"], 9.81)
+                    transition = result["direction"]["prelock_identity_transition"]
+                    self.assertEqual(transition["from_identity"]["track_id"], 1)
+                    self.assertEqual(transition["to_identity"]["track_id"], 2)
+                    self.assertGreaterEqual(transition["frame_count"], 3)
+
+    def test_prelock_track_transition_requires_three_stable_direction_consistent_frames(self):
+        provider, source, _, search = self.centered_search()
+        source.set_frame(10.1, sound_valid=False, track_id=2)
+        provider.poll_once()
+        one = provider.prelock_call(fixtures.utterance(), vendor_head_search=search)
+        self.assertEqual(one["reason"], "head_search_target_changed")
+        for now in (10.2, 10.3):
+            source.set_frame(now, sound_valid=False, track_id=2)
+            provider.poll_once()
+        stable = provider.prelock_call(fixtures.utterance(), vendor_head_search=search)
+        self.assertTrue(stable["available"], stable)
+        source.set_frame(10.4, sound_valid=False, track_id=3)
+        source.vision["result"]["tracks"][0]["bbox_normalized"].update(x1=.7, x2=.8)
+        provider.poll_once()
+        for now in (10.5, 10.6):
+            source.set_frame(now, sound_valid=False, track_id=3)
+            source.vision["result"]["tracks"][0]["bbox_normalized"].update(x1=.7, x2=.8)
+            provider.poll_once()
+        changed = provider.prelock_call(fixtures.utterance(), vendor_head_search=search)
+        self.assertEqual(changed["reason"], "head_search_target_changed")
 
     def test_controlled_single_person_track_transition_becomes_the_prelock_identity(self):
         provider, source, _, search = self.centered_search()
