@@ -20,7 +20,7 @@
 
 **有问题。** 正前方固定前进 MVP 已于 2026-11-29 02:09 实机通过，但新的前半球 V2 尚未形成“呼叫 → 搜索 → 正确人员关联 → 厂家目标一致性 → 规划接近 → 到达停止”的端到端成功证据。
 
-这不是既有正前方基线回归：旧版 1.5 秒固定前进已经实机通过，但当前发布版已停止把它作为“过来”的默认实现。现在 `m1_approach_caller` 已接通本轮呼叫绑定、厂家 HeadOnly、预锁门和 FullPlan；缺口是前左/正前/前右尚未形成真实规划接近和到达停止证据。
+这不是既有正前方基线回归：旧版 1.5 秒固定前进已经实机通过，但当前发布版已停止把它作为“过来”的默认实现。现在 `m1_approach_caller` 已接通本轮呼叫绑定、厂家 HeadOnly、预锁门和 FullPlan；最近一次前左实测暴露的 local-ASR 同句命令丢失和相邻 speaker 片段误判已修复并发布，缺口仍是前左/正前/前右尚未形成真实规划接近和到达停止证据。
 
 ## 3. V2 最短实现方案（厂家执行优先）
 
@@ -92,7 +92,8 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 - [x] `m1_approach_caller` 精确取得当前 tool-call 对应的 turn utterance；Dashboard 从该讲话时间窗生成稳定 `call_event_id` 和 utterance id。缺失或被新轮次覆盖时 fail closed。
 - [x] speaker 片段关联改为必须与当前 turn 在 receive-time 上真实重叠；3 秒音频 pre-roll 只用于保留语音开头，不再把机器人上一句 TTS 尾声绑定到用户本轮“过来”。
-- [x] 唤醒词改为纯本地控制信号：待机时预热 Realtime，检测前关键词缓存不送入模型，检测后的命令音频继续缓存，避免约 5 秒问候播报与“过来”命令重叠。
+- [x] 唤醒词改为纯本地控制信号：待机时预热 Realtime；快速 KWS 和仅含关键词的 local-ASR 结果不送入模型；local-ASR 若识别到“你好M1，过来”这类同一句命令，只重放估算的关键词后缀，避免把命令与关键词一起清掉。
+- [x] 当前命令被 speaker VAD 切成多个片段时，只要所有片段都唯一重叠当前 turn、属于同一音频流且间隔不超过 500 ms，就合并为一个讲话窗；跨 turn、跨流或长间隔继续 fail closed。
 - [x] 从同一时间窗选择声源观测；recent observation 只有保留原始分析窗并完全落在本轮讲话内才可使用。
 - [x] 把声源结果规一化到机身前半球；超出 `[-90°, +90°]` 时返回 `caller_behind_not_supported`，不得移动。
 - [x] 短指令内自研 DOA 不足时，只允许使用本地刚执行、feedback `5`、正常 stop 且带单调时钟锚点的厂家 HeadOnly 人员结果；以实际头部 yaw 作为单人粗方向，客户端不能注入该后备证据。
@@ -162,7 +163,7 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 - [x] 新路线禁止静默回退到固定前进；无可信 turn、方向或预锁时明确返回未移动。
 - [x] 旧固定前进已从 `m1_approach_caller` 生产默认移除；通用有限时长 `m1_move` 仍保留为独立诊断能力。
 - [x] 工具结果只向实时模型投影 `searching`、`moving`、`arrived`、`not_found` 和必要的可操作原因；传感器、track、规划器、内部状态与任务 ID 只留在日志/诊断接口，对话不得把“命令已受理”说成“已经到达”。
-- [x] 全链入口以版本化 release `edge-20261129-072545-fa27703-33e3de2b` 发布；Client Action 时限由 5 秒扩为 20 秒，厂家 HeadOnly 后备方向已接入；此前全链版、预锁版和固定前进版均保留可回滚。
+- [x] 全链入口最新以版本化 release `edge-20261129-085737-fa27703-c0e1a49b` 发布；Client Action 时限为 20 秒，厂家 HeadOnly 后备方向、local-ASR 同句命令保留和相邻讲话片段合并均已接入；此前全链版、预锁版和固定前进版均保留可回滚。
 
 完成门槛：语音调用、状态、取消和 Dashboard operation 使用同一个任务 id；Agent 重连不会遗留无主运动。
 
@@ -189,9 +190,9 @@ OpenAPI Follow `ID` 只是占位，ROS Action 也不接收 track id/ROI；这限
 
 ## 6. 当前立即执行顺序
 
-Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。前三次前左实测均到达 HeadOnly/预锁阶段；首次暴露的工具超时与 DOA 硬门、第二次的瞬时 `lidar_stale` 与 lifecycle 发布缺口、第三次的异步视觉—LiDAR 配对和唤醒问候重叠均已修复并发布。当前顺序为：
+Agent 已完成当前讲话绑定、厂家 HeadOnly、预锁门、FullPlan 和 Agent lifecycle 的代码接线。前三次前左实测均到达 HeadOnly/预锁阶段；首次暴露的工具超时与 DOA 硬门、第二次的瞬时 `lidar_stale` 与 lifecycle 发布缺口、第三次的异步视觉—LiDAR 配对和唤醒问候重叠均已修复。最近一次复测没有进入 Dashboard：local-ASR 在整句末尾命中后清掉了同句命令，后续工具轮又因同一命令被 speaker VAD 切为两个相邻片段而 fail closed；两处均已在 release `edge-20261129-085737-fa27703-c0e1a49b` 修复。保存的真实 turn 离线重放现返回 `ready`，合并序列 `2299194–2299320`。当前顺序为：
 
-1. 保持前左站位再做一次自然“过来”端到端实测，验证按时间戳配对和有界重试能否进入唯一人物/LiDAR/polar 预锁并启动 FullPlan，同时观察唤醒后命令是否不再被问候播报打断；
+1. 保持前左站位再做一次自然“你好M1，到我这边来”端到端实测，验证同句命令可直接形成工具轮，并进入唯一人物/LiDAR/polar 预锁与 FullPlan；
 2. 根据同一套日志完成正前、前右两个代表点，不再把内部状态逐项播报给用户；
 3. 若边缘点仅因目标未入视野失败，再实现有限头部补扫和任务结束中位恢复；
 4. FullPlan 只有经实证失败后才进入厂家 Navigation，二者都失败后才考虑自研脉冲控制；

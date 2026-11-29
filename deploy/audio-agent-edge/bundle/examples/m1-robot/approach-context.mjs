@@ -61,6 +61,67 @@ const finite = value => typeof value === 'number' && Number.isFinite(value)
 const needsTarget = (reason, extra = {}) => ({ status: 'needs_target', reason, started: false,
   completion_confirmed: false, ...extra })
 
+const REQUIRED_CAPTURE_FIELDS = Object.freeze([
+  'audio_instance_id', 'audio_start_sequence', 'audio_end_sequence', 'sequence_end_inclusive',
+  'audio_start_captured_mono', 'audio_end_captured_mono', 'audio_start_time_ms', 'audio_end_time_ms',
+  'audio_timing_available', 'audio_timing_source', 'audio_timing_uncertainty_ms',
+  'audio_rechunk_uncertainty_ms', 'audio_upstream_latency_verified', 'audio_discontinuity',
+])
+
+function validateCapture(timing) {
+  const missing = REQUIRED_CAPTURE_FIELDS.filter(key => !Object.hasOwn(timing, key))
+  if (missing.length) return needsTarget('capture_timing_incomplete', { missing_fields: missing })
+  if (timing.audio_timing_available !== true || !timing.audio_instance_id || !timing.audio_timing_source
+    || !['audio_start_captured_mono', 'audio_end_captured_mono', 'audio_start_time_ms', 'audio_end_time_ms']
+      .every(key => finite(timing[key]))
+    || timing.audio_end_captured_mono < timing.audio_start_captured_mono
+    || timing.audio_end_time_ms < timing.audio_start_time_ms
+    || !Number.isSafeInteger(timing.audio_start_sequence) || !Number.isSafeInteger(timing.audio_end_sequence)
+    || timing.audio_start_sequence < 0 || timing.audio_end_sequence < timing.audio_start_sequence
+    || timing.sequence_end_inclusive !== true) return needsTarget('capture_timing_invalid')
+  if (timing.audio_discontinuity !== false) return needsTarget('capture_audio_discontinuity')
+  return null
+}
+
+function mergeCaptures(segments) {
+  for (const segment of segments) {
+    const error = validateCapture(segment.capture || {})
+    if (error) return error
+  }
+  const ordered = [...segments].sort((left, right) => (
+    left.capture.audio_start_sequence - right.capture.audio_start_sequence))
+  const first = ordered[0].capture
+  for (let index = 1; index < ordered.length; index++) {
+    const previous = ordered[index - 1].capture
+    const current = ordered[index].capture
+    const gapFrames = current.audio_start_sequence - previous.audio_end_sequence - 1
+    const monoGapMs = (current.audio_start_captured_mono - previous.audio_end_captured_mono) * 1000
+    const wallGapMs = current.audio_start_time_ms - previous.audio_end_time_ms
+    if (current.audio_instance_id !== first.audio_instance_id
+      || current.audio_timing_source !== first.audio_timing_source
+      || current.audio_upstream_latency_verified !== first.audio_upstream_latency_verified
+      // The speaker VAD closes after roughly 360 ms of silence. Permit one
+      // such boundary, but never bridge separate utterances or audio streams.
+      || gapFrames > 25 || monoGapMs > 500 || wallGapMs > 500) {
+      return needsTarget('ambiguous_utterance_audio')
+    }
+  }
+  const last = ordered.at(-1).capture
+  const uncertainty = ordered.map(item => item.capture.audio_timing_uncertainty_ms).filter(finite)
+  const rechunk = ordered.map(item => item.capture.audio_rechunk_uncertainty_ms).filter(finite)
+  return { status: 'ready', ordered, capture: {
+    ...first,
+    audio_start_sequence: first.audio_start_sequence,
+    audio_end_sequence: last.audio_end_sequence,
+    audio_start_captured_mono: first.audio_start_captured_mono,
+    audio_end_captured_mono: last.audio_end_captured_mono,
+    audio_start_time_ms: first.audio_start_time_ms,
+    audio_end_time_ms: last.audio_end_time_ms,
+    audio_timing_uncertainty_ms: uncertainty.length ? Math.max(...uncertainty) : null,
+    audio_rechunk_uncertainty_ms: rechunk.length ? Math.max(...rechunk) : null,
+  } }
+}
+
 export function resolveApproachUtterance({ turns = [], segments = [], sessionId, turnId,
   now = Date.now(), maxAgeMs = 10_000 } = {}) {
   const turn = turns.find(item => item.id === turnId)
@@ -85,34 +146,31 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
     return possible.some(item => item.id === turnId) ? { segment, possible } : null
   }).filter(Boolean)
   if (!matches.length) return { status: 'pending', reason: 'speaker_segment_not_ready' }
-  if (matches.length !== 1 || matches[0].possible.length !== 1) return needsTarget('ambiguous_utterance_audio')
-  const segment = matches[0].segment
-  if (!segment.audioComplete) return { status: 'pending', reason: 'speaker_segment_not_complete' }
-  const timing = segment.capture || {}
-  const required = ['audio_instance_id', 'audio_start_sequence', 'audio_end_sequence', 'sequence_end_inclusive',
-    'audio_start_captured_mono', 'audio_end_captured_mono', 'audio_start_time_ms', 'audio_end_time_ms',
-    'audio_timing_available', 'audio_timing_source', 'audio_timing_uncertainty_ms',
-    'audio_rechunk_uncertainty_ms', 'audio_upstream_latency_verified', 'audio_discontinuity']
-  const missing = required.filter(key => !Object.hasOwn(timing, key))
-  if (missing.length) return needsTarget('capture_timing_incomplete', { missing_fields: missing })
-  if (timing.audio_timing_available !== true || !timing.audio_instance_id || !timing.audio_timing_source
-    || !['audio_start_captured_mono', 'audio_end_captured_mono', 'audio_start_time_ms', 'audio_end_time_ms'].every(key => finite(timing[key]))
-    || timing.audio_end_captured_mono < timing.audio_start_captured_mono
-    || timing.audio_end_time_ms < timing.audio_start_time_ms
-    || !Number.isSafeInteger(timing.audio_start_sequence) || !Number.isSafeInteger(timing.audio_end_sequence)
-    || timing.audio_start_sequence < 0 || timing.audio_end_sequence < timing.audio_start_sequence
-    || timing.sequence_end_inclusive !== true) return needsTarget('capture_timing_invalid')
-  if (timing.audio_discontinuity !== false) return needsTarget('capture_audio_discontinuity')
-  if (!finite(segment.endedReceivedAt) || now < segment.endedReceivedAt
-    || now - segment.endedReceivedAt > maxAgeMs) return needsTarget('speaker_segment_expired')
+  if (matches.some(item => item.possible.length !== 1)) return needsTarget('ambiguous_utterance_audio')
+  const matchedSegments = matches.map(item => item.segment)
+  if (matchedSegments.some(segment => !segment.audioComplete)) {
+    return { status: 'pending', reason: 'speaker_segment_not_complete' }
+  }
+  const merged = mergeCaptures(matchedSegments)
+  if (merged.status !== 'ready') return merged
+  const { ordered, capture: timing } = merged
+  const endedReceivedAt = Math.max(...ordered.map(segment => segment.endedReceivedAt))
+  if (!finite(endedReceivedAt) || now < endedReceivedAt
+    || now - endedReceivedAt > maxAgeMs) return needsTarget('speaker_segment_expired')
+  const speakerTurnIds = ordered.map(segment => segment.id)
+  const speakerTurnId = speakerTurnIds.length === 1 ? speakerTurnIds[0]
+    : `merged-${createHash('sha256').update(JSON.stringify(speakerTurnIds)).digest('hex').slice(0, 24)}`
   return { status: 'ready', utterance: {
-    turn_id: turn.id, session_id: sessionId, speaker_turn_id: segment.id, ...timing,
+    turn_id: turn.id, session_id: sessionId, speaker_turn_id: speakerTurnId,
+    speaker_turn_ids: speakerTurnIds, ...timing,
     start_time_ms: timing.audio_start_time_ms, end_time_ms: timing.audio_end_time_ms,
     start_captured_mono: timing.audio_start_captured_mono, end_captured_mono: timing.audio_end_captured_mono,
     start_sequence: timing.audio_start_sequence, end_sequence: timing.audio_end_sequence,
     timing_source: timing.audio_timing_source, timing_uncertainty_ms: timing.audio_timing_uncertainty_ms,
     upstream_latency_verified: timing.audio_upstream_latency_verified,
-    discontinuity: timing.audio_discontinuity, binding_method: 'unique_overlapping_turn_segment',
+    discontinuity: timing.audio_discontinuity,
+    binding_method: speakerTurnIds.length === 1
+      ? 'unique_overlapping_turn_segment' : 'contiguous_unique_overlapping_turn_segments',
     turn_received_start_time_ms: turn.start, turn_received_end_time_ms: turn.end,
     association_tolerance_ms: { before: 0, after: 0 },
   } }

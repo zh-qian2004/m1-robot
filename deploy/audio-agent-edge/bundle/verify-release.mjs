@@ -24,8 +24,14 @@ for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIEN
   if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
 }
 const wakeWord = await readFile(join(root, 'examples/m1-robot/wake-word.mjs'), 'utf8')
-if (!wakeWord.includes('discarded_keyword_audio_ms: discardedAudioMs')) {
+if (!wakeWord.includes('retained_command_audio_ms: this.ringBytes / 32')
+  || !wakeWord.includes("source === 'local_asr' && Number.isFinite(replayMs)")) {
   throw new Error('M1 local wake keyword suppression is not present in the release')
+}
+const wakeAsr = await readFile(join(root, 'examples/m1-robot/wake_asr.py'), 'utf8')
+if (!wakeAsr.includes('def command_tail_ms(text, audio_ms):')
+  || !wakeAsr.includes("'replay_ms': elapsed_ms + 200 + tail_ms if tail_ms else 0")) {
+  throw new Error('M1 same-utterance wake command retention is not present in the release')
 }
 const realtimeRuntime = await readFile(join(root, 'server/src/voice/realtime-session-runtime.mjs'), 'utf8')
 if (!realtimeRuntime.includes('first local')

@@ -138,6 +138,20 @@ ssh root@192.168.137.132 'bash /userdata/developer/audio-agent/scripts/edge-serv
 随后在 Windows PowerShell 执行 `deploy/audio-agent-edge/restore-cloud.ps1`，并检查
 Dashboard Agent 状态变为 `cloud`。
 
+## 同句唤醒命令与讲话片段绑定（2026-11-29）
+
+local-ASR 可能在整句结束后才确认“你好M1”。待机音频不能全部重放，否则模型会回答唤醒词；也不能
+全部清空，否则“你好M1，到我这边来”中的命令会一起丢失。当前 worker 根据识别文本估算关键词后的
+命令后缀，向 Connector 提供有界 `replay_ms`：仅关键词返回 0，含后续命令时只保留后缀。快速 KWS
+仍不重放关键词。release 校验同时检查 `wake-word.mjs` 和 `wake_asr.py` 的这份契约。
+
+`m1_approach_caller` 的讲话证据允许由多个相邻 speaker VAD 片段组成，但所有片段必须唯一重叠当前
+Agent turn、属于同一音频实例和时序源，且相邻间隔不超过 500 ms。合并结果使用完整采集序列范围和
+稳定的 `merged-*` 证据 ID；跨轮次、跨流、长间隔、缺字段或音频 discontinuity 继续失败关闭。
+
+当前部署版本为 `edge-20261129-085737-fa27703-c0e1a49b`。保存的真实失败轮次离线重放已从
+`ambiguous_utterance_audio` 变为 `ready`，未在冒烟测试中请求运动。
+
 ## 云端源码与端侧版本同步
 
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)

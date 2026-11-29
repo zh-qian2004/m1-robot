@@ -15,6 +15,14 @@ function capture(sequence = 10) {
   }
 }
 
+function rangedCapture(start, end, startMono, endMono) {
+  return {
+    ...capture(start), audio_end_sequence: end,
+    audio_start_captured_mono: startMono, audio_end_captured_mono: endMono,
+    audio_start_time_ms: startMono * 1000, audio_end_time_ms: endMono * 1000,
+  }
+}
+
 test('binds the segment that actually overlaps the current turn and ignores robot TTS pre-roll', () => {
   const turns = [
     { id: 'robot-tail', start: 500, end: 1200, transcript_status: 'valid', text: '好' },
@@ -50,6 +58,58 @@ test('fails closed when one speaker segment overlaps two Agent turns', () => {
 
   assert.equal(result.status, 'needs_target')
   assert.equal(result.reason, 'ambiguous_utterance_audio')
+})
+
+test('merges adjacent speaker segments that uniquely overlap one command turn', () => {
+  const result = resolveApproachUtterance({
+    turns: [{ id: 'current', start: 1500, end: 3100, transcript_status: 'valid', text: '到我这边来' }],
+    segments: [
+      { id: 'speaker-a', startedReceivedAt: 1200, endedReceivedAt: 2200,
+        audioComplete: true, capture: rangedCapture(100, 149, 1, 2) },
+      { id: 'speaker-b', startedReceivedAt: 2250, endedReceivedAt: 3000,
+        audioComplete: true, capture: rangedCapture(152, 189, 2.06, 2.82) },
+    ],
+    sessionId: 'session-1', turnId: 'current', now: 3200,
+  })
+
+  assert.equal(result.status, 'ready')
+  assert.deepEqual(result.utterance.speaker_turn_ids, ['speaker-a', 'speaker-b'])
+  assert.match(result.utterance.speaker_turn_id, /^merged-[0-9a-f]{24}$/)
+  assert.equal(result.utterance.audio_start_sequence, 100)
+  assert.equal(result.utterance.audio_end_sequence, 189)
+  assert.equal(result.utterance.binding_method, 'contiguous_unique_overlapping_turn_segments')
+})
+
+test('fails closed instead of merging separated speaker segments', () => {
+  const result = resolveApproachUtterance({
+    turns: [{ id: 'current', start: 1000, end: 5000, transcript_status: 'valid', text: '过来' }],
+    segments: [
+      { id: 'speaker-a', startedReceivedAt: 1100, endedReceivedAt: 1900,
+        audioComplete: true, capture: rangedCapture(100, 139, 1, 1.8) },
+      { id: 'speaker-b', startedReceivedAt: 3000, endedReceivedAt: 3900,
+        audioComplete: true, capture: rangedCapture(200, 244, 3, 3.9) },
+    ],
+    sessionId: 'session-1', turnId: 'current', now: 5100,
+  })
+
+  assert.equal(result.status, 'needs_target')
+  assert.equal(result.reason, 'ambiguous_utterance_audio')
+})
+
+test('reports incomplete capture metadata instead of throwing while merging', () => {
+  const result = resolveApproachUtterance({
+    turns: [{ id: 'current', start: 1000, end: 2400, transcript_status: 'valid', text: '过来' }],
+    segments: [
+      { id: 'speaker-a', startedReceivedAt: 1100, endedReceivedAt: 1800,
+        audioComplete: true, capture: rangedCapture(100, 139, 1, 1.8) },
+      { id: 'speaker-b', startedReceivedAt: 1850, endedReceivedAt: 2300,
+        audioComplete: true },
+    ],
+    sessionId: 'session-1', turnId: 'current', now: 2500,
+  })
+
+  assert.equal(result.status, 'needs_target')
+  assert.equal(result.reason, 'capture_timing_incomplete')
 })
 
 test('does not bind a segment that only falls inside the old pre-roll tolerance', () => {

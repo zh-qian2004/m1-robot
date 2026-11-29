@@ -1,7 +1,25 @@
 diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
 --- a/examples/m1-robot/wake-word.mjs
 +++ b/examples/m1-robot/wake-word.mjs
-@@ -111,20 +111,19 @@ export class M1WakeWord {
+@@ -36,7 +36,7 @@ export class M1WakeWord {
+         this.onTelemetry({ event: 'wake_word.ready' })
+         this.report()
+       },
+-      onDetected: event => this.wake(event?.source || 'kws', event?.lookback_ms),
++      onDetected: event => this.wake(event?.source || 'kws', event?.lookback_ms, event?.replay_ms),
+       onError: error => {
+         this.failed = true
+         this.clearRing()
+@@ -104,27 +104,35 @@ export class M1WakeWord {
+     return true
+   }
+-
++
+-  wake(source = 'kws', lookbackMs) {
++  wake(source = 'kws', lookbackMs, replayMs) {
+     if (!this.enabled || !this.sleeping || !this.connected || this.suspended || this.muted || this.failed) return false
+     const detectedAt = this.now()
+     // Both events must use the synchronous voice-event lane. presence.update
      // is queued separately, so input.unmute can overtake it and skip ensure().
      if (!this.sendGateway({ type: 'wake' })
        || !this.sendGateway({ type: 'input.unmute' })) return false
@@ -9,28 +27,95 @@ diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
 -    // every fast KWS wake. Retain only the actual phrase plus inference lag.
 -    const desiredMs = Number.isFinite(lookbackMs) ? lookbackMs : 3000 + (this.runtime.pendingAudioMs || 0)
 -    const keepBytes = Math.ceil(Math.max(1000, Math.min(6000, desiredMs))) * 32
--    while (this.ringBytes > keepBytes && this.ring.length) {
--      const first = this.ring[0], excess = this.ringBytes - keepBytes
--      if (first.length <= excess) { this.ring.shift(); this.ringBytes -= first.length }
--      else { this.ring[0] = first.subarray(excess); this.ringBytes -= excess }
--    }
 +    // The keyword is a local control signal, not a conversational user turn.
-+    // Replaying it makes the model answer the greeting and speak over the
-+    // command that follows. Drop only audio captured through detection;
-+    // accept() buffers every subsequent command frame until voice.ready.
-+    const discardedAudioMs = this.ringBytes / 32
-+    this.clearRing()
++    // Fast KWS and keyword-only ASR detections discard it completely. Local
++    // ASR may finish after a same-utterance command; in that case the worker
++    // supplies a bounded suffix that begins after the recognized wake phrase.
++    const desiredMs = source === 'local_asr' && Number.isFinite(replayMs)
++      ? Math.max(0, Math.min(6000, replayMs)) : 0
++    const keepBytes = Math.ceil(desiredMs) * 32
++    const originalBytes = this.ringBytes
+     while (this.ringBytes > keepBytes && this.ring.length) {
+       const first = this.ring[0], excess = this.ringBytes - keepBytes
+       if (first.length <= excess) { this.ring.shift(); this.ringBytes -= first.length }
+       else { this.ring[0] = first.subarray(excess); this.ringBytes -= excess }
+     }
++    if (!keepBytes) this.clearRing()
      this.sleeping = false
      this.onWake()
      this.lastActivity = detectedAt
      this.runtime.reset()
 -    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好M1', source, detected_at_ms: detectedAt })
 +    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好M1', source,
-+      detected_at_ms: detectedAt, discarded_keyword_audio_ms: discardedAudioMs,
++      detected_at_ms: detectedAt, discarded_keyword_audio_ms: (originalBytes - this.ringBytes) / 32,
++      retained_command_audio_ms: this.ringBytes / 32,
 +      detector_lookback_ms: Number.isFinite(lookbackMs) ? lookbackMs : null })
      this.report()
      this.flush()
      return true
+diff --git a/examples/m1-robot/wake_asr.py b/examples/m1-robot/wake_asr.py
+--- a/examples/m1-robot/wake_asr.py
++++ b/examples/m1-robot/wake_asr.py
+@@ -9,12 +9,37 @@ import ctypes
+ import numpy as np
+-
+-
++
++
+-def matches_wake_phrase(text):
++WAKE_PHRASE = re.compile(r'你好(?:m(?:1|一|幺|one)|(?:艾姆|爱姆|艾木)(?:1|一|幺))(?![a-z0-9])')
++
++
++def normalized_text(text):
+     text = re.sub(r'<\|[^>]*\|>', '', str(text))
+     text = unicodedata.normalize('NFKC', text).lower()
+-    text = ''.join(c for c in text if c.isalnum())
++    return ''.join(c for c in text if c.isalnum())
++
++
++def matches_wake_phrase(text):
++    text = normalized_text(text)
+     # Require the complete greeting and robot name; never match M1/你好 alone.
+-    return bool(re.search(r'你好(?:m(?:1|一|幺|one)|(?:艾姆|爱姆|艾木)(?:1|一|幺))(?![a-z0-9])', text))
++    return bool(WAKE_PHRASE.search(text))
++
++
++def command_tail_ms(text, audio_ms):
++    """Estimate only the speech after the local-ASR wake phrase.
++
++    SenseVoice does not expose word timestamps.  Character proportion is used
++    only to choose a conservative suffix from the already bounded VAD segment;
++    extra leading margin protects the first command syllable.  A keyword-only
++    segment returns zero so the greeting is never replayed to the Agent.
++    """
++    text = normalized_text(text)
++    match = WAKE_PHRASE.search(text)
++    if not match or not text[match.end():]:
++        return 0
++    phrase = text[match.start():]
++    suffix = text[match.end():]
++    speech_ms = max(0, float(audio_ms) - 600)  # 240 ms pre-roll + 360 ms VAD tail
++    return min(float(audio_ms), 360 + 300 + speech_ms * len(suffix) / len(phrase))
+-
+-
++
++
+ class SpeechSegmenter:
+@@ -152,9 +177,13 @@ class LocalWakeFallback:
+                                'generation': generation, 'processing_ms': (time.monotonic()-started)*1000,
+                                'audio_ms': len(samples)/16, 'stale': not fresh})
+                     if matched and fresh:
++                        elapsed_ms = (time.monotonic()-enqueued)*1000
++                        tail_ms = command_tail_ms(text, len(samples)/16)
+                         self.emit({'type': 'detected', 'source': 'local_asr',
+                                    'generation': generation, 'keyword': '你好M1',
+-                                   'lookback_ms': len(samples)/16 + (time.monotonic()-enqueued)*1000 + 200})
++                                   'lookback_ms': len(samples)/16 + elapsed_ms + 200,
++                                   'command_tail_ms': tail_ms,
++                                   'replay_ms': elapsed_ms + 200 + tail_ms if tail_ms else 0})
+             except Exception as exc:
+                 self.emit({'type': 'fallback_status', 'ready': False, 'error': str(exc)})
+                 recognizer = None
 diff --git a/server/src/voice/realtime-session-runtime.mjs b/server/src/voice/realtime-session-runtime.mjs
 --- a/server/src/voice/realtime-session-runtime.mjs
 +++ b/server/src/voice/realtime-session-runtime.mjs

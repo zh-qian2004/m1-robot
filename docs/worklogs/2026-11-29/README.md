@@ -206,3 +206,23 @@
   `edge-20261129-082437-fa27703-29859ff2`。最终 Agent online、Gateway/Qwen ready、wake_word waiting。
 - V2 仍为“有问题”：修复已部署，但尚未取得前左 FullPlan 启动、靠近和到达停止的复测证据。
 
+### 前左复测：同句命令保留与相邻讲话片段合并
+
+- 本轮 local-ASR 于 `08:33:37.922Z` 检测到唤醒，但旧逻辑清除了完整 6 秒环形缓存；由于 local-ASR
+  在整句结束后才返回，“你好M1”之后同一句里的命令也被一并丢弃。Realtime 已在待机期预热，
+  因而本轮不是 provider 冷连接问题。
+- 后续 `voice-1795941255316-3` 正确转写为“到我这边来”并调用 `m1_approach_caller`，但工具在
+  214 ms 内返回、Dashboard 保持 `idle`。对应讲话被 speaker VAD 切成
+  `speaker-402b92b04256-791/792` 两个相邻片段，旧规则把多个片段直接判为
+  `ambiguous_utterance_audio`。
+- local-ASR worker 现在从识别文本估算关键词后的命令后缀；仅关键词仍重放 0 ms，含同句命令时只
+  保留该后缀及推理期间的对应缓存。快速 KWS 仍完全丢弃关键词，不把“你好M1”作为对话轮。
+- 当前讲话绑定允许合并同一音频流、唯一指向当前 turn、间隔不超过 500 ms 的相邻片段；跨 turn、
+  跨音频流、长间隔、缺失采集时序或 discontinuity 仍失败关闭。保存的本轮真实记录离线重放已返回
+  `ready`，合并序列为 `2299194–2299320`。
+- Agent 端定向测试 `15/15`；Dashboard 感知定向测试 `38 passed, 4 subtests passed`；发布校验覆盖
+  373 个文件。最终激活 release `edge-20261129-085737-fa27703-c0e1a49b`，Agent online、Gateway 与
+  Qwen backend ready、wake_word waiting，Dashboard controller idle。
+- V2 结论仍为“有问题”：代码故障已修复，但还需要一次前左真人自然呼叫证明工具实际进入
+  HeadOnly/预锁/FullPlan，并取得靠近与停止结果。
+
