@@ -25,7 +25,7 @@ export class ApproachLifecycle {
     this.closed = false
   }
 
-  async startup(initial) {
+  async startup(initial, { startedReported = true } = {}) {
     let current = initial
     const deadline = this.now() + this.startupMs
     while (current?.operation_id && !current.started && !TERMINAL.has(current.state) && this.now() < deadline) {
@@ -43,14 +43,19 @@ export class ApproachLifecycle {
     }
     if (current?.operation_id && !TERMINAL.has(current.state)) {
       current = { ...current, startup_observation_pending: current.started !== true }
-      this.watch(current)
+      this.watch(current, { startedReported })
     }
     return current
   }
 
-  watch(result) {
+  watch(result, { startedReported = result.started === true } = {}) {
     if (this.closed || !this.publishEvent || this.observations.has(result.operation_id)) return
-    const observation = { result, reportedStarted: result.started === true, deadline: this.now() + 90_000, timer: null }
+    const observation = {
+      result,
+      reportedStarted: startedReported && result.started === true,
+      deadline: this.now() + 90_000,
+      timer: null,
+    }
     this.observations.set(result.operation_id, observation)
     this.#schedule(observation)
   }

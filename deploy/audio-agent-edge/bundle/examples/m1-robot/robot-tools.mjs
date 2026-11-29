@@ -404,6 +404,14 @@ function callerUnavailable(reason = 'current_call_unavailable') {
   }
 }
 
+function callerSearching() {
+  return {
+    status: 'searching', caller_found: false, started: false,
+    completion_confirmed: false, reason: null,
+    user_message_rule: 'Say only that you are looking for the caller. Do not claim movement or arrival.',
+  }
+}
+
 function summarizeCallerApproach(result) {
   const state = result?.state
   const arrived = state === 'arrived' && result?.completion_confirmed === true
@@ -437,9 +445,13 @@ export class M1RobotTools {
     this.textDisplay = textDisplay
     this.approachContext = new ApproachToolContext()
     this.approachLifecycle = approachLifecycle || new ApproachLifecycle({ dashboard, publishEvent: publishApproachEvent })
-    // Model-selected and deterministic caller intents can overlap.  Keep one
-    // promise per caller turn so their shared idempotency key also covers the
-    // pre-operation HeadOnly search performed by Dashboard.
+    // A voice tool call must acknowledge immediately.  Binding the completed
+    // utterance and preparing the vendor target can take several seconds, so
+    // keep that work in one background job per turn.  The deterministic path
+    // joins the same job instead of issuing a second request.
+    this.callerJobs = new Map()
+    // Keep one promise per bound utterance so the shared idempotency key also
+    // covers the pre-operation HeadOnly search performed by Dashboard.
     this.callerApproaches = new Map()
     this.maxMoveMs = maxMoveMs
     this.delay = delay
@@ -765,11 +777,21 @@ export class M1RobotTools {
   async #approachCaller(args) {
     const context = this.approachContext.take(args)
     if (!context || !this.speakers?.approachUtterance) return callerUnavailable()
-    const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
-    if (binding.status !== 'ready') return callerUnavailable(
-      binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
-    if (!this.approachContext.isCurrent(context)) return callerUnavailable()
-    return this.#startCallerApproach(binding, `caller-turn:${context.turnId}`, args.reason)
+    const queuedAt = Date.now()
+    const pending = this.#callerJob({
+      turnId: context.turnId,
+      reason: args.reason,
+      isCurrent: () => this.approachContext.isCurrent(context),
+    })
+    pending.then(
+      result => console.info(
+        `[m1] approach_background ${result?.status || 'unknown'} reason=${result?.reason || 'none'} started=${result?.started === true} duration_ms=${Date.now() - queuedAt}`,
+      ),
+      error => console.error(
+        `[m1] approach_background failed code=${error?.code || 'm1_tool_failed'} duration_ms=${Date.now() - queuedAt}`,
+      ),
+    )
+    return callerSearching()
   }
 
   async approachCallerForTurn({ turnId, reason } = {}) {
@@ -777,10 +799,24 @@ export class M1RobotTools {
     if (!trustedTurnId || !this.speakers?.approachUtterance) {
       return callerUnavailable()
     }
-    const binding = await this.speakers.approachUtterance({ turnId: trustedTurnId })
-    if (binding.status !== 'ready') return callerUnavailable(
-      binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
-    return this.#startCallerApproach(binding, `caller-turn:${trustedTurnId}`, reason)
+    return this.#callerJob({ turnId: trustedTurnId, reason })
+  }
+
+  #callerJob({ turnId, reason, isCurrent = null }) {
+    const existing = this.callerJobs.get(turnId)
+    if (existing) return existing
+    const pending = (async () => {
+      const binding = await this.speakers.approachUtterance({ turnId })
+      if (binding.status !== 'ready') return callerUnavailable(
+        binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
+      if (isCurrent && !isCurrent()) return callerUnavailable()
+      return this.#startCallerApproach(binding, `caller-turn:${turnId}`, reason)
+    })()
+    this.callerJobs.set(turnId, pending)
+    pending.finally(() => {
+      if (this.callerJobs.get(turnId) === pending) this.callerJobs.delete(turnId)
+    }).catch(() => {})
+    return pending
   }
 
   async #startCallerApproach(binding, requestId, reason) {
@@ -794,7 +830,11 @@ export class M1RobotTools {
           reason: String(reason || 'voice requested approach to the current caller').slice(0, 200),
           utterance: binding.utterance,
         })
-        return summarizeCallerApproach(await this.approachLifecycle.startup(operation))
+        // The voice-facing call has only reported "searching".  Let the
+        // lifecycle publish the later transition when movement really starts.
+        return summarizeCallerApproach(await this.approachLifecycle.startup(
+          operation, { startedReported: false },
+        ))
       } catch (error) {
         if (!(error instanceof DashboardError)) throw error
         return {

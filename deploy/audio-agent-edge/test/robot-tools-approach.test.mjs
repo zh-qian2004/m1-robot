@@ -103,7 +103,7 @@ test('exposes a front-hemisphere caller prelock tool when voice evidence is avai
   assert.match(definition.description, /绝不静默退回固定向前/)
 })
 
-test('approach-caller binds the current utterance and starts the vendor approach path', async () => {
+test('approach-caller acknowledges immediately and starts the caller-bound vendor path in background', async () => {
   const dashboard = dashboardFixture()
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
@@ -116,18 +116,44 @@ test('approach-caller binds the current utterance and starts the vendor approach
   })
 
   assert.equal(result.status, 'completed')
+  assert.equal(result.output.status, 'searching')
+  assert.equal(result.output.started, false)
+  const completed = await tools.approachCallerForTurn({
+    turnId: 'turn-1', reason: 'join background caller job',
+  })
   assert.equal(dashboard.calls.length, 1)
   assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-1')
   // Dashboard owns the default; the voice entry must not override it.
   assert.equal(Object.hasOwn(dashboard.calls[0].approach, 'stop_distance_m'), false)
-  assert.equal(result.output.status, 'moving')
-  assert.equal(result.output.caller_found, true)
-  assert.equal(result.output.reason, null)
-  assert.equal(Object.hasOwn(result.output, 'operation_id'), false)
-  assert.equal(Object.hasOwn(result.output, 'state'), false)
-  assert.equal(Object.hasOwn(result.output, 'target'), false)
-  assert.equal(result.output.started, true)
-  assert.equal(result.output.completion_confirmed, false)
+  assert.equal(completed.status, 'moving')
+  assert.equal(completed.caller_found, true)
+  assert.equal(completed.reason, null)
+  assert.equal(Object.hasOwn(completed, 'operation_id'), false)
+  assert.equal(Object.hasOwn(completed, 'state'), false)
+  assert.equal(Object.hasOwn(completed, 'target'), false)
+  assert.equal(completed.started, true)
+  assert.equal(completed.completion_confirmed, false)
+})
+
+test('approach-caller tool result does not wait for speaker binding', async () => {
+  const dashboard = dashboardFixture()
+  let releaseBinding
+  const speakers = {
+    approachUtterance: () => new Promise(resolve => { releaseBinding = resolve }),
+  }
+  const tools = new M1RobotTools({ dashboard, speakers })
+  await tools.initialize()
+  const args = { reason: 'deferred caller evidence' }
+  bindCallerTool(tools, args)
+
+  const result = await tools.handle({ name: 'm1_approach_caller', arguments: args })
+  assert.equal(result.output.status, 'searching')
+  assert.equal(dashboard.calls.length, 0)
+
+  releaseBinding((await speakerFixture().approachUtterance({ turnId: 'turn-1' })))
+  const completed = await tools.approachCallerForTurn({ turnId: 'turn-1' })
+  assert.equal(completed.status, 'moving')
+  assert.equal(dashboard.calls.length, 1)
 })
 
 test('deterministic intent starts the same caller-bound vendor path', async () => {
@@ -177,7 +203,7 @@ test('overlapping model and deterministic caller paths share one Dashboard reque
   release()
 
   const [modelResult, deterministicResult] = await Promise.all([model, deterministic])
-  assert.equal(modelResult.output.status, 'moving')
+  assert.equal(modelResult.output.status, 'searching')
   assert.equal(deterministicResult.status, 'moving')
   assert.equal(dashboard.calls.length, 1)
 })
@@ -199,8 +225,8 @@ test('deterministic retry recovers after the model call races caller evidence', 
   bindCallerTool(tools, args)
 
   const first = await tools.handle({ name: 'm1_approach_caller', arguments: args })
-  assert.equal(first.output.status, 'not_found')
-  assert.equal(first.output.reason, 'current_call_unavailable')
+  assert.equal(first.output.status, 'searching')
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(dashboard.calls.length, 0)
 
   const retried = await tools.approachCallerForTurn({
@@ -252,9 +278,11 @@ test('approach-caller converts charging rejection to one actionable public reaso
   bindCallerTool(tools, args)
 
   const result = await tools.handle({ name: 'm1_approach_caller', arguments: args })
+  const completed = await tools.approachCallerForTurn({ turnId: 'turn-1', reason: 'join background rejection' })
 
   assert.equal(result.status, 'completed')
-  assert.deepEqual(result.output, {
+  assert.equal(result.output.status, 'searching')
+  assert.deepEqual(completed, {
     status: 'not_found', caller_found: false, started: false,
     completion_confirmed: false, reason: 'robot_on_charger',
     user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',

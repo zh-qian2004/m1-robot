@@ -130,6 +130,12 @@ try {
         turnId: recorded.turnId, callId: `offline-${scenario}`, arguments: arguments_ })
       const initial = await tools.handle({ name: 'm1_approach_caller', arguments: arguments_ })
       assert.equal(initial.status, 'completed', JSON.stringify(initial))
+      assert.equal(initial.output.status, 'searching', JSON.stringify(initial))
+      // The voice-facing tool acknowledges immediately. Joining here waits
+      // for the same background job without issuing a duplicate request.
+      const startup = await tools.approachCallerForTurn({
+        turnId: recorded.turnId, reason: 'offline replay joins background caller job',
+      })
       for (let tick = 0; tick < 100 && lifecycle.observations.size; tick++) {
         now += 250
         for (const operationId of lifecycle.observations.keys()) await lifecycle.poll(operationId)
@@ -142,7 +148,7 @@ try {
         assert.equal(final.started, true)
         assert.equal(final.completion_confirmed, true)
         assert.equal(final.physical_stop_confirmed, true)
-        assert.ok(events.some(event => event.text.includes('已经到达')) || initial.output.status === 'arrived')
+        assert.ok(events.some(event => event.text.includes('已经到达')) || startup.status === 'arrived')
       } else {
         assert.equal(final.completion_confirmed, false)
         assert.ok(['failed', 'blocked', 'cancelled'].includes(final.state), JSON.stringify({ final, details }))
