@@ -335,6 +335,72 @@ class ApproachControllerTest(unittest.TestCase):
                 controller.tick()
                 self.assertEqual(controller.snapshot()["state"], "approaching")
 
+    def test_development_prelock_waits_for_vendor_polar_startup(self):
+        perception = DevelopmentPerception(self.clock)
+        original = perception.prelock_call
+        attempts = 0
+
+        def prelock(utterance, *, vendor_head_search=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                result = original(utterance, vendor_head_search=vendor_head_search)
+                result["native_target_lock_verified"] = False
+                result["native_target_evidence"] = {
+                    "verified": False, "reason": "native_target_unavailable"}
+                return result
+            return original(utterance, vendor_head_search=vendor_head_search)
+
+        perception.prelock_call = prelock
+        controller = ApproachController(perception, self.session, self.ros, self.motion, config={
+            "development_motion": {"enabled": True, "backend": "vendor_fullplan"},
+            "verified_max_speed_m_s": .3,
+            "motion_profile_evidence": {"verified": False, "source": "vendor/planner_params.yaml",
+                                        "profile": "native-wheel-FullPlan"},
+            "acquisition_retry_seconds": 8,
+        }, clock=self.clock, auto_run=False)
+        controller.start({"turn_id": "turn-v2", "session_id": "voice-v2"})
+        for expected_attempt in (1, 2):
+            controller.tick()
+            retrying = controller.snapshot()
+            self.assertEqual(retrying["state"], "acquiring", retrying)
+            self.assertEqual(retrying["acquire_retries"], expected_attempt)
+            self.assertEqual(retrying["last_acquire_retry_reason"], "native_target_unavailable")
+            self.assertEqual(self.session.calls, [])
+            self.clock.value += .2
+        controller.tick()
+        running = controller.snapshot()
+        self.assertEqual(running["state"], "approaching", running)
+        self.assertTrue(running["started"])
+        self.assertEqual(self.session.calls, [("start", 2)])
+
+    def test_development_prelock_does_not_retry_native_geometry_conflict(self):
+        perception = DevelopmentPerception(self.clock)
+        original = perception.prelock_call
+
+        def prelock(utterance, *, vendor_head_search=None):
+            result = original(utterance, vendor_head_search=vendor_head_search)
+            result["native_target_lock_verified"] = False
+            result["native_target_evidence"] = {
+                "verified": False, "reason": "native_target_geometric_mismatch"}
+            return result
+
+        perception.prelock_call = prelock
+        controller = ApproachController(perception, self.session, self.ros, self.motion, config={
+            "development_motion": {"enabled": True, "backend": "vendor_fullplan"},
+            "verified_max_speed_m_s": .3,
+            "motion_profile_evidence": {"verified": False, "source": "vendor/planner_params.yaml",
+                                        "profile": "native-wheel-FullPlan"},
+            "acquisition_retry_seconds": 8,
+        }, clock=self.clock, auto_run=False)
+        controller.start({"turn_id": "turn-v2", "session_id": "voice-v2"})
+        controller.tick()
+        blocked = controller.snapshot()
+        self.assertEqual(blocked["state"], "blocked", blocked)
+        self.assertEqual(blocked["reason"], "native_target_geometric_mismatch")
+        self.assertEqual(blocked["acquire_retries"], 0)
+        self.assertEqual(self.session.calls, [])
+
     def test_development_prelock_blocks_if_lidar_stays_stale_past_retry_deadline(self):
         perception = DevelopmentPerception(self.clock)
         perception.prelock_call = lambda utterance, *, vendor_head_search=None: {

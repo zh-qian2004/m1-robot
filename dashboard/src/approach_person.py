@@ -303,6 +303,15 @@ class ApproachController:
         if observation.get("target_lock_verified") is not True:
             return "speaker_target_lock_unverified"
         if observation.get("native_target_lock_verified") is not True:
+            # Preserve the producer's concrete failure so acquisition can
+            # distinguish a short startup gap from contradictory geometry.
+            # The vendor polar producer commonly publishes invalid frames
+            # while its head/body detector is warming; collapsing that into
+            # a generic lock failure stopped the producer before it could
+            # yield a usable target.
+            native_reason = (observation.get("native_target_evidence") or {}).get("reason")
+            if isinstance(native_reason, str) and native_reason:
+                return native_reason
             return "native_target_lock_unverified"
         target = observation.get("target") or {}
         epoch = target.get("epoch", target.get("tracking_epoch"))
@@ -481,7 +490,12 @@ class ApproachController:
         # bounded acquisition deadline.
         retryable = {"scan_unavailable", "lidar_stale",
                      "sensor_time_mismatch", "range_history_unavailable",
-                     "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered"}
+                     "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered",
+                     # The vendor producer is enabled immediately before
+                     # prelock and may need several detector frames before a
+                     # finite polar target appears. Keep it owned and the base
+                     # stationary within the existing bounded deadline.
+                     "native_target_unavailable"}
         reasons = [str(reason) for reason in reasons if reason]
         if not reasons or any(reason not in retryable for reason in reasons):
             return False

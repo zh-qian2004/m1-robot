@@ -26,9 +26,25 @@
 
 任一条件不满足仍返回`head_search_target_changed`。软件回放中的真实换人场景改为物理方位偏离，继续全部阻断。
 
+## 厂家 polar 启动窗口复核
+
+继续比对厂家`face_landmarks.log`、`multitask_detector.log`和`audio_track.log`后，原先“polar依赖人脸”的
+解释被更正：历史有效帧`1.803 m/27.186°`自身也是`has_face=false/head_pose_valid=false`，因此这两个
+布尔值不是有效polar的必要条件。
+
+本次01:48窗口的差异是：转头后厂家multitask先从一个body变为两个body，准备期间没有可选中的唯一目标；
+`audio_track`停止后约0.17秒，multitask才开始报告head。仓库控制器在首轮无效polar后立即释放生产器，
+使这个短暂启动缺口变成确定失败。
+
+控制器现保留`native_target_evidence.reason`，仅对`native_target_unavailable`在既有8秒静止采集期限内
+继续重试并保持厂家生产器开启。`native_target_geometric_mismatch`、目标变化和其他冲突不在重试集合，
+仍会立即失败关闭。
+
 ## 验证与部署
 
 - Dashboard全量Python回归：540项通过，8项跳过。
 - Agent完整链回放：16场景通过；到达正向场景保持通过，目标丢失、换人和方向变化仍阻断。
 - 已部署`dashboard/src/approach_perception.py`，本机与机器人SHA-256均为`96e795dc3367afa7af373e99aaeebc771ee24d76d87523d99fb2f8ebbe037686`。
+- 已部署`dashboard/src/approach_person.py`，本机与机器人SHA-256均为`1d0d029e7a2c647f0abe7b65353ccd8bd6df155a91bc3725923c9807575c326f`。
+- 第二轮修复后Dashboard全量Python回归为542项通过、8项跳过；Agent完整链16场景继续通过。
 - 部署后Dashboard控制器`idle`，Agent`/readyz=ready`。

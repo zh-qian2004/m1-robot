@@ -22,7 +22,8 @@
   人物角域边界返回`surface_extends_beyond_person_box`，没有把背景当成人。人物离开后33帧均返回
   `unique_confirmed_person_required`。
 - 厂家`/vision`日志确认失败polar持续为`has_face=false/head_pose_valid=false/distance=-1`；
-  历史日志保留同一链在约200ms内产生`1.80m/27.2°`的正向目标，说明FullPlan入口可用但依赖人脸。
+  历史日志保留同一链在约200ms内产生`1.80m/27.2°`的正向目标，且该有效帧同样为
+  `has_face=false/head_pose_valid=false`，因此人脸布尔值本身不是厂家目标成立的必要条件。
 - 01:15前左端到端复测中，转写两次准确得到“到我这边来”，但Agent日志三轮均为
   `hasFunctionCall=false`；Dashboard、预锁、FullPlan和底盘没有收到任务。根因收敛为实时模型只口头
   答应而未选择工具，不是感知或厂家规划失败。
@@ -36,6 +37,10 @@
 - 新增准备阶段稳定同人重编号门：连续至少3帧/150 ms、同epoch、唯一confirmed person、头姿窗口
   ≤1°且机身方位误差≤5°才更新预锁身份；单帧、多人、换epoch或方位变化继续拒绝。部署后本机与
   机器人`approach_perception.py`哈希一致。
+- 继续比对01:48厂家底层日志：polar准备期间multitask从一个body变成两个body，无法选出唯一目标；
+  准备关闭后约0.17秒才开始出现head检测。控制器原先把`native_target_unavailable`折叠成通用锁失败，
+  会立刻释放厂家生产器。现保留具体失败原因，并在原有8秒静止采集期限内重试该启动缺口；
+  `native_target_geometric_mismatch`等冲突仍立即失败，不会因重试掩盖换人或错误目标。
 
 ## 验证
 
@@ -46,6 +51,11 @@
   以及绕过模型选择后仍走相同utterance绑定和厂家靠近路径。
 - 稳定track迁移修复后Dashboard全量540项通过、8项跳过；Agent完整链16场景继续通过，真正换人、
   方向变化和目标丢失场景仍阻断。
+- 厂家polar启动等待修复后Dashboard全量542项通过、8项跳过；Agent完整链16场景继续通过；新增测试
+  覆盖连续两轮无效polar后恢复，以及几何冲突不重试。
+- 已部署`approach_person.py`；本机与机器人SHA-256均为
+  `1d0d029e7a2c647f0abe7b65353ccd8bd6df155a91bc3725923c9807575c326f`。Dashboard PID `27999`、
+  ROS在线；Agent进程`30336`恢复并报告Gateway、前端profile和后台模型ready，唤醒监听在线。
 - 当前机器人遥测：`is_on_car=1`、`is_on_charger=2`、`is_charging=true`，控制器`idle`、双轮`0/0`。
 
 ## 下一步
