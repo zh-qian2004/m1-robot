@@ -85,7 +85,7 @@
 - 新增单人实验室 development timing 门；它允许 80 ms 有界 receipt-time 参与首版演示，但输出保留 development scope，严格产品标定门仍未被宣称完成。
 - 新增 `/lidar_enable`（`std_srvs/srv/Trigger`）自守护：scan 超过 0.8 秒未更新时最多每 5 秒请求一次，禁止重叠请求，记录接受/拒绝/超时和最近 scan。
 - 实机首次检查时 scan 缺失；恢复器成功调用一次后，scan 序列持续增长，约 447 个有效点，`lidar_recovery.scan_fresh=true`。
-- 部署后 Dashboard PID `13529`；`/api/approach/direction` 冒烟验证返回新 schema 且 `movement_started=false`，本轮未启动 FullPlan 或底盘。
+- 最终部署 Dashboard PID `19834`；`/api/approach/direction` 冒烟验证返回新 schema 且 `movement_started=false`，本轮未启动 FullPlan 或底盘。
 - `/api/approach/prelock` 无效讲话冒烟确认厂家 `/audio_track/follow_polar_control` 可成功启用并由本次请求成功关闭；收尾 `perception_prepared=false`、控制器 `idle`、双轮速度 `0/0`。
 - Dashboard 完整回归：`351 passed, 8 skipped, 31 subtests passed`。
 
