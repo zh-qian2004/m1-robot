@@ -251,6 +251,42 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertTrue(any(abs(old["stamp_mono"]-9.8)<1e-9 for old in scan["history"]))
         self.assertNotAlmostEqual(scan["stamp_mono"],10.0)
 
+    def test_prelock_uses_later_poll_record_for_already_captured_lidar_scan(self):
+        profile=make_profile()
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development",
+            "yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        provider,source,_=self.build(profile)
+        for index in range(11):
+            now=9.+index/10
+            source.set_frame(now)
+            # Match the robot: the scan header is about 320 ms behind its ROS
+            # receipt.  A scan captured with an earlier vision frame is first
+            # visible to the provider in a later HTTP poll record.
+            source.sensors["scan"]["captured_mono"]=now-.32
+            provider.poll_once()
+
+        result=provider.prelock_call(utterance())
+
+        self.assertEqual(result["status"],"locked",result)
+        self.assertTrue(result["motion_ready"],result)
+
+    def test_inputs_never_borrow_scan_captured_after_vision_record_collection(self):
+        provider,source,_=self.build()
+        for now in (9.6,9.7,9.8):
+            source.set_frame(now)
+            provider.poll_once()
+        records=provider._records(recent_seconds=1.)
+        target=records[0]
+        target["vision"]["result"]["source_capture_mono"]=9.58
+        records[-1]["sensors"]["scan"]["captured_mono"]=9.9
+
+        _,scan,_,_=provider._inputs(target,records,development=True)
+
+        self.assertLessEqual(scan["stamp_mono"],target["collected_mono"]+.001)
+        self.assertNotAlmostEqual(scan["stamp_mono"],9.9)
+
     def test_prelock_does_not_copy_old_lidar_backlog(self):
         provider,source,_=self.build()
         self.populate(provider,source)

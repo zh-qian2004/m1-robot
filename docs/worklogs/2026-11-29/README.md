@@ -226,3 +226,25 @@
 - V2 结论仍为“有问题”：代码故障已修复，但还需要一次前左真人自然呼叫证明工具实际进入
   HeadOnly/预锁/FullPlan，并取得靠近与停止结果。
 
+### 前左复测进入预锁：修复延迟到达的同步 LiDAR scan
+
+- 当前讲话 `voice-1795943119634-4` 唯一绑定到
+  `speaker-402b92b04256-928`，`m1_approach_caller` 成功建立 Dashboard operation
+  `a557749104d047adbadb8c1526b54c47`；这证明上一轮的同句命令和 speaker 片段修复已越过 Agent
+  工具入口。
+- operation 到达 HeadOnly 后预锁，在 8 秒 acquisition 窗内执行 11 次静止重试，结果在
+  `lidar_stale` 与 `sensor_time_mismatch` 间切换，最终 blocked。FullPlan 未启动，记录的
+  `distance_travelled_m=0`、`travel_upper_bound_m=0`。
+- 在线连续采样显示 LiDAR source capture 比 ROS receipt 早约 `0.22–0.30 s`。同步某一视觉帧的 scan
+  往往已在物理上完成采集，但直到稍后的 HTTP poll record 才能被读取；旧跨-record 实现只查看
+  receipt 不晚于视觉 record 的 scan，因此仍系统性差一拍。
+- 配对现在遍历完整最近窗口，允许使用稍后收到但 `stamp_mono` 不晚于目标视觉 record
+  `collected_mono` 的 scan；采集时刻真正位于未来的 scan 仍被拒绝。`max_skew`、新鲜度、80 ms
+  开发不确定度与历史 scan 要求均未放宽。
+- 新增“延迟 receipt 的同步 scan 可用于预锁”和“未来 capture 禁止借用”回归；Dashboard 全量测试
+  `367 passed, 8 skipped, 37 subtests passed`。部署文件 SHA-256
+  `ef4c009a91e190612706d1c8e458792308a08acccbc0716b652cc06825d7950a`，备份位于
+  `/userdata/developer/dashboard/backups/before-future-scan-pair-20261129T171257/`，新 PID `32106`。
+- Dashboard、ROS、Audio Service、Vision Service 与感知轮询均已恢复，控制器为 `idle`。V2 仍为
+  “有问题”，下一步仍需一次前左自然呼叫验证唯一人物/polar 预锁、FullPlan 启动与到达停止。
+

@@ -41,10 +41,13 @@
 receipt-time 代替尚未独立标定的产品级采集延迟，但不会跳过以下条件：本轮讲话绑定、前半球、
 新鲜帧、头姿在融合窗内稳定、唯一兼容人员、LiDAR 前景形状、厂家目标一致性。
 
-视觉结果与 LiDAR scan 分别异步发布，HTTP 轮询的同一 record 不代表同一采集时刻。预锁现在只复制
-最近的感知窗口，按各自 `source_capture_mono/stamp_mono` 跨 record 选择满足既有 `max_skew` 的最新
-scan，并保留更早的同步 scan 做距离时序一致性检查；没有同步对时不放宽门槛，只在 8 秒 acquisition
-期限内保持底盘停止并重试 `sensor_time_mismatch/range_history_unavailable`。
+视觉结果与 LiDAR scan 分别异步发布，HTTP 轮询的同一 record 不代表同一采集时刻。LiDAR 的 source
+capture 还可能比 ROS receipt 早约 `0.22–0.30 s`，因此与某视觉帧同步的 scan 可能到稍后的 poll
+record 才首次可见。预锁只复制最近感知窗口，按 `source_capture_mono/stamp_mono` 跨 record 配对；
+允许 scan 的 receipt record 更晚，但 scan capture 必须不晚于目标视觉 record 的收集时刻，避免借用
+真正的未来数据。选择仍须满足原 `max_skew`，并保留更早同步 scan 做距离时序一致性检查；没有同步对
+时不放宽门槛，只在 8 秒 acquisition 期限内保持底盘停止并重试
+`sensor_time_mismatch/range_history_unavailable`。
 
 `/api/approach/direction` 与 `/api/approach/prelock` 均声明
 `movement_requested=false`、`movement_started=false`。prelock 只管理 polar 生产者的本地所有权；

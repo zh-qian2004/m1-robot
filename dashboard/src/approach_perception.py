@@ -483,8 +483,6 @@ class ApproachPerception:
         # synchronization.
         scans, seen = [], set()
         for old in reversed(records):
-            if old["collected_mono"] > record["collected_mono"]:
-                continue
             previous = (old.get("sensors") or {}).get("scan") or {}
             key = previous.get("sequence", previous.get("captured_mono"))
             if key in seen:
@@ -492,7 +490,14 @@ class ApproachPerception:
             seen.add(key)
             try:
                 previous = self._normal_time(previous, "lidar", development=development)
-                scans.append(previous)
+                # A LiDAR source timestamp can precede its ROS receipt by a
+                # few hundred milliseconds.  The matching scan for a vision
+                # frame may therefore first appear in a later poll record.
+                # Use that later record only when its *capture* still belongs
+                # to the vision record's already elapsed time; never borrow a
+                # scan captured in the future.
+                if previous["stamp_mono"] <= record["collected_mono"]+.001:
+                    scans.append(previous)
             except ValueError:
                 pass
         if scans:
