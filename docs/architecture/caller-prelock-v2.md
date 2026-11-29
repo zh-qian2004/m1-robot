@@ -4,7 +4,7 @@
 
 ## 目的
 
-把本轮“过来”讲话绑定到前半球呼叫者，先用厂家 HeadOnly 转头找人，再用视觉人员、实时
+把本轮“过来”讲话绑定到前半球呼叫者，先核验当前画面，必要时用厂家 HeadOnly 转头找人，再用视觉人员、实时
 头姿和 2D LiDAR 形成 `base_link` 下的单人候选并核对厂家 `/audio_track/polar_target`。
 只有预锁一致，才启动厂家 FullPlan 靠近；仓库不重新实现局部规划和路径跟踪。
 
@@ -41,10 +41,13 @@
    生成稳定 `call_event_id`、`utterance_id`、方位和扇区；背后目标明确拒绝。`/api/approach/start`
    本地执行 HeadOnly 后，若短指令内自研 DOA 不足，可以使用“本次 action feedback=5、stop 已确认、
    带单调时钟完成锚点”的头部 yaw 作为单人开发粗方向；该证据通过服务内部参数传递，HTTP 客户端
-   不能伪造，并且仍不替代后续视觉和 LiDAR 锁定。
-2. `POST /api/approach/prelock` 或 `/api/approach/start` 启动一次最长 6 秒的厂家 HeadOnly；
-   先等待 Agent 播报结束及 0.8 秒回声尾，再观察人员 feedback，结束时只停止本请求拥有的 goal。
-3. HeadOnly 收尾后短暂启用 `/audio_track/follow_polar_control`，等待新帧，再只选择
+   不能伪造，并且仍不替代后续视觉和 LiDAR 锁定。当前画面、并行视觉或有限补扫命中时，
+   使用匹配历史帧的视觉框与实际yaw求粗方向并保留人物身份，不要求伪造厂家feedback5。
+2. `POST /api/approach/prelock` 或 `/api/approach/start` 在播报结束后原有的 0.8 秒安静等待内，
+   同时核验当前画面的新鲜唯一人物；合格则无需启动 HeadOnly。否则进入最多 6 秒的厂家阶段，
+   同时观察厂家 feedback 和视觉；视觉命中后停止自有 goal，重新确认同一人物和稳定头姿。
+   仍未找到时，在同一个 15 秒总预算内有限补扫。详见下文快速路径与补扫边界。
+3. 搜索完成后短暂启用 `/audio_track/follow_polar_control`，等待新帧，再只选择
    声源窗之后的视觉/头姿/LiDAR 记录。
 4. 经验相机水平角先得到相机相对方位，再叠加稳定的实时头部 yaw 差，转换到
    `base_link`（`x` 前、`y` 左、左正右负）。
@@ -159,7 +162,8 @@ LaserScan、头姿和厂家动作反馈由 `dashboard/tests/approach_replay_brid
 
 ## 有限补扫与俯仰坐标（2026-11-29）
 
-搜索总预算15秒，先保留最多6秒厂家HeadOnly；未见人时停止自有goal，再通过厂家高层
+搜索总预算15秒。当前画面快速核验未通过时，保留最多6秒厂家阶段（包含前面的安静等待）；
+未见人时停止自有goal，再通过厂家高层
 `/ControlHeadMotion_topic` 扫描近侧端点、中位、对侧端点（yaw±38°）。每姿态最多3秒，失败在剩余
 预算内归中；超时、Stop或控制权变化后不追加动作。厂家的WBC负责零点、限位和MCU转换，仓库不直发MCU。
 借用的持久HeadOnly会话不被擅自停止，也不产生“已停止”的伪证据。
@@ -182,3 +186,20 @@ LaserScan、头姿和厂家动作反馈由 `dashboard/tests/approach_replay_brid
 必须仍为同一track/epoch，并通过LiDAR与最新厂家polar核对。它不把看到人直接当作可移动。
 
 HTTP预算23秒、Client Action预算28秒；内部姿态、扫描、传感器诊断不逐项注入实时对话。
+
+## 搜索并行化（2026-11-29 晚间）
+
+旧流程只等厂家feedback，再转头补扫，视觉即使已经看到人也不能提前完成搜索。此前11.26秒实机记录中，
+前6.72秒消耗在厂家阶段及收尾；它不能当作单帧人员检测耗时，也不能证明人物从请求开始就已在画面内。
+
+- `current_view_visual`：在原有0.8秒安静等待期间观察当前视野。厂家会话必须明确空闲；
+  搜索开始后的头姿反馈需稳定至少0.25秒、俯仰满足标定，新人物帧晚于稳定时刻，且只有一个确认人物。
+  通过后不启动HeadOnly、不发转头命令；保留原厂家feedback，`commanded_by_repository=false`。
+- `vendor_concurrent_visual`：自有HeadOnly运行时同步检查相同的视觉条件。出现候选即停止自有goal，
+  随后最多1.5秒内重新取得稳定头姿及同track/epoch的新帧，再交给预锁。换人、无新帧、播放恢复或控制权
+  变化会拒绝该次结果。借用或外部goal不被提前停止；没有视觉候选仍沿用厂家结果与有限补扫。
+- 两条路径都按视觉历史中的帧号、接收时刻、track/epoch和实际头姿验证证据，用原相机模型加实际yaw求方位。
+  有效DOA仍优先，但不能抹掉已选人物身份；声学与视觉方向超过原角差门槛时拒绝。
+  之后仍需新鲜视觉/LiDAR、厂家polar和运行时目标一致性，不能直接从“看到人”进入运动。
+- `head_search.timings`记录quiet/vendor/post-stop-visual/sweep/total毫秒耗时，仅用于内部日志和诊断。
+  新软件回放运行实际搜索控制器，外部反馈及时间为模拟；实机加速幅度另行验收。

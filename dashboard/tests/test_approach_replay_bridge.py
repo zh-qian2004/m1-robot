@@ -72,6 +72,57 @@ class ApproachReplayBridgeTest(unittest.TestCase):
         self.assertEqual(result["reason"], "head_search_target_changed")
         self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
 
+    def test_visual_fast_paths_run_real_search_fusion_and_arrival(self):
+        for source in ("current_view_visual", "vendor_concurrent_visual"):
+            for bearing in (-38., 0., 38.):
+                with self.subTest(source=source, bearing=bearing):
+                    bridge, result = self.run_scenario(source, bearing_deg=bearing)
+                    self.assertEqual(result["state"], "arrived", result)
+                    self.assertTrue(result["completion_confirmed"])
+                    self.assertTrue(result["physical_stop_confirmed"])
+                    self.assertTrue(result["native_stop_confirmed"])
+                    self.assertAlmostEqual(result["stop_distance_m"], .3)
+                    self.assertAlmostEqual(result["target"]["distance_m"], .3, delta=.05)
+                    self.assertAlmostEqual(result["target"]["bearing_deg"], bearing, delta=.5)
+                    self.assertTrue(result["native_target_evidence"]["verified"])
+                    report = bridge.report()
+                    replay = report["search_replays"][0]
+                    search = replay["result"]  # API projects a smaller diagnostic summary.
+                    self.assertEqual(search["evidence_source"], source)
+                    self.assertEqual(result["head_search"]["evidence_source"], source)
+                    for field in ("visual_evidence", "vendor_started", "timings"):
+                        self.assertEqual(result["head_search"][field], search[field])
+                    self.assertEqual(search["visual_evidence"]["track_id"], 7)
+                    self.assertEqual(search["visual_evidence"]["tracking_epoch"], "simulated-camera-epoch")
+                    self.assertNotEqual(search["feedback"], 5)
+                    self.assertTrue(search["stop_confirmed"])
+                    calls = [row["action"] for row in bridge.head.calls]
+                    self.assertNotIn("head_move", calls)
+                    self.assertTrue(report["hardware_simulated"])
+                    self.assertFalse(report["physical_success_evidence"])
+                    if source == "current_view_visual":
+                        self.assertNotIn("HeadOnly.start", calls)
+                        self.assertNotIn("HeadOnly.stop", calls)
+                        self.assertLess(replay["simulated_duration_ms"], 2000)
+                    else:
+                        self.assertEqual(calls.count("HeadOnly.start"), 1)
+                        self.assertEqual(calls.count("HeadOnly.stop"), 1)
+                        goals = [row["goal_id"] for row in bridge.head.calls if "goal_id" in row]
+                        self.assertEqual(goals, ["simulated-headonly-goal"]*2)
+                        self.assertLess(replay["simulated_duration_ms"], 6000)
+                    self.assertTrue(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
+    def test_visual_fast_paths_cannot_rebind_to_another_person(self):
+        for source in ("current_view_visual", "vendor_concurrent_visual"):
+            with self.subTest(source=source):
+                bridge, result = self.run_scenario(source+"_target_changed")
+                self.assertEqual(result["state"], "blocked", result)
+                self.assertEqual(result["reason"], "head_search_target_changed")
+                self.assertEqual(result["head_search"]["evidence_source"], source)
+                self.assertFalse(result["started"])
+                self.assertFalse(result["completion_confirmed"])
+                self.assertFalse(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
+
     def test_prelock_does_not_reuse_old_matching_frame_after_latest_person_changes(self):
         bridge = ReplayBridge(scenario="bounded_sweep")
         self.addCleanup(bridge.close)

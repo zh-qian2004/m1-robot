@@ -10,7 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from head_search import BoundedHeadSweep, HeadSearchCancelled, finite
+from head_search import BoundedHeadSweep, CurrentViewObserver, HeadSearchCancelled, finite
 
 LOG = logging.getLogger("dashboard.head_tracking")
 TERMINAL = {"completed", "timed_out", "vendor_rejected", "connection_failed",
@@ -139,7 +139,12 @@ class HeadTrackingController:
                 self._set_state("paused", "other_head_command")
 
     def search_once(self, timeout=15, *, vendor_timeout=6, cancelled=None):
-        """Try vendor HeadOnly, then a bounded manufacturer head-control sweep.
+        """Check the current view, observe during HeadOnly, then sweep if needed.
+
+        Current-view observation overlaps the existing quiet-playback wait.
+        During our own HeadOnly goal, a visual candidate can end the vendor
+        wait early, but must be re-observed after stopping that exact goal.
+        Neither visual path fabricates vendor presence feedback.
 
         This method owns only a HeadOnly goal that it starts itself.  A session
         already owned by the persistent policy is borrowed and left running.
@@ -163,6 +168,36 @@ class HeadTrackingController:
             # Always leave room to stop a goal that this call starts itself.
             vendor_deadline = min(started+vendor_timeout, deadline-min(2.,timeout*.25))
             before = self.observe()
+            timings = {"quiet_ms":0., "vendor_ms":0., "post_stop_visual_ms":0., "sweep_ms":0.}
+            visual_playback_checked = float('-inf')
+
+            def save_result(result, owned):
+                result["timings"] = {**timings, "total_ms":result["elapsed_ms"]}
+                with self.lock:
+                    self.last_search = copy.deepcopy(result)
+                if owned:
+                    self.yielded_until = max(self.yielded_until, time.monotonic()+30)
+                return result
+
+            def idle(status):
+                return (status.get("ready") is True and not status.get("last_error")
+                        and status.get("stop_confirmed") is not False and not any(status.get(key) for key in
+                            ("active","pending_start","owns_session","full_tracking_active")))
+
+            def visual_probe(after):
+                if not callable(self.search_vision) or self.search_feedback_pitch is None:
+                    return None
+                return CurrentViewObserver(self.observe,self.search_vision,clock,after_mono=after,
+                    feedback_pitch=self.search_feedback_pitch,
+                    feedback_pitch_tolerance_deg=self.search_feedback_pitch_tolerance_deg)
+
+            def visual_quiet(force=False):
+                nonlocal visual_playback_checked
+                if force or clock()-visual_playback_checked >= .25:
+                    if self.playback_reader():
+                        raise RuntimeError("Playback resumed during visual search")
+                    visual_playback_checked = clock()
+                guard()
 
             def guard():
                 if self.stopping.is_set() or cancelled():
@@ -179,6 +214,14 @@ class HeadTrackingController:
 
             guard()
 
+            initial_status = self.transport.snapshot()
+            if initial_status.get("last_error"):
+                raise RuntimeError(str(initial_status["last_error"]))
+            if initial_status.get("active") and not initial_status.get("owns_session"):
+                raise RuntimeError("External HeadOnly session owns head control")
+            current_probe = visual_probe(started) if idle(initial_status) else None
+            current_person = None
+
             # The Agent commonly speaks a short acknowledgement immediately
             # before calling this endpoint.  Do not let that playback become
             # the sound target; require an idle playback tail first.
@@ -194,14 +237,34 @@ class HeadTrackingController:
                     quiet_since = None
                 if not playback and quiet_since is None:
                     quiet_since = now
+                current_person = current_probe.poll() if current_probe and idle(self.transport.snapshot()) else None
                 if quiet_since is not None and now - quiet_since >= self.release_delay:
                     break
                 sleep(min(.1, max(0., vendor_deadline - now)))
             if quiet_since is None or clock() - quiet_since < self.release_delay:
                 raise RuntimeError("Head search playback did not become idle")
+            timings["quiet_ms"] = round((clock()-started)*1000,1)
 
             guard()
             status = self.transport.snapshot()
+            if current_person and idle(status):
+                visual_quiet(force=True)
+                status = self.transport.snapshot()
+            if (current_person and idle(status) and current_probe._pose_matches(current_person)
+                    and clock()-current_person["received_monotonic"] <= .75):
+                after = self.observe()
+                return save_result({
+                    "completed":True, "person_observed":True, "reason":"person_observed",
+                    "feedback":status.get("feedback"), "vendor_person_observed":False,
+                    "vendor_started":False, "pitch_correction_required":False,
+                    "expected_feedback_pitch_deg":self.search_feedback_pitch,
+                    "feedback_pitch_tolerance_deg":self.search_feedback_pitch_tolerance_deg,
+                    "evidence_source":"current_view_visual", "visual_evidence":current_person,
+                    "sweep":None, "borrowed_session":False, "stop_confirmed":True, "stop_error":None,
+                    "head_before":{"yaw":before.get("head_yaw"),"pitch":before.get("head_pitch")},
+                    "head_after":{"yaw":after.get("head_yaw"),"pitch":after.get("head_pitch")},
+                    "started_mono":started, "completed_mono":clock(),
+                    "elapsed_ms":round((clock()-started)*1000,1), "observed_at":time.time()},True)
             if status.get("full_tracking_active"):
                 raise RuntimeError("Vendor Full tracking owns head control")
             if status.get("last_error"):
@@ -215,12 +278,18 @@ class HeadTrackingController:
             search_error = None
             goal_id = status.get("goal_id")
             sweep = None
+            visual_candidate = visual_evidence = None
+            vendor_started = False
+            vendor_started_at = clock()
+            concurrent_probe = None
             try:
                 if owned_here:
                     guard()
                     self.transport.start_tracking(timeout=max(.01, min(3., vendor_deadline-clock())),
                                                   cancelled=cancelled)
+                    vendor_started = True
                     goal_id = self.transport.snapshot().get("goal_id")
+                    concurrent_probe = visual_probe(clock())
                 while clock() < vendor_deadline:
                     guard()
                     status = self.transport.snapshot()
@@ -234,6 +303,10 @@ class HeadTrackingController:
                         raise RuntimeError("Vendor HeadOnly session ended during search")
                     if observed_feedback == 5 and (status.get("feedback_age_ms") or 0) <= 1000:
                         found = True
+                        break
+                    visual_candidate = concurrent_probe.poll() if concurrent_probe else None
+                    if visual_candidate:
+                        visual_quiet(force=True)
                         break
                     sleep(min(.1, max(0., vendor_deadline-clock())))
             except Exception as error:
@@ -252,7 +325,33 @@ class HeadTrackingController:
                     except Exception as error:
                         stop_error = str(error)
 
-            vendor_person_observed = found
+            timings["vendor_ms"] = round((clock()-vendor_started_at)*1000,1)
+            if visual_candidate and not search_error and not stop_error:
+                recheck_started = clock()
+                recheck_deadline = min(deadline, recheck_started+1.5)
+                stopped_probe = visual_probe(recheck_started)
+                try:
+                    while clock() < recheck_deadline:
+                        visual_quiet()
+                        if not idle(self.transport.snapshot()):
+                            raise RuntimeError("HeadOnly ownership changed during visual recheck")
+                        candidate = stopped_probe.poll()
+                        if candidate:
+                            if any(candidate.get(key) != visual_candidate.get(key) for key in ("track_id","tracking_epoch")):
+                                raise RuntimeError("Visual search target changed after stopping")
+                            visual_quiet(force=True)
+                            if (idle(self.transport.snapshot()) and stopped_probe._pose_matches(candidate)
+                                    and clock()-candidate["received_monotonic"] <= .75):
+                                visual_evidence, found = candidate, True
+                                break
+                        sleep(min(.05,max(0.,recheck_deadline-clock())))
+                    if not visual_evidence:
+                        raise RuntimeError("Visual search target unavailable after stopping")
+                except Exception as error:
+                    found, search_error = False, error
+                timings["post_stop_visual_ms"] = round((clock()-recheck_started)*1000,1)
+
+            vendor_person_observed = found and visual_evidence is None
             after_vendor = self.observe()
             actual_pitch = after_vendor.get("head_pitch")
             pitch_correction = found and self.search_feedback_pitch is not None and (
@@ -262,6 +361,7 @@ class HeadTrackingController:
                 # Feedback 5 describes the old vendor pose, not successful
                 # arrival at this project's calibrated camera pitch.
                 found = False
+                visual_evidence = None
             if not search_error and not stop_error and not found and owned_here and self.head_move and self.search_vision:
                 last_playback_check = float('-inf')
                 sweep_playback_active = False
@@ -285,12 +385,15 @@ class HeadTrackingController:
                     sweep_guard, clock, sleep, pitch=self.search_pitch, feedback_pitch=self.search_feedback_pitch,
                     feedback_pitch_tolerance_deg=self.search_feedback_pitch_tolerance_deg)
                 try:
+                    sweep_started = clock()
                     sweep = sweep_runner.run(deadline, cancelled,
                         initial_yaw=after_vendor.get("head_yaw") if pitch_correction else None)
                     found = sweep["person_observed"]
                 except Exception as error:
                     sweep = getattr(sweep_runner, 'result', None)
                     search_error = error
+                finally:
+                    timings["sweep_ms"] = round((clock()-sweep_started)*1000,1)
 
             after = self.observe()
             result = {
@@ -305,7 +408,10 @@ class HeadTrackingController:
                 "pitch_correction_required": pitch_correction,
                 "expected_feedback_pitch_deg": self.search_feedback_pitch,
                 "feedback_pitch_tolerance_deg": self.search_feedback_pitch_tolerance_deg,
-                "evidence_source": "bounded_head_sweep" if sweep and found else "vendor_headonly",
+                "evidence_source": "vendor_concurrent_visual" if visual_evidence and found else
+                                   "bounded_head_sweep" if sweep and found else "vendor_headonly",
+                "visual_evidence": visual_evidence if found else None,
+                "vendor_started": vendor_started,
                 "sweep": sweep,
                 "borrowed_session": not owned_here,
                 "stop_confirmed": owned_here and stop_error is None,
@@ -319,12 +425,7 @@ class HeadTrackingController:
                 "elapsed_ms": round((clock()-started)*1000, 1),
                 "observed_at": time.time(),
             }
-            with self.lock:
-                self.last_search = copy.deepcopy(result)
-            # Keep the persistent policy from reacquiring the head between the
-            # search receipt and the caller's prelock / FullPlan handover.
-            if owned_here:
-                self.yielded_until = max(self.yielded_until, time.monotonic()+30)
+            save_result(result,owned_here)
             if stop_error:
                 raise RuntimeError(f"Head search stop was not confirmed: {stop_error}")
             if search_error:

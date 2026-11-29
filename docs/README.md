@@ -14,6 +14,7 @@
 ## 架构与验证
 
 - [前半球呼叫者预锁、厂家执行与完整软件回放](architecture/caller-prelock-v2.md)
+- [搜索链路提速与部署验证（2026-11-29）](../artifacts/search-latency-20261129/report.md)
 - [几何路线只读审计](architecture/geometric-route-audit.md)
 - [控制接口清单](../control-interface-inventory.md)
 - [运动控制集成](../motion-control-integration.md)

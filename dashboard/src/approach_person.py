@@ -131,7 +131,8 @@ class ApproachController:
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
                   "head_search": {key: copy.deepcopy(vendor_head_search[key]) for key in (
                       "completed", "person_observed", "reason", "feedback", "stop_confirmed",
-                      "head_after", "started_mono", "completed_mono", "elapsed_ms", "evidence_source", "sweep")
+                      "head_after", "started_mono", "completed_mono", "elapsed_ms", "evidence_source", "sweep",
+                      "visual_evidence", "vendor_started", "timings")
                       if isinstance(vendor_head_search, dict) and key in vendor_head_search},
                   "_acquire_retry_deadline": now + retry_seconds,
                   "_last_vehicle_sequence": None,

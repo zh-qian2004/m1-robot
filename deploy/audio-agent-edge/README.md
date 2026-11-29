@@ -171,6 +171,10 @@ node deploy/audio-agent-edge/test/replay-approach-chain.mjs
 `arrival_contract` 仍只代表配置，不代替物理到达。HeadOnly失败后允许有限转头补扫；Dashboard请求预算23秒、
 Client Action预算28秒，覆盖15秒搜索和收尾。补扫、俯仰修正、参数等内部状态不向实时模型逐项播报。
 
+Dashboard搜索现先在原有安静等待内核验当前画面，必要时将HeadOnly与视觉检查并行；
+找到候选后仍验证同一人物、LiDAR与厂家polar。Agent工具契约与普通对话保持一致，内部操作日志保留搜索证据和耗时。
+完整软件回放增至14个场景，新视觉路径使用真实搜索控制器，模拟硬件反馈与时间；不作为实机提速或到达证据。
+
 此前只有手工打包和拷贝，没有版本同步机制。现在由 [sync-edge.ps1](D:/projects/m1-robot/deploy/audio-agent-edge/sync-edge.ps1)
 从 `D:\projects\qwen-audio-agent-forked` 打包运行所需的云端源码、WebUI 资源和
 端侧专用配置，并在打包时应用本仓库版本化的 M1 主入口生命周期补丁，随后覆盖 `robot-tools.mjs`、

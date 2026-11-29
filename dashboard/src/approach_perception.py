@@ -626,18 +626,23 @@ class ApproachPerception:
         return payload
 
     def _vendor_head_direction(self, utterance, search, base):
-        """Use a locally executed HeadOnly result as coarse single-person evidence.
+        """Bind a local visual observation or HeadOnly result to this call.
 
         The result is passed out-of-band by the Dashboard controller, never
         accepted from the HTTP utterance payload.  It does not replace visual
-        and LiDAR association; it only supplies the front-hemisphere search
-        direction and a monotonic post-aim anchor.
+        and LiDAR association; it supplies the front-hemisphere search
+        direction, observed identity, and monotonic post-search anchor.
         """
         if not isinstance(search, dict) or not all(search.get(key) is True for key in (
                 "completed", "person_observed", "stop_confirmed")):
             return None
-        sweep = search.get("evidence_source") == "bounded_head_sweep"
-        if not sweep and search.get("feedback") != 5:
+        source = search.get("evidence_source") or "vendor_headonly"
+        sweep = source == "bounded_head_sweep"
+        direct_visual = source in ("current_view_visual", "vendor_concurrent_visual")
+        visual = sweep or direct_visual
+        if source not in ("vendor_headonly", "bounded_head_sweep", "current_view_visual", "vendor_concurrent_visual"):
+            return None
+        if not visual and search.get("feedback") != 5:
             return None
         started, completed = search.get("started_mono"), search.get("completed_mono")
         after = search.get("head_after") or {}
@@ -652,8 +657,11 @@ class ApproachPerception:
             return None
         angle = float(yaw)*sign
         identity = None
-        if sweep:
-            evidence = (search.get("sweep") or {}).get("visual_evidence") or {}
+        if visual:
+            evidence = ((search.get("sweep") or {}).get("visual_evidence") if sweep
+                        else search.get("visual_evidence")) or {}
+            if not isinstance(evidence, dict):
+                return None
             received, settled = evidence.get("received_monotonic"), evidence.get("head_settled_mono")
             if (not _finite(received) or not _finite(settled)
                     or not started <= settled <= received <= completed
@@ -662,6 +670,14 @@ class ApproachPerception:
                     or not _finite(evidence.get("head_yaw_deg"))
                     or abs(evidence["head_yaw_deg"]-yaw) > 3):
                 return None
+            if direct_visual:
+                captured = evidence.get("source_capture_mono")
+                if (not _finite(after.get("pitch")) or not _finite(evidence.get("head_pitch_deg"))
+                        or abs(evidence["head_pitch_deg"]-after["pitch"]) > 1
+                        or abs(evidence["head_yaw_deg"]-yaw) > 1
+                        or received <= settled
+                        or captured is not None and (not _finite(captured) or not settled < captured <= received+.001)):
+                    return None
             # Reuse the calibrated camera bearing, including the person offset
             # within the image. A visible person need not be on the head axis.
             with self.lock:
@@ -675,6 +691,10 @@ class ApproachPerception:
                         and frame.get("received_monotonic") == received
                         and frame.get("tracking_epoch") == evidence["tracking_epoch"]
                         and len(people) == 1 and people[0].get("track_id") == evidence["track_id"]):
+                    if direct_visual and (
+                            people[0].get("tracking_epoch") != evidence["tracking_epoch"]
+                            or frame.get("source_capture_mono") != evidence.get("source_capture_mono")):
+                        continue
                     matched = (frame, people[0])
                     break
             if matched is None:
@@ -689,24 +709,29 @@ class ApproachPerception:
                 return None
             angle = sum(bounds)/2
             identity = {"track_id": evidence["track_id"], "tracking_epoch": evidence["tracking_epoch"]}
+        direction_source = (source if direct_visual else "bounded_head_sweep_visual" if sweep
+                            else "vendor_head_person_observed")
         if abs(angle) > 90:
             return {**base, "reason": "caller_behind_not_supported",
-                    "azimuth_deg": angle, "direction_source": "vendor_head_person_observed"}
+                    "azimuth_deg": angle, "direction_source": direction_source}
         uid = str(utterance["session_id"])+":"+str(utterance["turn_id"])
         frame = (self.profile.get("transforms") or {}).get("mic_frame", "base_link")
         return {**base,
                 "available": True, "reason": None, "azimuth_deg": angle,
                 "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
                 "frame": frame, "utterance_id": uid, "sound_measurements": 0,
-                "direction_source": "bounded_head_sweep_visual" if sweep else "vendor_head_person_observed",
+                "direction_source": direction_source,
                 "search_target_identity": identity,
                 "association_anchor_mono": float(completed),
-                "timing_scope": "local_vendor_headonly_single_person_development",
+                "timing_scope": ("local_visual_search_single_person_development" if direct_visual
+                                 else "local_vendor_headonly_single_person_development"),
                 "vendor_head_aim": {
-                    "owner": "bounded_head_sweep" if sweep else "vendor_headonly_action",
-                    "action": "/ControlHeadMotion_topic" if sweep else "AudioLocationHeadControl",
+                    "owner": "current_view_observation" if source == "current_view_visual" else
+                             "bounded_head_sweep" if sweep else "vendor_headonly_action",
+                    "action": None if source == "current_view_visual" else
+                              "/ControlHeadMotion_topic" if sweep else "AudioLocationHeadControl",
                     "expected_yaw_deg": angle,
-                    "commanded_by_repository": True,
+                    "commanded_by_repository": source != "current_view_visual",
                     "person_observed": True,
                     "feedback": search.get("feedback"),
                 }}
@@ -839,7 +864,7 @@ class ApproachPerception:
             return {**base, "reason": "caller_behind_not_supported",
                     "azimuth_deg": angle, "sound_measurements": len(observations),
                     "frame": observations[0].get("frame")}
-        return {**base,
+        result = {**base,
                 "available": True, "reason": None, "azimuth_deg": angle,
                 "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
                 "frame": observations[0].get("frame"), "utterance_id": uid,
@@ -853,6 +878,25 @@ class ApproachPerception:
                     "expected_yaw_deg": max(-38.0, min(38.0, angle)),
                     "commanded_by_repository": False,
                 }}
+        if (isinstance(vendor_head_search, dict) and vendor_head_search.get("evidence_source")
+                in ("current_view_visual", "vendor_concurrent_visual")):
+            # The acoustic bearing remains authoritative when available, but
+            # it must not erase the visual identity already selected locally.
+            visual_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
+            if visual_direction is None:
+                return {**base, "reason": "head_search_visual_evidence_invalid"}
+            if visual_direction.get("available") is not True:
+                return visual_direction
+            tolerance = self.profile.get("fusion_config", {}).get("sound_bearing_tolerance_deg", 30.)
+            if (not _finite(tolerance) or not 0 < tolerance <= 180 or
+                    abs((angle-visual_direction["azimuth_deg"]+180)%360-180) > tolerance):
+                return {**base, "reason": "head_search_sound_direction_mismatch"}
+            result.update(search_target_identity=visual_direction["search_target_identity"],
+                          association_anchor_mono=visual_direction["association_anchor_mono"],
+                          vendor_head_aim=visual_direction["vendor_head_aim"],
+                          direction_source="bound_utterance_sound",
+                          visual_search_source=visual_direction["direction_source"])
+        return result
 
     def prelock_call(self, utterance, *, vendor_head_search=None):
         """Resolve the caller after the vendor wake pipeline has aimed the head.

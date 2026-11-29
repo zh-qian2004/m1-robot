@@ -746,5 +746,172 @@ class HeadSweepTest(unittest.TestCase):
         self.assertEqual(len(self.moves),1)
 
 
+class VisualFastPathTest(unittest.TestCase):
+    def setUp(self):
+        self.f = HeadSweepTest()
+        self.f.setUp()
+        self.f.pose["head_pitch"] = -28.2
+        self.f.visible_yaw = 0.
+        self.f.controller.search_pitch = 25.
+        self.f.controller.search_feedback_pitch = -28.2
+        original = self.f.vision
+        def vision():
+            result = original()
+            result["result"]["tracking_epoch"] = "epoch"
+            return result
+        self.vision = vision
+        self.f.controller.search_vision = vision
+
+    def concurrent(self, after_stop=None):
+        def vision():
+            result = self.vision()
+            if not self.f.transport.calls or self.f.now < 101.3:
+                result["result"]["tracks"] = []
+            if "stop" in self.f.transport.calls and after_stop:
+                after_stop(result)
+            return result
+        self.f.controller.search_vision = vision
+
+    def test_current_view_runs_during_quiet_without_start_or_head_command(self):
+        result = self.f.search()
+        self.assertEqual(result["evidence_source"], "current_view_visual")
+        self.assertTrue(result["completed"] and result["person_observed"] and result["stop_confirmed"])
+        self.assertFalse(result["vendor_started"])
+        self.assertFalse(result["vendor_person_observed"])
+        self.assertIsNone(result["feedback"])
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+        self.assertLess(result["elapsed_ms"], 2000)
+        self.assertEqual(result["timings"]["vendor_ms"], 0)
+        self.assertGreaterEqual(result["timings"]["quiet_ms"], 800)
+        evidence = result["visual_evidence"]
+        self.assertGreater(evidence["head_settled_mono"], result["started_mono"])
+        self.assertGreater(evidence["received_monotonic"], evidence["head_settled_mono"])
+
+    def test_visual_hit_while_vendor_feedback_still_six_stops_and_revalidates(self):
+        self.concurrent()
+        result = self.f.search()
+        self.assertEqual(result["evidence_source"], "vendor_concurrent_visual")
+        self.assertEqual(result["feedback"], 6)
+        self.assertFalse(result["vendor_person_observed"])
+        self.assertTrue(result["vendor_started"] and result["stop_confirmed"])
+        self.assertEqual(self.f.transport.calls, ["start", "stop"])
+        self.assertEqual(self.f.moves, [])
+        self.assertLess(result["elapsed_ms"], 6000)
+        self.assertGreater(result["timings"]["post_stop_visual_ms"], 250)
+        self.assertGreater(result["visual_evidence"]["head_settled_mono"], 101.3)
+
+    def test_old_unknown_unstable_or_nonunique_frames_do_not_take_fast_path(self):
+        for fault in ("old_receipt", "old_capture", "same_sequence", "stale_pose", "moving_pose",
+                      "wrong_pitch", "unconfirmed", "multiple", "missing_epoch", "wrong_frame_epoch"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.f.controller.head_move = None
+                def vision():
+                    result = self.vision()
+                    frame = result["result"]
+                    if fault == "old_receipt": frame["received_monotonic"] = 99.
+                    if fault == "old_capture": frame["source_capture_mono"] = 99.
+                    if fault == "same_sequence": frame["source_frame_sequence"] = 1
+                    if fault == "unconfirmed": frame["tracks"][0]["track_state"] = "tentative"
+                    if fault == "multiple": frame["tracks"] *= 2
+                    if fault == "missing_epoch": frame["tracks"][0]["tracking_epoch"] = None
+                    if fault == "wrong_frame_epoch": frame["tracking_epoch"] = "another-epoch"
+                    return result
+                self.f.controller.search_vision = vision
+                if fault == "stale_pose": self.f.pose["ages"]["head"] = .8
+                if fault == "wrong_pitch": self.f.pose["head_pitch"] = -3.
+                if fault == "moving_pose":
+                    def observe():
+                        return {**self.f.pose,"head_yaw":(self.f.now-100)*20}
+                    self.f.controller.observe = observe
+                result = self.f.search()
+                self.assertFalse(result["person_observed"])
+                self.assertIsNone(result["visual_evidence"])
+                self.assertEqual(self.f.transport.calls, ["start", "stop"])
+
+    def test_changed_person_after_stop_is_rejected_without_sweep_or_restarting(self):
+        self.concurrent(lambda result: result["result"]["tracks"][0].update(track_id="other"))
+        with self.assertRaisesRegex(RuntimeError, "target changed"):
+            self.f.search()
+        self.assertFalse(self.f.controller.last_search["person_observed"])
+        self.assertIsNone(self.f.controller.last_search["visual_evidence"])
+        self.assertEqual(self.f.transport.calls, ["start", "stop"])
+        self.assertEqual(self.f.moves, [])
+
+    def test_post_stop_revalidation_requires_new_frames(self):
+        self.concurrent(lambda result: result["result"].update(received_monotonic=101.2))
+        with self.assertRaisesRegex(RuntimeError, "unavailable after stopping"):
+            self.f.search()
+        self.assertEqual(self.f.transport.calls, ["start", "stop"])
+        self.assertEqual(self.f.moves, [])
+
+    def test_stop_during_current_visual_probe_never_starts_vendor(self):
+        vision = self.f.controller.search_vision
+        def cancel():
+            result = vision()
+            if self.f.now > 100.5:
+                self.f.cancelled = True
+            return result
+        self.f.controller.search_vision = cancel
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.f.search()
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
+    def test_stop_during_post_stop_recheck_never_returns_a_visual_lock(self):
+        self.concurrent(lambda _:setattr(self.f,"cancelled",True))
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.f.search()
+        self.assertFalse(self.f.controller.last_search["person_observed"])
+        self.assertEqual(self.f.transport.calls, ["start", "stop"])
+        self.assertEqual(self.f.moves, [])
+
+    def test_playback_resuming_before_current_view_return_prevents_shortcut(self):
+        reads = []
+        def playback():
+            reads.append(self.f.now)
+            # The final quiet-window poll is followed by a fresh check before
+            # returning the visual candidate; playback starts between them.
+            return len(reads)>1 and reads[-1] == reads[-2]
+        self.f.controller.playback_reader = playback
+        with self.assertRaisesRegex(RuntimeError,"Playback resumed"):
+            self.f.search()
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
+    def test_playback_resuming_after_vendor_stop_rejects_visual_candidate(self):
+        self.concurrent()
+        self.f.controller.playback_reader = lambda:"stop" in self.f.transport.calls
+        with self.assertRaisesRegex(RuntimeError,"Playback resumed"):
+            self.f.search()
+        self.assertFalse(self.f.controller.last_search["person_observed"])
+        self.assertIsNone(self.f.controller.last_search["visual_evidence"])
+        self.assertEqual(self.f.transport.calls, ["start", "stop"])
+        self.assertEqual(self.f.moves, [])
+
+    def test_borrowed_or_external_head_session_cannot_use_visual_shortcut(self):
+        self.f.transport.data.update(active=True,owns_session=True,feedback=6,goal_id="policy-goal")
+        result = self.f.search()
+        self.assertFalse(result["person_observed"])
+        self.assertTrue(result["borrowed_session"])
+        self.assertFalse(result["stop_confirmed"])
+        self.assertEqual(self.f.transport.calls, [])
+        self.setUp()
+        self.f.transport.data.update(active=True,owns_session=False,feedback=6,goal_id="external")
+        with self.assertRaisesRegex(RuntimeError,"External HeadOnly"):
+            self.f.search()
+        self.assertEqual(self.f.transport.calls, [])
+
+    def test_unconfirmed_native_stop_never_becomes_concurrent_visual_success(self):
+        self.concurrent()
+        self.f.transport.stop_tracking = lambda timeout:self.f.transport.calls.append("unconfirmed-stop")
+        with self.assertRaisesRegex(RuntimeError,"stop did not release"):
+            self.f.search()
+        self.assertFalse(self.f.controller.last_search["completed"])
+        self.assertFalse(self.f.controller.last_search["person_observed"])
+        self.assertIsNone(self.f.controller.last_search["visual_evidence"])
+
+
 if __name__ == "__main__":
     unittest.main()

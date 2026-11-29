@@ -46,6 +46,9 @@ def main(argv=None):
             head = request(args.base_url, "/api/audio/head-tracking")
             native = before.get("native_session") or {}
             robot = (before.get("motion") or {}).get("robot") or {}
+            report["robot_before"] = {key: robot.get(key) for key in
+                ("is_on_car", "is_charging", "is_on_charger", "left_wheel_speed", "right_wheel_speed")}
+            report["search_requested"] = False
             if (before.get("controller", {}).get("active") or head.get("enabled")
                     or any(native.get(k) for k in ("active", "pending_start", "owns_session"))
                     or any((head.get("vendor") or {}).get(k) for k in
@@ -59,6 +62,7 @@ def main(argv=None):
             if not isinstance(anchor, (int, float)):
                 raise RuntimeError("robot monotonic clock unavailable")
             started = time.monotonic()
+            report["search_requested"] = True
             result = request(args.base_url, "/api/approach/prelock", {"utterance": {}}, timeout=28)
             report["elapsed_seconds"] = round(time.monotonic()-started, 3)
             report["prelock_reason"] = result.get("reason")
@@ -81,6 +85,8 @@ def main(argv=None):
             sweep = search.get("sweep") or {}
             report["search_completed"] = search.get("completed") is True
             report["person_observed"] = search.get("person_observed") is True
+            report["evidence_source"] = search.get("evidence_source")
+            report["search_timings"] = search.get("timings")
             report["restore_confirmed"] = (sweep.get("restoration") or {}).get("confirmed")
             report["base_stopped_after"] = all(robot_after.get(key) == 0 for key in
                 ("left_wheel_speed", "right_wheel_speed"))
@@ -99,7 +105,8 @@ def main(argv=None):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
     print(json.dumps({key: report.get(key) for key in ("executed", "search_completed",
-        "person_observed", "search_coverage_complete", "search_objective_met", "restore_confirmed", "base_stopped_after",
+        "search_requested", "person_observed", "evidence_source", "search_timings",
+        "search_coverage_complete", "search_objective_met", "restore_confirmed", "base_stopped_after",
         "cleanup_confirmed", "passed", "prelock_reason", "error")}, ensure_ascii=False))
     return 1 if report.get("error") or report.get("passed") is False else 0
 

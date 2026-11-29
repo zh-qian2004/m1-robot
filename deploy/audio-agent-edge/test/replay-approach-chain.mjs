@@ -33,6 +33,7 @@ for (const name of ['approach-context.mjs', 'robot-tools.mjs', 'dashboard-client
 }
 for (const name of ['dashboard/src/main.py', 'dashboard/src/approach_person.py',
   'dashboard/src/approach_perception.py', 'dashboard/src/person_fusion.py',
+  'dashboard/src/head_search.py', 'dashboard/src/head_tracking.py',
   'dashboard/config/dashboard.json', 'dashboard/data/approach-calibration.json']) {
   report.files[name] = createHash('sha256').update(await readFile(join(root, name))).digest('hex')
 }
@@ -100,7 +101,9 @@ try {
   report.cases.push({ name: 'restart_with_orphan_turn', scope: 'recorded_timing_with_injected_fault', status: 'ready' })
 
   for (const scenario of ['arrival', 'target_lost', 'head_not_found',
-    'zero_latency_receipts', 'zero_latency_target_lost', 'bounded_sweep', 'bounded_sweep_target_changed']) {
+    'zero_latency_receipts', 'zero_latency_target_lost', 'bounded_sweep', 'bounded_sweep_target_changed',
+    'current_view_visual', 'current_view_visual_target_changed',
+    'vendor_concurrent_visual', 'vendor_concurrent_visual_target_changed']) {
     const binding = resolveApproachUtterance(recorded)
     const reset = await bridge.request('POST', '/__replay/reset', {
       scenario, start_mono: binding.utterance.end_captured_mono + 1,
@@ -132,7 +135,8 @@ try {
       }
       const final = await dashboard.approachStatus()
       const details = (await bridge.request('GET', '/__replay/report')).body
-      if (['arrival', 'zero_latency_receipts', 'bounded_sweep'].includes(scenario)) {
+      if (['arrival', 'zero_latency_receipts', 'bounded_sweep',
+        'current_view_visual', 'vendor_concurrent_visual'].includes(scenario)) {
         assert.equal(final.state, 'arrived', JSON.stringify({ final, details }))
         assert.equal(final.started, true)
         assert.equal(final.completion_confirmed, true)
@@ -143,6 +147,31 @@ try {
         assert.ok(['failed', 'blocked', 'cancelled'].includes(final.state), JSON.stringify({ final, details }))
         assert.ok(events.every(event => !event.text.includes('已经到达')))
         if (scenario === 'head_not_found') assert.equal(final.started, false)
+      }
+      if (/^(current_view|vendor_concurrent)_visual/.test(scenario)) {
+        const source = scenario.replace(/_target_changed$/, '')
+        const replay = details.search_replays[0]
+        assert.equal(replay.result.evidence_source, source)
+        for (const field of ['visual_evidence', 'vendor_started', 'timings']) {
+          assert.deepEqual(final.head_search[field], replay.result[field])
+        }
+        assert.notEqual(replay.result.feedback, 5)
+        assert.equal(details.physical_success_evidence, false)
+        assert.ok(details.head_calls.every(call => call.action !== 'head_move'))
+        const actionCalls = details.head_calls.filter(call => /HeadOnly\.(start|stop)/.test(call.action))
+        if (source === 'current_view_visual') {
+          assert.equal(actionCalls.length, 0)
+          assert.ok(replay.simulated_duration_ms < 2000)
+        } else {
+          assert.deepEqual(actionCalls.map(call => call.action), ['HeadOnly.start', 'HeadOnly.stop'])
+          assert.equal(actionCalls[0].goal_id, actionCalls[1].goal_id)
+          assert.ok(replay.simulated_duration_ms < 6000)
+        }
+        if (scenario.endsWith('_target_changed')) {
+          assert.equal(final.started, false)
+          assert.equal(final.reason, 'head_search_target_changed')
+          assert.ok(details.native_calls.every(call => call.action !== 'FullPlan.start'))
+        }
       }
       assert.ok(events.every(event => !/sensor_time|lidar|FullPlan|operation_id/.test(event.text)))
       report.cases.push({ name: scenario, scope: 'software_chain_simulated_hardware',

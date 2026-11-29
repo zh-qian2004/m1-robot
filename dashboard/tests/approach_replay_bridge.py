@@ -21,6 +21,13 @@ from fastapi.testclient import TestClient
 import main
 from approach_perception import ApproachPerception
 from approach_person import ApproachController
+from head_tracking import HeadTrackingController
+
+
+VISUAL_SEARCH_SCENARIOS = (
+    "current_view_visual", "current_view_visual_target_changed",
+    "vendor_concurrent_visual", "vendor_concurrent_visual_target_changed",
+)
 
 
 class Clock:
@@ -53,7 +60,8 @@ class ExternalSources:
                    - model["tan_intercept"]) / model["tan_slope_per_pixel"]
                   for angle in (-half_angle, half_angle)]
         track_id = 8 if getattr(self.bridge, "replace_search_target", False) else 7
-        tracks = [] if self.lost else [{
+        visible = now >= self.bridge.person_visible_at
+        tracks = [] if self.lost or not visible else [{
             "label": "person", "track_id": track_id, "tracking_epoch": "simulated-camera-epoch",
             "track_state": "confirmed", "missed_frames": 0, "confidence": .95,
             "bbox_normalized": {"x1": min(pixels)/960, "x2": max(pixels)/960,
@@ -207,17 +215,83 @@ class Head:
         self.calls.append({"action": "HeadOnly.yield", "seconds": seconds})
 
 
+class HeadTransport:
+    """External HeadOnly Action only; search decisions stay in production code."""
+    def __init__(self, head):
+        self.head = head
+        self.state = {"ready": True, "active": False, "owns_session": False,
+                      "pending_start": False, "full_tracking_active": False,
+                      "last_error": None, "stop_confirmed": True,
+                      "feedback": None, "goal_id": None}
+
+    def snapshot(self):
+        return copy.deepcopy(self.state)
+
+    def start_tracking(self, timeout, cancelled=None):
+        if cancelled and cancelled():
+            raise RuntimeError("simulated HeadOnly start cancelled")
+        self.state.update(active=True, owns_session=True, stop_confirmed=False,
+                          feedback=6, goal_id="simulated-headonly-goal")
+        self.head.calls.append({"action": "HeadOnly.start", "timeout": timeout,
+                                "goal_id": self.state["goal_id"]})
+        # The concurrent-vision case sees a person one virtual second after
+        # HeadOnly starts. Native feedback remains 6 throughout the search.
+        self.head.bridge.person_visible_at = self.head.bridge.clock()+1.
+        return self.snapshot()
+
+    def stop_tracking(self, timeout):
+        self.head.calls.append({"action": "HeadOnly.stop", "timeout": timeout,
+                                "goal_id": self.state["goal_id"]})
+        self.state.update(active=False, owns_session=False, stop_confirmed=True)
+        return self.snapshot()
+
+
+class VisualSearchHead(Head):
+    """Run the real search controller against virtual sensor/Action callbacks."""
+    def __init__(self, bridge):
+        super().__init__(bridge)
+        self.transport = HeadTransport(self)
+        self.search_results = []
+        search = bridge.config.get("head_search", {})
+        self.controller = HeadTrackingController(
+            self.transport, self.observe, lambda: {}, playback_reader=lambda: False,
+            head_move=self.move, search_vision=lambda: copy.deepcopy(bridge.sources.vision),
+            search_pitch=search.get("pitch_command_deg", 0.),
+            search_feedback_pitch=search.get("expected_feedback_pitch_deg"),
+            search_feedback_pitch_tolerance_deg=search.get("feedback_pitch_tolerance_deg", .5),
+            clock=bridge.clock, sleep=bridge.advance)
+
+    def observe(self):
+        head = self.bridge.sources.sensors["head"]
+        return {"head_yaw": head["yaw_deg"], "head_pitch": head["pitch_deg"],
+                "ages": {"head": self.bridge.clock()-head["received_mono"]}}
+
+    def move(self, **kwargs):
+        self.calls.append({"action": "head_move", **{k: v for k, v in kwargs.items() if k != "cancelled"}})
+        raise AssertionError("visual fast-path replay should not need a head move")
+
+    def search_once(self, timeout, vendor_timeout=6, cancelled=None):
+        started = self.bridge.clock()
+        result = self.controller.search_once(timeout, vendor_timeout=vendor_timeout, cancelled=cancelled)
+        self.search_results.append({"simulated_duration_ms": round((self.bridge.clock()-started)*1000, 1),
+                                    "result": copy.deepcopy(result)})
+        self.bridge.replace_search_target = self.bridge.scenario.endswith("_target_changed")
+        return result
+
+
 class ReplayBridge:
     def __init__(self, scenario="arrival", start_mono=100., bearing_deg=25.):
         if scenario not in ("arrival", "target_lost", "head_not_found", "zero_latency_receipts", "zero_latency_target_lost",
-                            "bounded_sweep", "bounded_sweep_target_changed"):
+                            "bounded_sweep", "bounded_sweep_target_changed", *VISUAL_SEARCH_SCENARIOS):
             raise ValueError("unknown replay scenario")
         self.scenario, self.bearing = scenario, float(bearing_deg)
+        self.person_visible_at = float("inf") if scenario.startswith("vendor_concurrent_visual") else float("-inf")
         self.clock = Clock()
         self.clock.value = float(start_mono)
         self.config = json.loads((ROOT / "config/dashboard.json").read_text(encoding="utf-8"))["person_approach"]
         self.profile = json.loads((ROOT / "data/approach-calibration.json").read_text(encoding="utf-8"))
-        self.sources, self.session, self.motion, self.head = ExternalSources(self), NativeSession(), Motion(), Head(self)
+        self.sources, self.session, self.motion = ExternalSources(self), NativeSession(), Motion()
+        self.head = VisualSearchHead(self) if scenario in VISUAL_SEARCH_SCENARIOS else Head(self)
         self.perception = ApproachPerception(self.sources, self.sources, self.sources,
             self.sources.native_target, config={**self.config, "profile": self.profile}, clock=self.clock)
         self.controller = ApproachController(self.perception, self.session, self.sources,
@@ -244,6 +318,14 @@ class ReplayBridge:
     def frames(self, count):
         for _ in range(count):
             self.clock.value += .1
+            self.sources.frame()
+            self.perception.poll_once()
+
+    def advance(self, seconds):
+        """Search sleep generates fresh frames; it never sleeps or moves hardware."""
+        deadline = self.clock()+seconds
+        while self.clock() < deadline:
+            self.clock.value = min(deadline, self.clock()+.1)
             self.sources.frame()
             self.perception.poll_once()
 
@@ -284,6 +366,7 @@ class ReplayBridge:
                 "hardware_simulated": True, "physical_success_evidence": False,
                 "profile_id": self.profile["profile_id"], "clock_mono": self.clock(),
                 "head_calls": self.head.calls, "native_calls": self.session.calls,
+                "search_replays": getattr(self.head, "search_results", []),
                 "motion_calls": self.motion.calls, "trace": self.trace,
                 "perception": self.perception.last_result, "operation": self.controller.snapshot()}
 

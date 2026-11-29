@@ -197,6 +197,150 @@ class ApproachPerceptionTest(unittest.TestCase):
                 self.assertFalse(result["available"])
                 self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
 
+    def visual_search_fixture(self, source_name, *, sound_valid=False, sound_angle=0.):
+        profile=make_profile()
+        profile["camera"]["horizontal_bearing_model"]={
+            "verified":True,"evidence_id":"synthetic-horizontal",
+            "kind":"detector_pixel_tangent_affine","source_width":640,"source_height":480,
+            "tan_slope_per_pixel":1/400,"tan_intercept":-.8,"robot_bearing_sign":-1}
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development","yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        provider,source,clock=self.build(profile)
+        self.populate(provider,source,sound_valid=sound_valid,sound_angle=sound_angle)
+        frame=next(item["vision"]["result"] for item in provider.history
+                   if abs(item["collected_mono"]-9.8)<1e-6)
+        evidence={"track_id":1,"tracking_epoch":"epoch-a",
+            "source_frame_sequence":frame["source_frame_sequence"],
+            "received_monotonic":frame["received_monotonic"],
+            "source_capture_mono":frame.get("source_capture_mono"),
+            "head_settled_mono":9.75,"head_yaw_deg":0.,"head_pitch_deg":0.}
+        search={"completed":True,"person_observed":True,"stop_confirmed":True,
+            "evidence_source":source_name,"visual_evidence":evidence,
+            "feedback":None if source_name=="current_view_visual" else 6,
+            "started_mono":9.6,"completed_mono":9.81,"head_after":{"yaw":0.,"pitch":0.}}
+        return provider,source,clock,search
+
+    def test_local_visual_sources_bind_exact_person_without_fabricating_vendor_feedback(self):
+        for source_name in ("current_view_visual","vendor_concurrent_visual"):
+            with self.subTest(source=source_name):
+                provider,_,_,search=self.visual_search_fixture(source_name)
+                direction=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+                self.assertTrue(direction["available"],direction)
+                self.assertEqual(direction["direction_source"],source_name)
+                self.assertEqual(direction["search_target_identity"],{"track_id":1,"tracking_epoch":"epoch-a"})
+                self.assertEqual(direction["vendor_head_aim"]["feedback"],search["feedback"])
+                self.assertEqual(direction["vendor_head_aim"]["commanded_by_repository"],
+                                 source_name=="vendor_concurrent_visual")
+                self.assertEqual(direction["vendor_head_aim"]["action"],
+                                 None if source_name=="current_view_visual" else "AudioLocationHeadControl")
+                result=provider.prelock_call(utterance(),vendor_head_search=search)
+                self.assertEqual(result["status"],"locked",result)
+                self.assertTrue(result["native_target_lock_verified"],result)
+                self.assertTrue(result["motion_ready"],result)
+                self.assertFalse(result["movement_started"])
+
+    def test_visual_direction_uses_person_pixel_offset_and_head_yaw(self):
+        provider,_,_,search=self.visual_search_fixture("current_view_visual")
+        search["visual_evidence"]["head_yaw_deg"]=20.
+        search["head_after"]["yaw"]=20.
+        receipt=search["visual_evidence"]["received_monotonic"]
+        for row in provider.history:
+            if row["vision"]["result"]["received_monotonic"]==receipt:
+                row["vision"]["result"]["tracks"][0]["bbox_normalized"].update(x1=.3,x2=.4)
+        result=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+        self.assertTrue(result["available"],result)
+        # Person left of optical centre adds positive bearing to head yaw.
+        self.assertGreater(result["azimuth_deg"],30.)
+        self.assertLess(result["azimuth_deg"],40.)
+
+    def test_new_visual_evidence_rejects_missing_stale_mismatched_or_changed_pose(self):
+        for source_name in ("current_view_visual","vendor_concurrent_visual"):
+            for field,value in (("source_frame_sequence",999),("received_monotonic",9.79),
+                    ("received_monotonic",9.7),("tracking_epoch","other"),("track_id",99),
+                    ("head_yaw_deg",2.),("head_pitch_deg",2.),("head_settled_mono",9.9),
+                    ("source_capture_mono",9.5)):
+                with self.subTest(source=source_name,field=field,value=value):
+                    provider,_,_,search=self.visual_search_fixture(source_name)
+                    search["visual_evidence"][field]=value
+                    result=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+                    self.assertFalse(result["available"],result)
+            for field,value in (("completed",False),("stop_confirmed",False),("person_observed",False),
+                    ("started_mono",9.9),("completed_mono",11.),("head_after",{"yaw":0.})):
+                with self.subTest(source=source_name,field=field,value=value):
+                    provider,_,_,search=self.visual_search_fixture(source_name)
+                    search[field]=value
+                    self.assertFalse(provider.resolve_sound_direction(utterance(),vendor_head_search=search)["available"])
+
+    def test_new_visual_evidence_requires_matching_confirmed_history_and_valid_capture(self):
+        for mutation in ("missing_history","stale_history","different_track_epoch","unconfirmed",
+                         "capture_mismatch","old_receipt"):
+            with self.subTest(mutation=mutation):
+                provider,_,clock,search=self.visual_search_fixture("current_view_visual")
+                receipt=search["visual_evidence"]["received_monotonic"]
+                if mutation=="old_receipt":
+                    clock.value=10.7
+                    search["completed_mono"]=10.7
+                for row in provider.history:
+                    vision=row["vision"];frame=vision["result"]
+                    if frame["received_monotonic"]!=receipt:
+                        continue
+                    if mutation=="missing_history": frame["source_frame_sequence"]=-1
+                    if mutation=="stale_history": vision["stale"]=True
+                    if mutation=="different_track_epoch": frame["tracks"][0]["tracking_epoch"]="other"
+                    if mutation=="unconfirmed": frame["tracks"][0]["track_state"]="tentative"
+                    if mutation=="capture_mismatch": frame["source_capture_mono"]=9.79
+                self.assertFalse(provider.resolve_sound_direction(utterance(),vendor_head_search=search)["available"])
+
+    def test_visual_fastpath_cannot_replace_captured_call_or_be_injected_in_utterance(self):
+        provider,_,_,search=self.visual_search_fixture("current_view_visual")
+        absent=provider.prelock_call({},vendor_head_search=search)
+        self.assertEqual(absent["reason"],"captured_utterance_required")
+        injected={**utterance(),"vendor_head_search":search,"visual_evidence":search["visual_evidence"]}
+        result=provider.prelock_call(injected)
+        self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
+        self.assertFalse(result["motion_ready"])
+
+    def test_visual_fastpath_identity_remains_bound_with_sufficient_sound(self):
+        for sound_valid in (False,True):
+            for source_name in ("current_view_visual","vendor_concurrent_visual"):
+                with self.subTest(sound_valid=sound_valid,source=source_name):
+                    provider,source,_,search=self.visual_search_fixture(source_name,sound_valid=sound_valid)
+                    direction=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+                    self.assertTrue(direction["available"],direction)
+                    self.assertEqual(direction["search_target_identity"]["track_id"],1)
+                    self.assertEqual(direction["association_anchor_mono"],9.81)
+                    if sound_valid:
+                        self.assertEqual(direction["direction_source"],"bound_utterance_sound")
+                        self.assertGreaterEqual(direction["sound_measurements"],2)
+                    source.set_frame(10.1,sound_valid=sound_valid,track_id=2)
+                    provider.poll_once()
+                    result=provider.prelock_call(utterance(),vendor_head_search=search)
+                    self.assertEqual(result["reason"],"head_search_target_changed")
+                    self.assertFalse(result["motion_ready"])
+
+    def test_sufficient_sound_does_not_mask_invalid_or_conflicting_visual_fastpath(self):
+        provider,_,_,search=self.visual_search_fixture("current_view_visual",sound_valid=True,sound_angle=45.)
+        conflict=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+        self.assertEqual(conflict["reason"],"head_search_sound_direction_mismatch")
+        self.assertFalse(conflict["available"])
+        provider,_,_,search=self.visual_search_fixture("current_view_visual",sound_valid=True)
+        search["visual_evidence"]["track_id"]=99
+        invalid=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
+        self.assertEqual(invalid["reason"],"head_search_visual_evidence_invalid")
+        self.assertFalse(invalid["available"])
+
+    def test_visual_fastpath_rejects_same_track_id_after_tracker_restart(self):
+        for sound_valid in (False,True):
+            for source_name in ("current_view_visual","vendor_concurrent_visual"):
+                with self.subTest(sound_valid=sound_valid,source=source_name):
+                    provider,source,_,search=self.visual_search_fixture(source_name,sound_valid=sound_valid)
+                    source.set_frame(10.1,sound_valid=sound_valid,track_id=1,epoch="epoch-b")
+                    provider.poll_once()
+                    result=provider.prelock_call(utterance(),vendor_head_search=search)
+                    self.assertEqual(result["reason"],"head_search_target_changed")
+                    self.assertFalse(result["motion_ready"])
+
     def test_small_pitch_allowance_is_explicit_and_development_only(self):
         profile = make_profile()
         profile["transforms"]["head_reference"]["pitch_tolerance_deg"] = .5

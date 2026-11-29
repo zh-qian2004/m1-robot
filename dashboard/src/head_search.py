@@ -244,3 +244,52 @@ class BoundedHeadSweep:
                     raise
                 except Exception as exc:
                     result["restoration"]["error"] = str(exc)
+
+
+class CurrentViewObserver(BoundedHeadSweep):
+    """Nonblocking visual probe: no head command, no artificial vendor feedback.
+
+    Callers can poll while waiting for quiet playback or a vendor Action. A
+    candidate needs post-start fresh pose samples, a stable calibrated head,
+    and a newer unique-person frame. It is not a caller or movement lock.
+    """
+    def __init__(self, observe, vision, clock, *, after_mono, feedback_pitch,
+                 feedback_pitch_tolerance_deg=.5):
+        self.frame_epoch = None
+        def view():
+            payload = vision()
+            frame = (payload or {}).get("result") or {}
+            self.frame_epoch = frame.get("tracking_epoch")
+            return payload
+        super().__init__(None, observe, view, lambda:None, clock, lambda _:None,
+                         feedback_pitch=feedback_pitch,
+                         feedback_pitch_tolerance_deg=feedback_pitch_tolerance_deg)
+        self.after_mono = after_mono
+        self.stable_since = None
+        self.reference = None
+        self.settled = None
+        frame = (view() or {}).get("result") or {}
+        self.prior_frame = frame.get("source_frame_sequence")
+
+    def poll(self):
+        pose, now = self.observe(), self.clock()
+        age = (pose.get("ages") or {}).get("head")
+        actual = (pose.get("head_yaw"), pose.get("head_pitch"))
+        good = (self.feedback_pitch is not None and finite(age) and 0 <= age <= .5
+                and now-age > self.after_mono and all(finite(x) for x in actual)
+                and -45 <= actual[0] <= 45 and self._pitch_matches(actual[1]))
+        if not good:
+            self.stable_since = self.reference = self.settled = None
+            return None
+        if self.reference is None or max(abs(a-b) for a,b in zip(actual,self.reference)) > 1:
+            self.stable_since, self.reference, self.settled = now, actual, None
+        if self.settled is None:
+            if now-self.stable_since < self.settle_seconds:
+                return None
+            self.settled = {"head_yaw_deg":actual[0], "head_pitch_deg":actual[1],
+                            "head_settled_mono":now}
+        person, _ = self._visual_observation(self.settled, self.prior_frame, now)
+        if (not person or not person.get("tracking_epoch") or person["tracking_epoch"] != self.frame_epoch
+                or not self._pose_matches(self.settled)):
+            return None
+        return person
