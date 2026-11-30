@@ -81,6 +81,7 @@ class SoundLocalizationClientTest(unittest.TestCase):
         self.assertEqual(value["recent_observation"]["age_ms"], 800)
         self.assertFalse(value["recent_observation"]["is_current"])
         self.assertEqual(self.payload["recent_observation"]["age_ms"], 500)
+        self.assertEqual(self.client.gaze_snapshot()["recent_observation"]["age_ms"], 800)
 
     def test_recent_observation_expires_and_is_cleared_when_worker_goes_offline(self):
         self.payload.update(online=True, valid=False, capture={"online": True},

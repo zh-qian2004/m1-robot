@@ -33,6 +33,10 @@ class HeadCommandTest(unittest.TestCase):
         self.assertEqual([r["event"] for r in self.audit.records],
                          ["head_command_request", "head_command_submitted"])
 
+    def test_actor_is_recorded_for_shared_head_transport(self):
+        self.command.move(5, 0, actor="sound_gaze")
+        self.assertEqual(self.audit.records[0]["actor"], "sound_gaze")
+
     def test_startup_only_prepares_discovery_and_initializes_once(self):
         backend = mock.Mock()
         backend.ready.return_value = True

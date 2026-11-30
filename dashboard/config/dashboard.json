@@ -190,6 +190,16 @@
       "vendor_kw_detect": {"priority": 10, "ttl_seconds": 2.0}
     }
   },
+  "sound_gaze": {
+    "enabled": true,
+    "poll_interval_seconds": 0.2,
+    "max_observation_age_ms": 700,
+    "confirm_tolerance_deg": 15,
+    "deadband_deg": 10,
+    "max_step_deg": 12,
+    "min_command_interval_seconds": 0.5,
+    "pitch_command_deg": 25
+  },
   "sensors": {
     "lidar": {"label": "2D LiDAR", "topic_key": "lidar", "presence_topic": "/HardwareLidar_topic"},
     "itof": {"label": "iTOF 深度相机", "topic_key": "itof", "presence_topic": "/HardwareItof/depth_image"},

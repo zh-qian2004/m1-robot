@@ -95,6 +95,46 @@ class SoundLocalizationClient:
     def _finite(value):
         return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
 
+    def _recent_snapshot(self, result, elapsed_ms):
+        recent = copy.deepcopy(result.get("recent_observation"))
+        if not isinstance(recent, dict):
+            return {"available": False, "reason": "no_measurement", "azimuth_deg": None,
+                    "age_ms": None, "is_current": False}
+        recent["is_current"] = False
+        recent_age = recent.get("age_ms")
+        limit = recent.get("max_age_ms", 3000)
+        if not self._finite(limit) or limit <= 0:
+            limit = 3000
+        recent["max_age_ms"] = limit
+        if self._finite(recent_age) and recent_age >= 0:
+            recent["age_ms"] = round(recent_age + elapsed_ms, 1)
+        offline = result.get("online") is False or (result.get("capture") or {}).get("online") is False
+        if elapsed_ms > max(1500, self.stale_after_ms * 2):
+            offline = True
+        recent_reason = "localization_unavailable" if offline else None
+        if not recent_reason and recent.get("available") is True:
+            if not self._finite(recent_age) or recent_age < 0 or not self._finite(recent.get("azimuth_deg")):
+                recent_reason = "invalid_recent_payload"
+            elif recent["age_ms"] > limit:
+                recent_reason = "stale"
+            elif any(key in result and key in recent and result[key] != recent[key]
+                     for key in ("noise_profile_id", "processing_version")):
+                recent_reason = "version_mismatch"
+        if recent_reason or recent.get("available") is not True:
+            recent.update(available=False, observation_state="unavailable", label=None,
+                          azimuth_deg=None, elevation_deg=None)
+            if recent_reason:
+                recent["reason"] = recent_reason
+        return recent
+
+    def gaze_snapshot(self):
+        """Return only the small recent-bearing view needed by sound gaze."""
+        with self.lock:
+            result = {key: copy.deepcopy(self.cache.get(key)) for key in (
+                "online", "capture", "noise_profile_id", "processing_version", "recent_observation")}
+            elapsed_ms = max(0, self.clock() - self.cache_at) * 1000
+        return {"recent_observation": self._recent_snapshot(result, elapsed_ms)}
+
     def snapshot(self):
         with self.lock:
             result = copy.deepcopy(self.cache)
@@ -122,31 +162,8 @@ class SoundLocalizationClient:
             result.update(valid=False, reason=reason)
         if result.get("valid") is not True:
             result.update(valid=False, azimuth_deg=None, elevation_deg=None)
-        recent = result.get("recent_observation")
-        if isinstance(recent, dict):
-            recent["is_current"] = False
-            recent_age = recent.get("age_ms")
-            limit = recent.get("max_age_ms", 3000)
-            if not self._finite(limit) or limit <= 0:
-                limit = 3000
-            recent["max_age_ms"] = limit
-            if self._finite(recent_age) and recent_age >= 0:
-                recent["age_ms"] = round(recent_age + elapsed_ms, 1)
-            offline = result.get("online") is False or (result.get("capture") or {}).get("online") is False
-            recent_reason = "localization_unavailable" if offline else None
-            if not recent_reason and recent.get("available") is True:
-                if not self._finite(recent_age) or recent_age < 0 or not self._finite(recent.get("azimuth_deg")):
-                    recent_reason = "invalid_recent_payload"
-                elif recent["age_ms"] > limit:
-                    recent_reason = "stale"
-                elif any(key in result and key in recent and result[key] != recent[key]
-                         for key in ("noise_profile_id", "processing_version")):
-                    recent_reason = "version_mismatch"
-            if recent_reason or recent.get("available") is not True:
-                recent.update(available=False, observation_state="unavailable", label=None,
-                              azimuth_deg=None, elevation_deg=None)
-                if recent_reason:
-                    recent["reason"] = recent_reason
+        if isinstance(result.get("recent_observation"), dict):
+            result["recent_observation"] = self._recent_snapshot(result, elapsed_ms)
         return result
 
     def calibration(self):

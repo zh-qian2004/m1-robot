@@ -30,6 +30,7 @@ from motion_control import MotionControlError, MotionController
 from ros_collector import ROSCollector
 from speaker_volume import SpeakerVolume, VolumeError
 from sound_localization_client import SoundLocalizationClient
+from sound_gaze import SoundGazeController
 from state import StateStore
 from system_monitor import SystemMonitor
 from tts_player import AudioServiceClient, TTSRequestError
@@ -105,6 +106,18 @@ APPROACH_PERCEPTION = ApproachPerception(
 APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
 BASE_CONTROL_LOCK = threading.RLock()
 HEAD_COMMAND = HeadCommand(AUDIT, submission_lock=BASE_GATE_LOCK)
+
+
+def _sound_gaze_control_status():
+    return {"approach_active": APPROACH.snapshot().get("active", False),
+            "head_owner": HEAD_TRACKING.transport.snapshot()}
+
+
+SOUND_GAZE = SoundGazeController(
+    SOUND_LOCALIZATION.gaze_snapshot, _head_tracking_observation,
+    lambda **kwargs: HEAD_COMMAND.move(**kwargs), HEAD_TRACKING.playback_reader,
+    _sound_gaze_control_status, CONFIG.get("sound_gaze", {}),
+)
 BASE_CONTROL_EPOCH = 0
 BASE_STOP_INFLIGHT = 0
 STATE_BROADCAST_CONDITION = asyncio.Condition()
@@ -133,6 +146,7 @@ def _search_cancelled(epoch):
 
 def _search_head(epoch):
     _check_base_gate(epoch)
+    SOUND_GAZE.yield_head(16)
     return HEAD_TRACKING.search_once(timeout=15, vendor_timeout=6,
         cancelled=lambda: _search_cancelled(epoch))
 
@@ -226,6 +240,7 @@ async def lifespan(_):
     await asyncio.to_thread(HEAD_COMMAND.start)
     HEAD_TRACKING.start()
     SOUND_LOCALIZATION.start()
+    SOUND_GAZE.start()
     await asyncio.to_thread(APPROACH_ROS.start)
     APPROACH_SESSION.start()
     APPROACH_PERCEPTION.start()
@@ -241,6 +256,7 @@ async def lifespan(_):
         await asyncio.to_thread(APPROACH_SESSION.close)
         APPROACH_PERCEPTION.close()
         await asyncio.to_thread(APPROACH_ROS.close)
+        await asyncio.to_thread(SOUND_GAZE.close)
         SOUND_LOCALIZATION.stop()
         await asyncio.to_thread(HEAD_TRACKING.close)
         await asyncio.to_thread(HEAD_COMMAND.close)
@@ -266,6 +282,7 @@ def _state_payload(include_history=False):
     snapshot["tts"] = TTS.cached_status()
     snapshot["head_tracking"] = HEAD_TRACKING.snapshot()
     snapshot["sound_localization"] = SOUND_LOCALIZATION.snapshot()
+    snapshot["sound_gaze"] = SOUND_GAZE.snapshot()
     snapshot["person_approach"] = APPROACH.snapshot()
     _apply_audio_proxy(snapshot)
     return snapshot
@@ -763,6 +780,7 @@ def _start_approach(payload, actor, control_epoch=None, vendor_head_search=None)
                 and business.get("is_on_charger") in (0, False)
                 and business.get("is_charging") in (0, False)):
             HEAD_TRACKING.yield_head(30)
+            SOUND_GAZE.yield_head(30)
         _check_base_gate(control_epoch)
         return APPROACH.start(
             payload.utterance, payload.stop_distance_m, payload.client_request_id,
@@ -828,6 +846,7 @@ def _manual_motion(payload, actor, control_epoch=None):
         definition = MOTION.commands.get(payload.command_id, {})
         if definition.get("physical_effect", {}).get("head"):
             HEAD_TRACKING.yield_head(float(definition.get("timeout_seconds", 10)) + 1)
+            SOUND_GAZE.yield_head(float(definition.get("timeout_seconds", 10)) + 1)
         _check_base_gate(control_epoch)
         return MOTION.command(payload.command_id, payload.client_request_id, payload.reason, actor,
                               payload.duration_ms / 1000.0 if payload.duration_ms is not None else None)
@@ -872,6 +891,11 @@ async def sound_localization_geometry_commit(payload: dict):
 @app.get("/api/audio/head-tracking")
 async def head_tracking_status():
     return HEAD_TRACKING.snapshot()
+
+
+@app.get("/api/audio/sound-gaze")
+async def sound_gaze_status():
+    return SOUND_GAZE.snapshot()
 
 
 @app.post("/api/audio/head-tracking")

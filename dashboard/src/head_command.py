@@ -77,10 +77,10 @@ class HeadCommand:
                 raise HeadCommandError("head_command_closed", "Head command transport is closed")
             self._initialize()
 
-    def move(self, yaw, pitch, timeout=2., cancelled=None):
+    def move(self, yaw, pitch, timeout=2., cancelled=None, actor="caller_head_search"):
         cancelled = cancelled or (lambda: False)
         request_id = uuid.uuid4().hex
-        record = {"request_id": request_id, "actor": "caller_head_search", "topic": TOPIC,
+        record = {"request_id": request_id, "actor": str(actor), "topic": TOPIC,
                   "target_yaw_deg": yaw, "target_pitch_deg": pitch,
                   "completion_confirmed": False, "physical_completion_confirmed": False}
         acquired = False
