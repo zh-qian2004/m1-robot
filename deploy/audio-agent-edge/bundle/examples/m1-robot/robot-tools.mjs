@@ -3,7 +3,7 @@ import { M1_EMOTIONS } from './expression-bridge.mjs'
 import { ApproachToolContext, approachRequestId, resolveApproachUtterance } from './approach-context.mjs'
 import { ApproachLifecycle } from './approach-lifecycle.mjs'
 
-const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。先用一句极短口语确认（如“好，我现在执行”），并在同一响应中立即调用工具，不要等工具结果才开始说话。'
+const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
 
 const MOVE_IDS = Object.freeze({
   forward: 'move_forward',

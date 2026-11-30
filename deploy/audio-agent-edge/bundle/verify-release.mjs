@@ -37,6 +37,13 @@ if (!approachIntent.includes('approachCallerForTurn')
   || !approachIntent.includes('isExplicitApproachIntent')) {
   throw new Error('Deterministic caller-approach intent fallback is not present in the release')
 }
+const actionSpeechConstraint = '立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
+const robotTools = await readReleaseFile('examples/m1-robot/robot-tools.mjs')
+const assistantProfile = await readReleaseFile('examples/m1-robot/profile/ASSISTANT.md')
+if (!robotTools.includes(actionSpeechConstraint) || !assistantProfile.includes(actionSpeechConstraint)
+  || robotTools.includes('好，我现在执行') || assistantProfile.includes('好，我先找一下你')) {
+  throw new Error('M1 actions must use the non-scripted speech constraint')
+}
 const wakeWord = await readReleaseFile('examples/m1-robot/wake-word.mjs')
 if (!wakeWord.includes('retained_command_audio_ms: this.ringBytes / 32')
   || !wakeWord.includes("source === 'local_asr' && Number.isFinite(replayMs)")) {
