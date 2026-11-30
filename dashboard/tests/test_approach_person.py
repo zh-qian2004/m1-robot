@@ -118,6 +118,7 @@ class Perception:
         self.track_id, self.epoch, self.age, self.frozen = 7, "vision-epoch-a", 0, False
         self.reason, self.context_id = "target_lost", "association-a"
         self.probe_start = False
+        self.reassociated = False
         self.calls, self.acquire_hook = [], None
 
     def result(self):
@@ -128,6 +129,7 @@ class Perception:
                     if self.probe_start and not self.native_lock
                     else {"unique_target": True, "native_angle_match": True}),
                 "fullplan_probe_start": self.probe_start,
+                "reassociated": self.reassociated,
                 "target": {"track_id": self.track_id, "epoch": self.epoch, "age_ms": self.age,
                            "distance_m": self.distance, "range_verified": True, "sequence": self.sequence},
                 "lock_context": {"association_evidence_id": self.context_id, "track_id": self.track_id,
@@ -229,6 +231,51 @@ class ApproachControllerTest(unittest.TestCase):
         expired=self.step(2.)
         self.assertEqual(expired["state"],"stopping",expired)
         self.assertEqual(expired["reason"],"native_target_unavailable")
+
+    def test_development_probe_can_remain_runtime_lock_after_vendor_grace(self):
+        self.perception = DevelopmentPerception(self.clock)
+        self.perception.native_lock = False
+        self.perception.probe_start = True
+        self.controller = ApproachController(
+            self.perception, self.session, self.ros, self.motion,
+            config={"development_motion": {
+                "enabled": True,
+                "allow_fullplan_target_acquisition_probe": True,
+                "allow_visual_lidar_runtime_lock": True,
+                "target_acquisition_grace_seconds": .5,
+            }}, clock=self.clock, auto_run=False)
+
+        self.start()
+        self.controller.tick()
+        self.assertEqual(self.controller.snapshot()["state"], "approaching")
+        result = self.step(.75)
+
+        self.assertEqual(result["state"], "approaching", result)
+        self.assertTrue(result["started"])
+        self.assertEqual(self.session.calls, [("start", 2)])
+
+    def test_development_unique_track_reassociation_renews_same_lock(self):
+        self.perception = DevelopmentPerception(self.clock)
+        self.controller = ApproachController(
+            self.perception, self.session, self.ros, self.motion,
+            config={"development_motion": {
+                "enabled": True,
+                "allow_unique_track_reassociation": True,
+            }}, clock=self.clock, auto_run=False)
+
+        self.start()
+        self.controller.tick()
+        self.perception.track_id = 8
+        self.perception.reassociated = True
+        result = self.step()
+
+        self.assertEqual(result["state"], "approaching", result)
+        self.assertEqual(result["target"]["track_id"], 8)
+        events = [item for item in result["events"]
+                  if item["event"] == "unique_target_reassociated"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["previous_track_id"], 7)
+        self.assertEqual(events[0]["track_id"], 8)
 
     def test_default_stop_distance_comes_from_controller_config_and_override_is_explicit(self):
         self.controller.config["stop_distance_m"] = 1.6
@@ -674,6 +721,35 @@ class ApproachControllerTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["state"], "approaching")
         self.assertEqual(self.step(2.1)["reason"], "odometry_unavailable")
+
+    def test_development_can_use_bounded_fullplan_time_when_odom_is_missing(self):
+        self.ros.sensors.pop("odometry")
+        self.perception = DevelopmentPerception(self.clock)
+        self.controller = ApproachController(
+            self.perception, self.session, self.ros, self.motion,
+            config={
+                "development_motion": {
+                    "enabled": True,
+                    "allow_time_bound_without_odom": True,
+                },
+                "verified_max_speed_m_s": .3,
+                "motion_profile_evidence": {
+                    "verified": False,
+                    "source": "vendor/planner_params.yaml",
+                    "profile": "native-wheel-FullPlan",
+                },
+            }, clock=self.clock, auto_run=False)
+
+        self.start()
+        self.controller.tick()
+        result = self.step(2.1)
+
+        self.assertEqual(result["state"], "approaching", result)
+        self.assertAlmostEqual(result["travel_upper_bound_m"], .63)
+        self.assertEqual(result["distance_travelled_scope"],
+                         "vendor configured speed multiplied by elapsed FullPlan time")
+        self.assertEqual(sum(item["event"] == "odometry_time_bound_fallback"
+                             for item in result["events"]), 1)
 
     def test_odom_loss_after_readiness_has_no_new_cold_start_grace(self):
         self.running()

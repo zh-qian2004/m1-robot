@@ -1249,7 +1249,10 @@ class ApproachPerception:
             if identity:
                 people = _people(record.get("vision", {}))
                 frame = _frame(record.get("vision", {}))
-                if (len(people) != 1 or people[0].get("track_id") != identity["track_id"]
+                matches = [person for person in people
+                           if person.get("track_id") == identity["track_id"]
+                           and person.get("tracking_epoch") == identity["tracking_epoch"]]
+                if (len(matches) != 1
                         or frame.get("tracking_epoch") != identity["tracking_epoch"]):
                     failures.append("head_search_target_changed")
                     continue
@@ -1314,18 +1317,24 @@ class ApproachPerception:
         people = _people(vision)
         if vision.get("available") is not True or vision.get("stale") is True:
             return fail("fast_vendor_polar_visual_stale")
-        if len(people) != 1:
-            return fail("native_target_visual_selection_ambiguous")
-        person = people[0]
         epoch = frame.get("tracking_epoch")
+        expected_identity = identity or lock_context or {}
+        if expected_identity.get("track_id") is not None:
+            matches = [candidate for candidate in people
+                       if candidate.get("track_id") == expected_identity["track_id"]
+                       and candidate.get("tracking_epoch") ==
+                           expected_identity.get("tracking_epoch", expected_identity.get("epoch"))]
+            if len(matches) != 1:
+                return fail("head_search_target_changed" if lock_context is None
+                            else "locked_target_lost")
+            person = matches[0]
+        else:
+            if len(people) != 1:
+                return fail("native_target_visual_selection_ambiguous")
+            person = people[0]
         track_id = person.get("track_id")
         if track_id is None or not epoch or person.get("tracking_epoch") != epoch:
             return fail("fast_vendor_polar_visual_identity_unavailable")
-        expected_identity = identity or lock_context or {}
-        if (expected_identity.get("track_id") is not None
-                and (track_id != expected_identity.get("track_id")
-                     or epoch != expected_identity.get("tracking_epoch", expected_identity.get("epoch")))):
-            return fail("head_search_target_changed" if lock_context is None else "locked_target_lost")
         received = frame.get("received_monotonic")
         age_limit = (self.config.get("development_perception") or {}).get(
             "max_observation_age_seconds", 1.)
@@ -1445,9 +1454,10 @@ class ApproachPerception:
                              lock_context=None, now=None):
         """Create a bounded FullPlan-start lock from unique vision + current LiDAR.
 
-        The lock does not claim that the vendor selected the target. It only
-        permits a short Action-start probe so FullPlan can initialize its own
-        target stack; runtime must replace it with a fresh vendor polar lock.
+        The lock does not claim that the vendor selected the target. It permits
+        FullPlan to initialize its own target stack and, in the explicitly
+        bounded single-person development mode, can remain the runtime range
+        lock while current vision and LiDAR observations keep renewing it.
         """
         motion = self.config.get("development_motion") or {}
         if (motion.get("enabled") is not True
@@ -1459,18 +1469,36 @@ class ApproachPerception:
         people = _people(vision)
         if vision.get("available") is not True or vision.get("stale") is True:
             return self._unavailable("vision_stale")
-        if len(people) != 1:
-            return self._unavailable("native_target_visual_selection_ambiguous")
-        person = people[0]
-        epoch, track_id = frame.get("tracking_epoch"), person.get("track_id")
+        epoch = frame.get("tracking_epoch")
+        expected = identity or lock_context or {}
+        reassociated = False
+        if expected.get("track_id") is not None:
+            expected_epoch = expected.get("tracking_epoch", expected.get("epoch"))
+            matches = [candidate for candidate in people
+                       if candidate.get("track_id") == expected["track_id"]
+                       and candidate.get("tracking_epoch") == expected_epoch]
+            if len(matches) == 1 and epoch == expected_epoch:
+                person = matches[0]
+            else:
+                replacements = [candidate for candidate in people
+                                if candidate.get("tracking_epoch") == epoch
+                                and candidate.get("track_state") == "confirmed"
+                                and candidate.get("missed_frames") == 0]
+                allow_reassociation = (lock_context is not None
+                    and motion.get("allow_unique_track_reassociation") is True
+                    and epoch == expected_epoch and len(replacements) == 1)
+                if not allow_reassociation:
+                    return self._unavailable(
+                        "head_search_target_changed" if lock_context is None else "locked_target_lost")
+                person = replacements[0]
+                reassociated = True
+        else:
+            if len(people) != 1:
+                return self._unavailable("native_target_visual_selection_ambiguous")
+            person = people[0]
+        track_id = person.get("track_id")
         if track_id is None or not epoch or person.get("tracking_epoch") != epoch:
             return self._unavailable("target_identity_unavailable")
-        expected = identity or lock_context or {}
-        if (expected.get("track_id") is not None
-                and (track_id != expected.get("track_id")
-                     or epoch != expected.get("tracking_epoch", expected.get("epoch")))):
-            return self._unavailable(
-                "head_search_target_changed" if lock_context is None else "locked_target_lost")
         age_limit = (self.config.get("development_perception") or {}).get(
             "max_observation_age_seconds", 1.)
         target_max_age_ms = self.config.get("target_max_age_ms", 700)
@@ -1513,6 +1541,11 @@ class ApproachPerception:
         try:
             interval = _bearing_interval(person, frame, camera, yaw_offset)
             visual_bearing = _bearing_center(person, frame, camera, yaw_offset)
+            relaxed = motion.get("allow_relaxed_visual_lidar_probe") is True
+            margin = float(motion.get("probe_bearing_margin_deg", 0.))
+            if not 0 <= margin <= 20:
+                raise FusionUnavailable("invalid_fullplan_probe_bearing_margin")
+            probe_interval = [max(-90., interval[0]-margin), min(90., interval[1]+margin)]
             policy = (self.profile.get("fusion_config") or {}).get(
                 "range_association_profile") or self.profile.get("range_association_profile") or {}
             if (policy.get("verified") is not True
@@ -1520,7 +1553,8 @@ class ApproachPerception:
                     or policy.get("transform_calibration_id") != transforms.get("calibration_id")):
                 raise FusionUnavailable("range_association_unverified")
             candidate = self.fusion._range_bearing(
-                scan, interval, transforms, transforms.get("T_base_from_lidar"), policy)
+                scan, probe_interval, transforms, transforms.get("T_base_from_lidar"), policy,
+                allow_unbounded_surface=relaxed, reference_bearing=visual_bearing)
         except (FusionUnavailable, TypeError, KeyError, ValueError, OverflowError) as error:
             return self._unavailable(str(error))
         direction_angle = None if direction is None else direction.get("azimuth_deg")
@@ -1574,8 +1608,13 @@ class ApproachPerception:
             "probe_start": True, "identity_verified": False,
             "scope": "fullplan_internal_target_acquisition_probe",
             "visual_bearing_deg": visual_bearing,
+            "visual_bearing_interval_deg": interval,
+            "probe_bearing_interval_deg": probe_interval,
             "local_lidar_bearing_deg": candidate_bearing,
             "local_lidar_distance_m": candidate["distance_m"],
+            "local_lidar_selection": candidate.get("selection", "isolated_foreground"),
+            "local_lidar_candidate_count": candidate.get("candidate_count", 1),
+            "local_lidar_boundaries": copy.deepcopy(candidate.get("boundaries") or []),
             "track_id": track_id, "tracking_epoch": epoch,
         }
         return {
@@ -1585,7 +1624,7 @@ class ApproachPerception:
             "identity_verified": False, "target_lock_verified": True,
             "native_target_lock_verified": False,
             "native_target_evidence": native_evidence,
-            "fullplan_probe_start": True,
+            "fullplan_probe_start": True, "reassociated": reassociated,
         }
 
     def _stable_prelock_identity_transition(self, direction, records, anchor_mono):
@@ -1749,7 +1788,12 @@ class ApproachPerception:
         value = record.get("native") or {}
         if value.get("valid") is not True:
             return fail("native_target_unavailable")
-        if len(_people(vision)) != 1:
+        target_epoch = target.get("epoch", target.get("tracking_epoch"))
+        target_people = [person for person in _people(vision)
+                         if person.get("track_id") == target.get("track_id")
+                         and person.get("tracking_epoch") == target_epoch]
+        if ((not development and len(_people(vision)) != 1)
+                or (development and len(target_people) != 1)):
             return fail("native_target_visual_selection_ambiguous")
         raw = value.get("raw") or {}
         angle, distance = raw.get(mapping.get("angle_field", "angle")), raw.get(mapping.get("distance_field", "distance"))

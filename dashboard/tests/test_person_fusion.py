@@ -206,6 +206,20 @@ class PersonFusionTest(unittest.TestCase):
                 PersonFusion(config)._range_bearing(scan, [-20., 20.], transforms,
                     transforms["T_base_from_lidar"], policy)
 
+    def test_development_probe_can_use_visual_interval_without_isolated_surface(self):
+        config, _, scan, _, transforms, _ = fixture()
+        policy = {**config["range_association_profile"], "lidar_bearing_sign": 1}
+        scan["ranges"] = [2.] * len(scan["ranges"])
+
+        candidate = PersonFusion(config)._range_bearing(
+            scan, [-20., 20.], transforms, transforms["T_base_from_lidar"], policy,
+            allow_unbounded_surface=True, reference_bearing=0.)
+
+        self.assertAlmostEqual(candidate["distance_m"], 2., delta=.05)
+        self.assertEqual(candidate["boundaries"], ["visual_interval_only"])
+        self.assertEqual(candidate["selection"], "closest_to_unique_visual_bearing")
+        self.assertEqual(candidate["candidate_count"], 1)
+
     def test_stable_head_yaw_rotates_empirical_camera_bearing_into_base_frame(self):
         values = fixture()
         config, frame, scan, camera, transforms, sound = values

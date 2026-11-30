@@ -628,6 +628,42 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["lock_context"]["mode"],
                          "fullplan_target_acquisition_probe")
 
+        wall=copy.deepcopy(provider._records()[-1])
+        wall["sensors"]["scan"]["ranges"]=[2.]*len(wall["sensors"]["scan"]["ranges"])
+        strict_wall=provider._fullplan_probe_lock(
+            wall,direction=direction,now=clock())
+        self.assertFalse(strict_wall["available"],strict_wall)
+        self.assertEqual(strict_wall["reason"],"surface_extends_beyond_person_box")
+        provider.config["development_motion"]["allow_relaxed_visual_lidar_probe"]=True
+        relaxed_wall=provider._fullplan_probe_lock(
+            wall,direction=direction,now=clock())
+        self.assertTrue(relaxed_wall["available"],relaxed_wall)
+        self.assertEqual(
+            relaxed_wall["native_target_evidence"]["local_lidar_selection"],
+            "closest_to_unique_visual_bearing")
+
+        changed_track=copy.deepcopy(wall)
+        changed_track["vision"]["result"]["tracks"][0]["track_id"]=2
+        provider.config["development_motion"]["allow_unique_track_reassociation"]=True
+        reassociated=provider._fullplan_probe_lock(
+            changed_track,direction=direction,lock_context=direct["lock_context"],
+            now=clock())
+        self.assertTrue(reassociated["available"],reassociated)
+        self.assertTrue(reassociated["reassociated"])
+        self.assertEqual(reassociated["target"]["track_id"],2)
+        self.assertEqual(reassociated["lock_context"]["association_evidence_id"],
+                         direct["lock_context"]["association_evidence_id"])
+
+        duplicate_box=copy.deepcopy(wall)
+        extra=copy.deepcopy(duplicate_box["vision"]["result"]["tracks"][0])
+        extra["track_id"]=99
+        duplicate_box["vision"]["result"]["tracks"].append(extra)
+        bound=provider._fullplan_probe_lock(
+            duplicate_box,direction=direction,
+            identity={"track_id":1,"tracking_epoch":"epoch-a"},now=clock())
+        self.assertTrue(bound["available"],bound)
+        self.assertEqual(bound["target"]["track_id"],1)
+
         clock.value=10.8
         stale=provider._fullplan_probe_lock(
             provider._records()[-1],direction=direction,now=clock())

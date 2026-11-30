@@ -127,6 +127,7 @@ class ApproachController:
                   "travel_limit_method": None, "events": [], "errors": [], "_range": deque(maxlen=30),
                   "_lock_context": None, "_target_key": None, "_cancel_requested": False,
                   "_fullplan_probe": False, "_native_target_deadline": None,
+                  "_odom_fallback_reported": False,
                   "_session_attempted": False, "_start_inflight": False, "_stop_generation": 0,
                   "_preparation_attempted": False, "_preparation_inflight": False, "_preparation_id": None,
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
@@ -299,6 +300,7 @@ class ApproachController:
                 and business.get("in_audio_track") in (1, True))
 
     def _target(self, op, observation, acquire=False):
+        development = self._development_motion() or {}
         if not isinstance(observation, dict) or observation.get("available") is not True:
             if (not acquire and op.get("_fullplan_probe")
                     and finite(op.get("_native_target_deadline"))
@@ -318,8 +320,9 @@ class ApproachController:
                 op["_fullplan_probe"] = True
                 op["fullplan_probe_start"] = True
             elif (not acquire and op.get("_fullplan_probe")
-                  and finite(op.get("_native_target_deadline"))
-                  and self.clock() < op["_native_target_deadline"]):
+                  and ((finite(op.get("_native_target_deadline"))
+                        and self.clock() < op["_native_target_deadline"])
+                       or development.get("allow_visual_lidar_runtime_lock") is True)):
                 probe = True
             if probe:
                 pass
@@ -335,7 +338,14 @@ class ApproachController:
         key = (target.get("track_id"), epoch)
         if key[0] is None or not epoch:
             return "target_identity_unavailable"
-        if not acquire and key != op["_target_key"]:
+        reassociated = (not acquire and key != op["_target_key"]
+            and observation.get("reassociated") is True
+            and development.get("allow_unique_track_reassociation") is True
+            and op["_target_key"] is not None and key[1] == op["_target_key"][1]
+            and isinstance(op.get("_lock_context"), dict)
+            and (observation.get("lock_context") or {}).get("association_evidence_id") ==
+                op["_lock_context"].get("association_evidence_id"))
+        if not acquire and key != op["_target_key"] and not reassociated:
             return "target_identity_changed"
         if (not fresh(target.get("age_ms"), self.config.get("target_max_age_ms", 700))
                 or target.get("range_verified") is not True or not finite(target.get("distance_m"))
@@ -347,9 +357,16 @@ class ApproachController:
             op["_target_key"], op["_lock_context"] = key, copy.deepcopy(observation["lock_context"])
         else:
             renewed = observation["lock_context"]
+            identity_fields = ("association_evidence_id", "epoch", "tracking_epoch") if reassociated else (
+                "association_evidence_id", "track_id", "epoch", "tracking_epoch")
             if any(name in op["_lock_context"] and renewed.get(name) != op["_lock_context"][name]
-                   for name in ("association_evidence_id", "track_id", "epoch", "tracking_epoch")):
+                   for name in identity_fields):
                 return "target_lock_context_changed"
+            if reassociated:
+                previous = op["_target_key"]
+                op["_target_key"] = key
+                self._event(op, "unique_target_reassociated", previous_track_id=previous[0],
+                            track_id=key[0], tracking_epoch=key[1])
             op["_lock_context"] = copy.deepcopy(renewed)
         op["target"] = copy.deepcopy(target)
         op["native_target_evidence"] = copy.deepcopy(observation.get("native_target_evidence"))
@@ -617,9 +634,18 @@ class ApproachController:
             self._request_stop(op, "approach_timeout", "failed")
             return
         odom = self._odom(sensors)
-        if odom is None and (op["_odom"] is not None or elapsed > self.config.get("odom_startup_grace_seconds", 2)):
-            self._request_stop(op, "odometry_unavailable", "failed")
-            return
+        allow_time_bound = (self._development_motion() or {}).get(
+            "allow_time_bound_without_odom") is True and op.get("_speed_bound") is not None
+        if (odom is None and (op["_odom"] is not None
+                or elapsed > self.config.get("odom_startup_grace_seconds", 2))):
+            if not allow_time_bound:
+                self._request_stop(op, "odometry_unavailable", "failed")
+                return
+            with self.lock:
+                if not op.get("_odom_fallback_reported"):
+                    op["_odom_fallback_reported"] = True
+                    op["distance_travelled_scope"] = "vendor configured speed multiplied by elapsed FullPlan time"
+                    self._event(op, "odometry_time_bound_fallback")
         with self.lock:
             if odom is not None:
                 previous = op["_odom"]

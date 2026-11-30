@@ -351,7 +351,8 @@ class PersonFusion:
         return {"point": position, "distance_m": math.hypot(*position[:2]), "points": len(group),
                 "width_m": width, "spread_m": spread, "boundaries": boundaries}
 
-    def _range_bearing(self, scan, interval, transforms, base_from_lidar, policy):
+    def _range_bearing(self, scan, interval, transforms, base_from_lidar, policy,
+                       *, allow_unbounded_surface=False, reference_bearing=None):
         _require(scan.get("frame_id") == transforms.get("lidar_frame"), "lidar_transform_frame_mismatch")
         ranges = scan.get("ranges")
         _require(isinstance(ranges, (list, tuple)) and 3 <= len(ranges) <= 20000, "raw_lidar_scan_unavailable")
@@ -391,27 +392,40 @@ class PersonFusion:
                 first, last = group[0][0], group[-1][0]
                 radial = statistics.median(item[1] for item in group)
                 boundaries = []
-                for index in (first - 1, last + 1):
-                    if circular:
-                        index %= len(ranges)
-                    neighbour = points.get(index)
-                    if neighbour is None:
-                        _require(policy.get("allow_no_return_boundary") is True, "foreground_boundary_unavailable")
-                        boundaries.append("validated_no_return")
-                    else:
-                        _require(neighbour[0] - radial >= jump, "surface_extends_beyond_person_box")
-                        boundaries.append("depth_jump")
+                if allow_unbounded_surface:
+                    boundaries.append("visual_interval_only")
+                else:
+                    for index in (first - 1, last + 1):
+                        if circular:
+                            index %= len(ranges)
+                        neighbour = points.get(index)
+                        if neighbour is None:
+                            _require(policy.get("allow_no_return_boundary") is True, "foreground_boundary_unavailable")
+                            boundaries.append("validated_no_return")
+                        else:
+                            _require(neighbour[0] - radial >= jump, "surface_extends_beyond_person_box")
+                            boundaries.append("depth_jump")
                 xy = [(item[2][0], item[2][1]) for item in group]
                 width = max(math.dist(a, b) for a in xy for b in xy)
-                _require(float(policy.get("min_width_m", .05)) <= width <= float(policy.get("max_width_m", .8)), "foreground_shape_unverified")
+                if not allow_unbounded_surface:
+                    _require(float(policy.get("min_width_m", .05)) <= width <= float(policy.get("max_width_m", .8)), "foreground_shape_unverified")
                 position = [statistics.median(item[2][axis] for item in group) for axis in range(3)]
                 spread = statistics.median(abs(item[1] - radial) for item in group)
                 candidates.append({"point": position, "distance_m": math.hypot(*position[:2]), "points": len(group),
                     "width_m": width, "spread_m": spread, "boundaries": boundaries,
-                    "bearing_interval_deg": interval})
+                    "bearing_interval_deg": interval,
+                    "bearing_deg": math.degrees(math.atan2(position[1], position[0]))})
             except FusionUnavailable as error:
                 rejected.append(str(error))
         _require(candidates, rejected[0] if rejected else "insufficient_lidar_support")
+        if allow_unbounded_surface:
+            _require(_number(reference_bearing), "visual_bearing_unavailable")
+            selected = min(candidates, key=lambda item: (
+                abs((item["bearing_deg"]-reference_bearing+180)%360-180),
+                item["distance_m"]))
+            selected["candidate_count"] = len(candidates)
+            selected["selection"] = "closest_to_unique_visual_bearing"
+            return selected
         _require(len(candidates) == 1, "range_clusters_ambiguous")
         return candidates[0]
 

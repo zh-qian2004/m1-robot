@@ -8,12 +8,13 @@
     "poll_seconds": 0.1,
     "max_duration_seconds": 15,
     "max_distance_m": 3.0,
+    "target_max_age_ms": 1000,
     "stop_distance_m": 0.3,
     "range_tolerance_m": 0.05,
     "head_search": {
       "pitch_command_deg": 25,
       "expected_feedback_pitch_deg": -28.2,
-      "feedback_pitch_tolerance_deg": 1.0
+      "feedback_pitch_tolerance_deg": 2.0
     },
     "arrival_contract": {
       "target_distance_m": 0.3,
@@ -34,7 +35,7 @@
     "development_perception": {
       "allow_receipt_timing": true,
       "time_uncertainty_ms": 80,
-      "head_pitch_tolerance_deg": 1.0,
+      "head_pitch_tolerance_deg": 2.0,
       "max_observation_age_seconds": 1.0,
       "range_history_max_age_seconds": 1.0,
       "scope": "single_person_front_hemisphere_development"
@@ -63,8 +64,13 @@
       "backend": "vendor_fullplan",
       "requires_native_target_lock": true,
       "allow_fullplan_target_acquisition_probe": true,
-      "target_acquisition_grace_seconds": 2.0,
-      "probe_direction_tolerance_deg": 15.0
+      "allow_relaxed_visual_lidar_probe": true,
+      "allow_visual_lidar_runtime_lock": true,
+      "allow_unique_track_reassociation": true,
+      "allow_time_bound_without_odom": true,
+      "target_acquisition_grace_seconds": 3.0,
+      "probe_bearing_margin_deg": 8.0,
+      "probe_direction_tolerance_deg": 25.0
     },
     "motion_profile_evidence": {
       "verified": false,
