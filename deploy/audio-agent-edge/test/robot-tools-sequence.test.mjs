@@ -39,8 +39,8 @@ test('sequence tool exposes safe actions and submits them in one request', async
   const handled = await tools.handle({
     name: 'm1_execute_sequence',
     arguments: { steps: [
-      { action_id: 'move_forward', duration_ms: 700 },
-      { action_id: 'move_backward', duration_ms: 700 },
+      { action_id: 'move_forward' },
+      { action_id: 'move_backward' },
     ] },
   })
 
@@ -49,8 +49,8 @@ test('sequence tool exposes safe actions and submits them in one request', async
   assert.equal(handled.output.execution_state, 'running')
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0].steps, [
-    { action_id: 'move_forward', duration_ms: 700 },
-    { action_id: 'move_backward', duration_ms: 700 },
+    { action_id: 'move_forward', duration_ms: 3_000 },
+    { action_id: 'move_backward', duration_ms: 3_000 },
   ])
 })
 

@@ -1158,7 +1158,7 @@ async def motion_sequence(payload: MotionSequenceRequest, request: Request):
         steps.append({
             "action_id": item.action_id,
             "reason": item.reason or payload.reason or "voice agent motion sequence",
-            "duration_ms": (item.duration_ms or 1000)
+            "duration_ms": (item.duration_ms or 3000)
             if definition.get("interaction") == "hold" else None,
         })
     try:

@@ -573,7 +573,7 @@ export class M1RobotTools {
                 ...(this.sequenceActionIds.length ? { enum: this.sequenceActionIds } : {}),
               },
               duration_ms: {
-                type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: 1_000,
+                type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: this.maxMoveMs,
                 description: '仅方向移动步骤使用；动作步骤忽略。',
               },
               reason: { type: 'string', maxLength: 200 },
@@ -706,7 +706,7 @@ export class M1RobotTools {
           type: 'object',
           properties: {
             direction: { type: 'string', enum: this.moveDirections },
-            duration_ms: { type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: 1_000 },
+            duration_ms: { type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: this.maxMoveMs },
             reason: { type: 'string', maxLength: 200 },
           },
           required: ['direction'],
@@ -820,9 +820,14 @@ export class M1RobotTools {
       throw new DashboardError('invalid_sequence', 'A sequence requires two to eight actions')
     }
     const steps = args.steps.map(step => {
-      if (typeof step === 'string') return { action_id: step }
+      if (typeof step === 'string') step = { action_id: step }
       const actionId = step?.action_id || MOVE_IDS[step?.direction]
-      return { ...step, action_id: actionId }
+      const isMove = Object.values(MOVE_IDS).includes(actionId)
+      return {
+        ...step,
+        action_id: actionId,
+        ...(isMove && step?.duration_ms === undefined ? { duration_ms: this.maxMoveMs } : {}),
+      }
     })
     for (const step of steps) {
       if (!this.sequenceActionIds.includes(step?.action_id)) {
@@ -878,7 +883,7 @@ export class M1RobotTools {
       throw new DashboardError('invalid_direction', `Unsupported or unavailable direction: ${args.direction}`)
     }
     await this.#assertLocomotionAllowed(args.direction)
-    const durationMs = Math.min(this.maxMoveMs, Math.max(200, Number(args.duration_ms) || 1_000))
+    const durationMs = Math.min(this.maxMoveMs, Math.max(200, Number(args.duration_ms) || this.maxMoveMs))
     const result = await this.dashboard.command(commandId, {
       reason: args.reason || `qwen audio agent bounded move ${args.direction}`,
       durationMs,
