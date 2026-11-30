@@ -91,7 +91,7 @@ HEAD_TRACKING = HeadTrackingController(
     search_feedback_pitch_tolerance_deg=CONFIG.get("person_approach", {}).get("head_search", {}).get("feedback_pitch_tolerance_deg", .5),
     preference_path=ROOT / "data" / "head_tracking.json",
     playback_url=CONFIG.get("tts", {}).get("base_url", "http://127.0.0.1:8091").rstrip("/")
-    + "/api/audio/status",
+    + "/api/audio/playback",
 )
 
 APPROACH_CONFIG = CONFIG.get("person_approach", {})

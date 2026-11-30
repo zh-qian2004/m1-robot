@@ -60,7 +60,7 @@ def raw_frame(sequence: int = 1, amplitude: int = 8192, *, captured_at_ns=None,
     )
 
 
-def build_app(gateway: AudioGateway) -> FastAPI:
+def build_app(gateway: AudioGateway, output_service=None) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         await gateway.start()
@@ -70,7 +70,7 @@ def build_app(gateway: AudioGateway) -> FastAPI:
             await gateway.stop()
 
     app = FastAPI(lifespan=lifespan)
-    app.include_router(create_audio_router(gateway, gateway.config))
+    app.include_router(create_audio_router(gateway, gateway.config, output_service))
     return app
 
 
@@ -220,6 +220,25 @@ def test_api_audio_status_shape():
         assert payload["ring_buffer"]["capacity_ms"] == 5000
         assert payload["metrics"]["output_frames"] >= 3
         assert isinstance(payload["consumers"], list)
+
+
+def test_api_audio_playback_is_a_lightweight_arbiter_snapshot():
+    class Arbiter:
+        def snapshot(self):
+            return {"idle": True, "owner": None}
+
+    class Output:
+        arbiter = Arbiter()
+
+    gateway = AudioGateway(input_config())
+    app = build_app(gateway, Output())
+    with TestClient(app) as client:
+        response = client.get("/api/audio/playback")
+        assert response.status_code == 200
+        assert response.json() == {
+            "available": True,
+            "playback": {"idle": True, "owner": None},
+        }
 
 
 # ---- 14. GET /api/audio/level -------------------------------------

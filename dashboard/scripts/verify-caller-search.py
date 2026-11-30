@@ -48,7 +48,13 @@ def main(argv=None):
             head = request(args.base_url, "/api/audio/head-tracking")
             native = before.get("native_session") or {}
             robot = (before.get("motion") or {}).get("robot") or {}
-            report["robot_before"] = {key: robot.get(key) for key in
+            business = (before.get("sensors") or {}).get("business") or {}
+
+            def state(key):
+                value = robot.get(key)
+                return business.get(key) if value is None else value
+
+            report["robot_before"] = {key: state(key) for key in
                 ("is_on_car", "is_charging", "is_on_charger", "left_wheel_speed", "right_wheel_speed")}
             report["search_requested"] = False
             if (before.get("controller", {}).get("active") or head.get("enabled")
@@ -56,10 +62,13 @@ def main(argv=None):
                     or any((head.get("vendor") or {}).get(k) for k in
                            ("active", "pending_start", "owns_session", "full_tracking_active"))):
                 raise RuntimeError("another head or approach owner is active")
-            charging = bool(robot.get("is_charging") or robot.get("is_on_charger"))
-            if (robot.get("is_on_car") != 1 or charging and not args.allow_charging_head_only or
-                    any(robot.get(k) != 0 for k in ("left_wheel_speed", "right_wheel_speed"))):
-                raise RuntimeError("robot must be mounted, off charger and stopped")
+            charging = bool(state("is_charging") or state("is_on_charger"))
+            if (state("is_on_car") != 1 or charging and not args.allow_charging_head_only or
+                    any(state(k) != 0 for k in ("left_wheel_speed", "right_wheel_speed"))):
+                raise RuntimeError(
+                    "robot must be mounted and stopped; charging additionally requires "
+                    "--allow-charging-head-only"
+                )
             report["charging_head_only_exception"] = bool(charging and args.allow_charging_head_only)
             anchor = request(args.base_url, "/api/approach/sensors").get("server_mono")
             if not isinstance(anchor, (int, float)):

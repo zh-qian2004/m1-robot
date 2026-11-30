@@ -29,6 +29,18 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
             payload["speaker"] = output["ros"]
         return payload
 
+    @router.get("/api/audio/playback")
+    async def audio_playback():
+        """Return only the shared playback arbiter state for control loops.
+
+        ``/api/audio/status`` also serializes capture, output, ROS and echo
+        diagnostics.  On the robot that can take longer than the bounded head
+        controller's polling interval even though the arbiter itself is local.
+        """
+        if output_service is None:
+            return {"available": False, "playback": None}
+        return {"available": True, "playback": output_service.arbiter.snapshot()}
+
     @router.get("/api/audio/level")
     async def audio_level():
         return gateway.level_payload()

@@ -1161,6 +1161,44 @@ class VisualCenteringTest(unittest.TestCase):
         self.assertTrue(aim_ages)
         self.assertLessEqual(max(aim_ages), .8)
 
+    def test_slow_final_playback_ipc_cannot_expire_verified_centered_frame(self):
+        def slow_only_after_final_aim():
+            # The second aim call verifies the post-motion frame.  Model a
+            # slower IPC immediately afterward without moving the head.
+            if len(self.aim_calls) >= 2:
+                self.f.now += 1.3
+            return False
+        self.f.controller.playback_reader = slow_only_after_final_aim
+
+        result = self.f.search()
+
+        self.assertTrue(result["completed"] and result["person_observed"])
+        self.assertTrue(result["visual_centering"]["confirmed"])
+        self.assertGreaterEqual(result["elapsed_ms"], 1300)
+
+    def test_one_fresh_residual_correction_closes_the_visual_loop(self):
+        def aim(evidence):
+            # Model a calibrated visual residual after the first real pose is
+            # reached.  The second command is derived from that new frame.
+            target = -32. if self.f.moves else -25.
+            bearing = target-evidence["head_yaw_deg"]
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":target, "unclamped_yaw_deg":target,
+                    "clamped":False, "within_tolerance":abs(bearing)<=5,
+                    "tolerance_deg":5, "direction_consistency_tolerance_deg":10,
+                    "profile_id":"camera", "profile_fingerprint":"profile-a"}
+        self.f.controller.visual_aim = aim
+
+        result = self.f.search()
+
+        self.assertTrue(result["completed"] and result["person_observed"])
+        self.assertEqual([item[:2] for item in self.f.moves], [(-25.,25.),(-32.,25.)])
+        center = result["visual_centering"]
+        self.assertTrue(center["confirmed"])
+        self.assertEqual(len(center["commands"]), 2)
+        self.assertAlmostEqual(center["final_bearing_deg"], 0.)
+
     def test_native_stop_pitch_recovery_and_yaw_centering_share_one_command(self):
         self.v.concurrent()
         stop = self.f.transport.stop_tracking
