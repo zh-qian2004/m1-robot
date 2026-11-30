@@ -126,6 +126,7 @@ class ApproachController:
                   "distance_travelled_scope": "fresh odometry samples observed while approaching",
                   "travel_limit_method": None, "events": [], "errors": [], "_range": deque(maxlen=30),
                   "_lock_context": None, "_target_key": None, "_cancel_requested": False,
+                  "_fullplan_probe": False, "_native_target_deadline": None,
                   "_session_attempted": False, "_start_inflight": False, "_stop_generation": 0,
                   "_preparation_attempted": False, "_preparation_inflight": False, "_preparation_id": None,
                   "_vendor_head_search": copy.deepcopy(vendor_head_search),
@@ -299,20 +300,36 @@ class ApproachController:
 
     def _target(self, op, observation, acquire=False):
         if not isinstance(observation, dict) or observation.get("available") is not True:
+            if (not acquire and op.get("_fullplan_probe")
+                    and finite(op.get("_native_target_deadline"))
+                    and self.clock() < op["_native_target_deadline"]):
+                return None
             return (observation or {}).get("reason", "target_unavailable") if isinstance(observation, dict) else "target_unavailable"
         if observation.get("target_lock_verified") is not True:
             return "speaker_target_lock_unverified"
         if observation.get("native_target_lock_verified") is not True:
-            # Preserve the producer's concrete failure so acquisition can
-            # distinguish a short startup gap from contradictory geometry.
-            # The vendor polar producer commonly publishes invalid frames
-            # while its head/body detector is warming; collapsing that into
-            # a generic lock failure stopped the producer before it could
-            # yield a usable target.
-            native_reason = (observation.get("native_target_evidence") or {}).get("reason")
-            if isinstance(native_reason, str) and native_reason:
-                return native_reason
-            return "native_target_lock_unverified"
+            probe_requested = (observation.get("fullplan_probe_start") is True
+                               and isinstance(self._development_motion(), dict)
+                               and self._development_motion().get(
+                                   "allow_fullplan_target_acquisition_probe") is True)
+            probe = False
+            if acquire and probe_requested:
+                probe = True
+                op["_fullplan_probe"] = True
+                op["fullplan_probe_start"] = True
+            elif (not acquire and op.get("_fullplan_probe")
+                  and finite(op.get("_native_target_deadline"))
+                  and self.clock() < op["_native_target_deadline"]):
+                probe = True
+            if probe:
+                pass
+            else:
+                # Preserve the producer's concrete failure so acquisition can
+                # distinguish a short startup gap from contradictory geometry.
+                native_reason = (observation.get("native_target_evidence") or {}).get("reason")
+                if isinstance(native_reason, str) and native_reason:
+                    return native_reason
+                return "native_target_lock_unverified"
         target = observation.get("target") or {}
         epoch = target.get("epoch", target.get("tracking_epoch"))
         key = (target.get("track_id"), epoch)
@@ -476,6 +493,11 @@ class ApproachController:
                 if error:
                     op["errors"].append(str(error))
                 if accepted and op["session_id"] and not cancelled and error is None:
+                    if op.get("_fullplan_probe"):
+                        grace = float((self._development_motion() or {}).get(
+                            "target_acquisition_grace_seconds", 2.))
+                        op["_native_target_deadline"] = self.clock()+max(.5, min(3., grace))
+                        op["native_target_deadline_mono"] = op["_native_target_deadline"]
                     op["state"] = "approaching"
                     self._event(op, "native_session_started", session_id=op["session_id"])
                     return

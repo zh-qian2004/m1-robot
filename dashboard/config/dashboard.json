@@ -61,7 +61,10 @@
       "scope": "single_static_caller_front_hemisphere",
       "perception_mode": "post_vendor_head_aim_prelock",
       "backend": "vendor_fullplan",
-      "requires_native_target_lock": true
+      "requires_native_target_lock": true,
+      "allow_fullplan_target_acquisition_probe": true,
+      "target_acquisition_grace_seconds": 2.0,
+      "probe_direction_tolerance_deg": 15.0
     },
     "motion_profile_evidence": {
       "verified": false,

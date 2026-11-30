@@ -575,6 +575,59 @@ class ApproachPerceptionTest(unittest.TestCase):
             ambiguous,direction=direction,now=10.)["reason"],
             "native_target_visual_selection_ambiguous")
 
+    def test_fullplan_probe_uses_unique_visual_and_current_lidar_without_native_polar(self):
+        profile=make_profile()
+        profile["camera"]["horizontal_bearing_model"]={
+            "verified":True,"evidence_id":"synthetic-horizontal",
+            "kind":"detector_pixel_tangent_affine","source_width":640,"source_height":480,
+            "tan_slope_per_pixel":1/400,"tan_intercept":-.8,"robot_bearing_sign":-1}
+        profile["fusion_config"]["range_association_profile"].update(
+            mode="empirical_horizontal_bearing_lidar_2d",lidar_bearing_sign=1)
+        profile["native_target_mapping"]={"verified":False,"reason":"unverified"}
+        profile["transforms"]["head_yaw_compensation"]={
+            "enabled":True,"scope":"single_person_development",
+            "yaw_sign":1,"max_abs_yaw_deg":45.}
+        profile["fusion_config"]["max_post_aim_sound_age_seconds"]=10.
+        clock=Clock();source=Sources(clock)
+        provider=ApproachPerception(source,source,source,source.native_target,config={
+            "profile":profile,
+            "development_native_target":{
+                "enabled":True,"scope":"single_person_front_hemisphere_development",
+                "evidence_id":"vendor-fullplan-polar-contract:test",
+                "angle_field":"angle","angle_unit":"degrees","angle_sign":1,
+                "angle_offset_deg":0.,"distance_field":"distance","distance_unit":"m",
+                "frame":"base_link","bearing_tolerance_deg":15.,"distance_tolerance_m":.5,
+                "max_time_skew_ms":300.,"latency_bound_ms":120.,
+            },
+            "development_perception":{
+                "max_observation_age_seconds":1.,"head_pitch_tolerance_deg":1.},
+            "development_motion":{
+                "enabled":True,"allow_fullplan_target_acquisition_probe":True,
+                "probe_direction_tolerance_deg":15.},
+        },clock=clock)
+        self.populate(provider,source)
+        for record in provider.history:
+            record["native"].update(valid=False,reason="target_lost")
+            record["native"]["raw"].update(distance=-1.,has_face=False)
+            record["sensors"]["scan_history"]=[]
+            record["sensors"]["head_history"]=[]
+
+        direction=provider.resolve_sound_direction(utterance())
+        direct=provider._fullplan_probe_lock(
+            provider._records()[-1],direction=direction,now=clock())
+        result=provider.prelock_call(utterance())
+
+        self.assertTrue(direct["available"],direct)
+        self.assertEqual(direct["target"]["range_scope"],
+                         "current_visual_lidar_fullplan_probe")
+        self.assertTrue(result["available"],result)
+        self.assertTrue(result["target_lock_verified"],result)
+        self.assertFalse(result["native_target_lock_verified"],result)
+        self.assertTrue(result["fullplan_probe_start"],result)
+        self.assertTrue(result["motion_ready"],result)
+        self.assertEqual(result["lock_context"]["mode"],
+                         "fullplan_target_acquisition_probe")
+
     def test_call_event_id_is_stable_and_requires_bound_turn(self):
         first={**utterance(),"audio_instance_id":"audio-a","audio_start_sequence":100,"audio_end_sequence":130}
         self.assertEqual(call_event_id(first),call_event_id(dict(reversed(list(first.items())))))

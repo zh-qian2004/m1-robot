@@ -117,12 +117,17 @@ class Perception:
         self.available, self.native_lock, self.target_lock = True, True, True
         self.track_id, self.epoch, self.age, self.frozen = 7, "vision-epoch-a", 0, False
         self.reason, self.context_id = "target_lost", "association-a"
+        self.probe_start = False
         self.calls, self.acquire_hook = [], None
 
     def result(self):
         return {"available": self.available, "reason": self.reason, "target_lock_verified": self.target_lock,
                 "native_target_lock_verified": self.native_lock,
-                "native_target_evidence": {"unique_target": True, "native_angle_match": True},
+                "native_target_evidence": ({"verified":False,"reason":"native_target_unavailable",
+                                             "probe_start":True}
+                    if self.probe_start and not self.native_lock
+                    else {"unique_target": True, "native_angle_match": True}),
+                "fullplan_probe_start": self.probe_start,
                 "target": {"track_id": self.track_id, "epoch": self.epoch, "age_ms": self.age,
                            "distance_m": self.distance, "range_verified": True, "sequence": self.sequence},
                 "lock_context": {"association_evidence_id": self.context_id, "track_id": self.track_id,
@@ -200,6 +205,30 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertEqual(self.motion.calls, [])
         self.assertEqual(self.controller.snapshot()["state"], "idle")
         self.assertEqual(self.start(stop_distance_m=.3)["state"], "acquiring")
+
+    def test_fullplan_probe_starts_action_then_requires_native_target_within_grace(self):
+        self.perception=DevelopmentPerception(self.clock)
+        self.perception.native_lock=False
+        self.perception.probe_start=True
+        self.controller=ApproachController(self.perception,self.session,self.ros,self.motion,
+            config={"development_motion":{
+                "enabled":True,"allow_fullplan_target_acquisition_probe":True,
+                "target_acquisition_grace_seconds":2.}},
+            clock=self.clock,auto_run=False)
+
+        started=self.start()
+        self.assertEqual(started["state"],"acquiring")
+        self.controller.tick()
+        running=self.controller.snapshot()
+        self.assertEqual(running["state"],"approaching",running)
+        self.assertTrue(running["started"],running)
+        self.assertTrue(running["fullplan_probe_start"],running)
+        self.assertEqual(self.session.calls,[('start',2)])
+
+        self.assertEqual(self.step(.5)["state"],"approaching")
+        expired=self.step(2.)
+        self.assertEqual(expired["state"],"stopping",expired)
+        self.assertEqual(expired["reason"],"native_target_unavailable")
 
     def test_default_stop_distance_comes_from_controller_config_and_override_is_explicit(self):
         self.controller.config["stop_distance_m"] = 1.6

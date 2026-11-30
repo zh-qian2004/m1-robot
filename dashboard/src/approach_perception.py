@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 
-from person_fusion import PersonFusion, _bearing_center, FusionUnavailable
+from person_fusion import PersonFusion, _bearing_center, _bearing_interval, FusionUnavailable
 
 
 SCHEMA = "m1-approach-perception-profile/v1"
@@ -1211,6 +1211,20 @@ class ApproachPerception:
                 self._remember(association)
                 return result
             failures.append(association.get("reason"))
+            probe = self._fullplan_probe_lock(
+                records[-1], direction=direction, identity=identity,
+                now=evaluation_time)
+            if probe.get("available"):
+                result.update(
+                    status="locked", available=True, reason=None, association=probe,
+                    target_lock_verified=True, native_target_lock_verified=False,
+                    motion_ready=True, fullplan_probe_start=True,
+                    target=copy.deepcopy(probe["target"]), head_pose=None,
+                    lock_context=copy.deepcopy(probe["lock_context"]),
+                    native_target_evidence=copy.deepcopy(probe["native_target_evidence"]))
+                self._remember(probe)
+                return result
+            failures.append(probe.get("reason"))
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
@@ -1226,11 +1240,22 @@ class ApproachPerception:
                 record, records, sound=sound, now=evaluation_time,
                 development=True, association_mode="post_vendor_head_aim")
             if association.get("available"):
+                probe_start = (association.get("native_target_lock_verified") is not True
+                    and (association.get("native_target_evidence") or {}).get("reason") ==
+                        "native_target_unavailable"
+                    and (self.config.get("development_motion") or {}).get(
+                        "allow_fullplan_target_acquisition_probe") is True)
+                if probe_start:
+                    association["fullplan_probe_start"] = True
+                    association["lock_context"]["mode"] = "fullplan_target_acquisition_probe"
+                    association["target"]["lock_context"]["mode"] = \
+                        "fullplan_target_acquisition_probe"
                 result.update(
                     status="locked", available=True, reason=None, association=association,
                     target_lock_verified=association.get("target_lock_verified") is True,
                     native_target_lock_verified=association.get("native_target_lock_verified") is True,
-                    motion_ready=association.get("native_target_lock_verified") is True,
+                    motion_ready=(association.get("native_target_lock_verified") is True or probe_start),
+                    fullplan_probe_start=probe_start,
                     target=copy.deepcopy(association.get("target")),
                     head_pose=copy.deepcopy(association.get("head_pose_evidence")),
                     lock_context=copy.deepcopy(association.get("lock_context")),
@@ -1397,6 +1422,146 @@ class ApproachPerception:
             "target_lock_verified": True,
             "native_target_lock_verified": True,
             "native_target_evidence": evidence,
+        }
+
+    def _fullplan_probe_lock(self, record, *, direction=None, identity=None,
+                             lock_context=None, now=None):
+        """Create a bounded FullPlan-start lock from unique vision + current LiDAR.
+
+        The lock does not claim that the vendor selected the target. It only
+        permits a short Action-start probe so FullPlan can initialize its own
+        target stack; runtime must replace it with a fresh vendor polar lock.
+        """
+        motion = self.config.get("development_motion") or {}
+        if (motion.get("enabled") is not True
+                or motion.get("allow_fullplan_target_acquisition_probe") is not True):
+            return self._unavailable("fullplan_target_acquisition_probe_disabled")
+        evaluation_time = self.clock() if now is None else now
+        vision = record.get("vision") or {}
+        frame = _frame(vision)
+        people = _people(vision)
+        if vision.get("available") is not True or vision.get("stale") is True:
+            return self._unavailable("vision_stale")
+        if len(people) != 1:
+            return self._unavailable("native_target_visual_selection_ambiguous")
+        person = people[0]
+        epoch, track_id = frame.get("tracking_epoch"), person.get("track_id")
+        if track_id is None or not epoch or person.get("tracking_epoch") != epoch:
+            return self._unavailable("target_identity_unavailable")
+        expected = identity or lock_context or {}
+        if (expected.get("track_id") is not None
+                and (track_id != expected.get("track_id")
+                     or epoch != expected.get("tracking_epoch", expected.get("epoch")))):
+            return self._unavailable(
+                "head_search_target_changed" if lock_context is None else "locked_target_lost")
+        age_limit = (self.config.get("development_perception") or {}).get(
+            "max_observation_age_seconds", 1.)
+        received = frame.get("received_monotonic")
+        sensors = record.get("sensors") or {}
+        scan, head = sensors.get("scan") or {}, sensors.get("head") or {}
+        scan_received, head_received = scan.get("received_mono"), head.get("received_mono")
+        if (not _finite(age_limit) or not 0 < age_limit <= 1.
+                or not all(_finite(value) for value in (received, scan_received, head_received))
+                or any(evaluation_time-value < -.001 or evaluation_time-value > age_limit
+                       for value in (received, scan_received, head_received))):
+            return self._unavailable("fullplan_probe_observation_stale")
+        if scan.get("timestamp_valid") is not True:
+            return self._unavailable("scan_unavailable")
+
+        transforms = self.profile.get("transforms") or {}
+        camera = self.profile.get("camera") or {}
+        reference = transforms.get("head_reference") or {}
+        compensation = transforms.get("head_yaw_compensation") or {}
+        pitch_tolerance = (self.config.get("development_perception") or {}).get(
+            "head_pitch_tolerance_deg", 1.)
+        if (compensation.get("enabled") is not True
+                or compensation.get("scope") != "single_person_development"
+                or compensation.get("yaw_sign") not in (-1, 1)
+                or not all(_finite(value) for value in (
+                    head.get("yaw_deg"), head.get("pitch_deg"), reference.get("yaw_deg"),
+                    reference.get("pitch_deg"), pitch_tolerance))
+                or abs(head["pitch_deg"]-reference["pitch_deg"]) > pitch_tolerance):
+            return self._unavailable("head_pose_stale")
+        yaw_offset = ((head["yaw_deg"]-reference["yaw_deg"])
+                      * compensation["yaw_sign"])
+        if abs(yaw_offset) > compensation.get("max_abs_yaw_deg", 45.):
+            return self._unavailable("head_pose_outside_development_scope")
+        try:
+            interval = _bearing_interval(person, frame, camera, yaw_offset)
+            visual_bearing = _bearing_center(person, frame, camera, yaw_offset)
+            policy = (self.profile.get("fusion_config") or {}).get(
+                "range_association_profile") or self.profile.get("range_association_profile") or {}
+            if (policy.get("verified") is not True
+                    or policy.get("camera_calibration_id") != camera.get("calibration_id")
+                    or policy.get("transform_calibration_id") != transforms.get("calibration_id")):
+                raise FusionUnavailable("range_association_unverified")
+            candidate = self.fusion._range_bearing(
+                scan, interval, transforms, transforms.get("T_base_from_lidar"), policy)
+        except (FusionUnavailable, TypeError, KeyError, ValueError, OverflowError) as error:
+            return self._unavailable(str(error))
+        direction_angle = None if direction is None else direction.get("azimuth_deg")
+        tolerance = float(motion.get("probe_direction_tolerance_deg", 15.))
+        candidate_bearing = math.degrees(math.atan2(
+            candidate["point"][1], candidate["point"][0]))
+        if (not 0 < tolerance <= 30
+                or (_finite(direction_angle)
+                    and abs((candidate_bearing-direction_angle+180)%360-180) > tolerance)):
+            return self._unavailable("fullplan_probe_direction_mismatch")
+        point = candidate["point"]
+        association_id = ((lock_context or {}).get("association_evidence_id")
+                          if lock_context is not None else None)
+        if not association_id:
+            material = {
+                "call_event_id": None if direction is None else direction.get("call_event_id"),
+                "tracking_epoch": epoch, "track_id": track_id,
+                "range_profile": policy.get("evidence_id"),
+            }
+            association_id = hashlib.sha256(json.dumps(material, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()[:24]
+        observation_mono = min(received, scan_received, head_received)
+        context = {
+            "schema": "m1-fullplan-target-acquisition-probe/v1",
+            "mode": "fullplan_target_acquisition_probe",
+            "association_evidence_id": association_id,
+            "utterance_id": ((None if direction is None else direction.get("utterance_id"))
+                             or (lock_context or {}).get("utterance_id")),
+            "tracking_epoch": epoch, "track_id": track_id,
+            "last_observation_mono": observation_mono,
+            "last_position_base_m": {"x": point[0], "y": point[1]},
+            "provider_profile_fingerprint": self.profile_fingerprint,
+        }
+        target = {
+            "track_id": track_id, "tracking_epoch": epoch, "epoch": epoch,
+            "position_base_m": {"x": point[0], "y": point[1]},
+            "frame": transforms.get("base_frame"),
+            "distance_m": candidate["distance_m"], "bearing_deg": candidate_bearing,
+            "age_ms": max(evaluation_time-value for value in (
+                received, scan_received, head_received))*1000,
+            "uncertainty_m": max(.05, candidate.get("spread_m", 0.)),
+            "range_scope": "current_visual_lidar_fullplan_probe",
+            "range_verified": True, "identity_verified": False,
+            "association_scope": "unique_visual_current_lidar_fullplan_probe",
+            "sequence": f"{epoch}:{frame.get('source_frame_sequence')}:{scan.get('sequence')}",
+            "observation_mono": observation_mono,
+            "lock_context": copy.deepcopy(context),
+        }
+        native_evidence = {
+            "verified": False, "reason": "native_target_unavailable",
+            "probe_start": True, "identity_verified": False,
+            "scope": "fullplan_internal_target_acquisition_probe",
+            "visual_bearing_deg": visual_bearing,
+            "local_lidar_bearing_deg": candidate_bearing,
+            "local_lidar_distance_m": candidate["distance_m"],
+            "track_id": track_id, "tracking_epoch": epoch,
+        }
+        return {
+            "available": True, "reason": None, "blocking_reasons": [],
+            "target": target, "lock_context": context,
+            "association_scope": target["association_scope"],
+            "identity_verified": False, "target_lock_verified": True,
+            "native_target_lock_verified": False,
+            "native_target_evidence": native_evidence,
+            "fullplan_probe_start": True,
         }
 
     def _stable_prelock_identity_transition(self, direction, records, anchor_mono):
@@ -1802,6 +1967,14 @@ class ApproachPerception:
         now = self.clock()
         if development and lock_context.get("mode") == "vendor_polar_fast_start":
             result = self._fast_vendor_polar_lock(
+                records[-1], lock_context=lock_context, now=now)
+            return self._remember(result)
+        if development and lock_context.get("mode") == "fullplan_target_acquisition_probe":
+            native = self._fast_vendor_polar_lock(
+                records[-1], lock_context=lock_context, now=now)
+            if native.get("available"):
+                return self._remember(native)
+            result = self._fullplan_probe_lock(
                 records[-1], lock_context=lock_context, now=now)
             return self._remember(result)
         result = self._resolve_record(records[-1], records, lock_context=lock_context, now=now,
