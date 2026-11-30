@@ -66,6 +66,10 @@ try {
         (Join-Path $base 'overlays/m1-main-approach-lifecycle.patch'))
     Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', "--directory=$stageRelative",
         (Join-Path $base 'overlays/wake-latency.patch'))
+    Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', '--recount', "--directory=$stageRelative",
+        (Join-Path $base 'overlays/local-approach-command.patch'))
+    Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', '--unidiff-zero', "--directory=$stageRelative",
+        (Join-Path $base 'overlays/local-approach-audio-feed.patch'))
     # Robot-specific behavior is versioned in this repository. Overlay these
     # files after importing the shared Qwen Agent source so a release can be
     # reproduced from the m1-robot commit that documents and tests it.

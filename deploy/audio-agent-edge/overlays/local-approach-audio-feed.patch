@@ -1,0 +1,12 @@
+diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
+--- a/examples/m1-robot/wake-word.mjs
++++ b/examples/m1-robot/wake-word.mjs
+@@ -185 +185,7 @@
+-    if (!this.sleeping && this.voiceReady && !this.ringBytes && !this.drainTimer) { forward(pcm); return }
++    if (!this.sleeping && this.voiceReady && !this.ringBytes && !this.drainTimer) {
++      if (!this.playing && this.now() <= this.commandWindowUntil) {
++        this.runtime.accept(pcm.toString('base64'), 16_000)
++      }
++      forward(pcm)
++      return
++    }

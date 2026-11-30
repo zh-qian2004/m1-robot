@@ -1,0 +1,127 @@
+diff --git a/examples/m1-robot/native-wake-word.mjs b/examples/m1-robot/native-wake-word.mjs
+--- a/examples/m1-robot/native-wake-word.mjs
++++ b/examples/m1-robot/native-wake-word.mjs
+@@ -7,11 +7,11 @@ async function ensureWakeWordModel(root) {
+ }
+ 
+ export class NativeWakeWordRuntime {
+-  constructor({ python, modelRoot, asrModelRoot = '', keywords, threshold = 0.25, onReady, onDetected, onError,
++  constructor({ python, modelRoot, asrModelRoot = '', keywords, threshold = 0.25, onReady, onDetected, onIntent, onError,
+     batchMs = 100, maxPendingAudioMs = 1000,
+     ensureModel = ensureWakeWordModel, spawnProcess = spawn,
+     now = Date.now, startupTimeoutMs = 45_000, stallTimeoutMs = 5_000,
+     retryMinMs = 500, retryMaxMs = 15_000 }) {
+-    Object.assign(this, { python, modelRoot, asrModelRoot, keywords, threshold, onReady, onDetected, onError })
++    Object.assign(this, { python, modelRoot, asrModelRoot, keywords, threshold, onReady, onDetected, onIntent, onError })
+     this.ready = false
+     this.enabled = false
+@@ -98,6 +98,9 @@ export class NativeWakeWordRuntime {
+             this.metrics[event.source === 'local_asr' ? 'asrDetections' : 'kwsDetections']++
+             this.onDetected?.(event)
+           }
++          else if (event.type === 'intent' && event.generation === this.generation) {
++            this.onIntent?.(event)
++          }
+           else if (event.type === 'fallback_status') {
+             this.metrics.fallbackReady = event.ready === true
+             this.metrics.fallbackError = event.error || null
+diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
+--- a/examples/m1-robot/wake-word.mjs
++++ b/examples/m1-robot/wake-word.mjs
+@@ -16,6 +16,8 @@ export class M1WakeWord {
+   constructor({ enabled = true, modelRoot, asrModelRoot = '', threshold = 0.25, idleMs = 60_000,
+     sendGateway, onStatus = () => {}, onTelemetry = () => {},
+-    now = Date.now, python = '', onSleep = () => {}, onWake = () => {}, RuntimeClass = python ? NativeWakeWordRuntime : WakeWordRuntime } = {}) {
+-    Object.assign(this, { enabled, idleMs, sendGateway, onStatus, onTelemetry, now, onSleep, onWake })
++    now = Date.now, python = '', onSleep = () => {}, onWake = () => {}, onCommandIntent = () => {},
++    RuntimeClass = python ? NativeWakeWordRuntime : WakeWordRuntime } = {}) {
++    Object.assign(this, { enabled, idleMs, sendGateway, onStatus, onTelemetry, now, onSleep, onWake, onCommandIntent })
+     this.sleeping = enabled
++    this.commandWindowUntil = 0
+     this.connected = false
+@@ -40,5 +42,6 @@ export class M1WakeWord {
+         this.report()
+       },
+       onDetected: event => this.wake(event?.source || 'kws', event?.lookback_ms, event?.replay_ms),
++      onIntent: event => this.commandIntent(event),
+       onError: error => {
+         this.failed = true
+@@ -89,4 +92,5 @@ export class M1WakeWord {
+   sleep(reason = 'requested') {
+     if (!this.enabled) return false
+     this.sleeping = true
++    this.commandWindowUntil = 0
+     this.clearRing()
+@@ -127,4 +131,5 @@ export class M1WakeWord {
+     }
+     if (!keepBytes) this.clearRing()
+     this.sleeping = false
++    this.commandWindowUntil = detectedAt + 30_000
+     this.onWake()
+@@ -140,4 +145,16 @@ export class M1WakeWord {
+     return true
+   }
+ 
++  commandIntent(event) {
++    if (event?.intent !== 'approach' || this.sleeping || !this.connected
++      || this.suspended || this.muted || this.failed || this.now() > this.commandWindowUntil) {
++      return false
++    }
++    this.commandWindowUntil = 0
++    this.runtime.reset()
++    this.onTelemetry({ event: 'local_command.detected', intent: 'approach', source: 'local_asr' })
++    this.onCommandIntent(event)
++    return true
++  }
++
+   flush() {
+diff --git a/examples/m1-robot/wake_asr.py b/examples/m1-robot/wake_asr.py
+--- a/examples/m1-robot/wake_asr.py
++++ b/examples/m1-robot/wake_asr.py
+@@ -24,4 +24,14 @@ def matches_wake_phrase(text):
+     return bool(WAKE_PHRASE.search(text))
+ 
+ 
++APPROACH_PHRASE = re.compile(r'(?:过来(?:找我)?|靠近我|来我(?:这里|这边|身边)|到我(?:这里|这边|身边)来|走到我(?:这里|这边|身边))')
++
++
++def matches_approach_phrase(text):
++    text = normalized_text(text)
++    if re.search(r'(?:不要|不用|别|不许|停止|取消)(?:再)?(?:过来|靠近|来我|到我|走到我)', text):
++        return False
++    return bool(APPROACH_PHRASE.search(text))
++
++
+ def command_tail_ms(text, audio_ms):
+@@ -168,4 +178,5 @@ class LocalWakeFallback:
+                 started = time.monotonic()
+                 text = recognizer.recognize(samples)
+                 matched = matches_wake_phrase(text)
++                approach = matches_approach_phrase(text)
+                 with self.condition:
+@@ -176,3 +187,7 @@ class LocalWakeFallback:
+                     self.emit({'type': 'fallback_result', 'matched': matched and fresh,
+                                'generation': generation, 'processing_ms': (time.monotonic()-started)*1000,
+                                'audio_ms': len(samples)/16, 'stale': not fresh})
++                    if approach and fresh:
++                        self.emit({'type': 'intent', 'intent': 'approach',
++                                   'source': 'local_asr', 'generation': generation,
++                                   'audio_ms': len(samples)/16})
+                     if matched and fresh:
+diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
+--- a/examples/m1-robot/main.mjs
++++ b/examples/m1-robot/main.mjs
+@@ -114,3 +114,12 @@ const wakeWord = new M1WakeWord({
+   onSleep: () => { expressions.setSleeping(true); output.cancel('voice_sleep') },
+-  onWake: () => expressions.setSleeping(false),
++  onWake: () => { expressions.setSleeping(false); robotTools.resetActionContext() },
++  onCommandIntent: event => {
++    if (event?.intent !== 'approach') return
++    robotTools.approachVisibleCaller({
++      reason: 'local SenseVoice recognized an explicit approach command',
++    }).then(
++      result => console.info(`[m1] local_approach ${result?.status || 'unknown'}`),
++      error => console.warn(`[m1] local_approach failed: ${error?.message || error}`),
++    )
++  },
+   python: config.wakeWordPython,

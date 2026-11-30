@@ -289,7 +289,7 @@ test('approach-caller converts charging rejection to one actionable public reaso
   })
 })
 
-test('approach-caller falls back to one bounded vendor move when FullPlan head takeover fails', async () => {
+test('approach-caller falls back to bounded lateral and forward vendor moves when FullPlan head takeover fails', async () => {
   const dashboard = dashboardFixture()
   dashboard.motionCapabilities = async () => ({ commands: [
     { id: 'move_forward', dashboard_enabled: true, interaction: 'hold' },
@@ -315,11 +315,74 @@ test('approach-caller falls back to one bounded vendor move when FullPlan head t
 
   assert.equal(result.status, 'moving')
   assert.equal(result.reason, 'coarse_visual_fallback')
-  assert.equal(result.direction, 'strafe_right')
+  assert.equal(result.direction, 'strafe_right_then_forward')
   assert.equal(result.precise_arrival_confirmed, false)
-  assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls.length, 2)
   assert.equal(dashboard.calls[0].commandId, 'strafe_right')
   assert.equal(dashboard.calls[0].options.durationMs, 700)
+  assert.equal(dashboard.calls[1].commandId, 'move_forward')
+  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+})
+
+test('local explicit approach intent moves toward the single stable visible caller', async () => {
+  const dashboard = dashboardFixture()
+  dashboard.motionCapabilities = async () => ({ commands: [
+    { id: 'move_forward', dashboard_enabled: true, interaction: 'hold' },
+    { id: 'strafe_right', dashboard_enabled: true, interaction: 'hold' },
+  ] })
+  dashboard.visionStatus = async () => ({
+    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
+  })
+  dashboard.visionPeople = async () => ({
+    available: true, stale: false, age_seconds: .1,
+    result: { source_frame_sequence: 14, source_width: 960, source_height: 544, tracks: [{
+      label: 'person', track_id: 9, track_state: 'confirmed', missed_frames: 0,
+      confidence: .9, bbox_normalized: { x1: .65, y1: .1, x2: .9, y2: .9 },
+    }] },
+  })
+  const tools = new M1RobotTools({ dashboard })
+  await tools.initialize()
+
+  const result = await tools.approachVisibleCaller({ reason: 'local ASR recognized 过来' })
+
+  assert.equal(result.status, 'moving')
+  assert.equal(result.direction, 'strafe_right_then_forward')
+  assert.equal(dashboard.calls.length, 2)
+  assert.equal(dashboard.calls[0].commandId, 'strafe_right')
+  assert.equal(dashboard.calls[0].options.durationMs, 700)
+  assert.equal(dashboard.calls[1].commandId, 'move_forward')
+  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+})
+
+test('local explicit approach intent reuses captured audio for the vendor FullPlan path', async () => {
+  const dashboard = dashboardFixture()
+  const now = 2_500
+  const capture = {
+    audio_instance_id: 'audio-1', audio_start_sequence: 20, audio_end_sequence: 29,
+    sequence_end_inclusive: true, audio_start_captured_mono: 10,
+    audio_end_captured_mono: 11, audio_start_time_ms: 1000, audio_end_time_ms: 2000,
+    audio_timing_available: true, audio_timing_source: 'capture_sequence',
+    audio_timing_uncertainty_ms: 5, audio_rechunk_uncertainty_ms: 0,
+    audio_upstream_latency_verified: true, audio_discontinuity: false,
+  }
+  const speakers = { turnStore: {
+    sessionId: 'session-1', now: () => now,
+    turns: [{ id: 'turn-local', start: 1700, end: 2400,
+      transcript_status: 'invalid', text: '' }],
+    segments: [{ id: 'speaker-local', startedReceivedAt: 1600, endedReceivedAt: 2300,
+      audioComplete: true, capture }],
+  } }
+  const tools = new M1RobotTools({ dashboard, speakers })
+  await tools.initialize()
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-local' })
+
+  const result = await tools.approachVisibleCaller({ reason: 'local ASR recognized 过来' })
+
+  assert.equal(result.status, 'moving')
+  assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-local')
+  assert.equal(dashboard.calls[0].approach.utterance.binding_method,
+    'local_explicit_command_unique_overlapping_turn_segment')
 })
 
 test('approach status query also hides operation and sensor internals', async () => {

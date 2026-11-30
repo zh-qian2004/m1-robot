@@ -123,12 +123,18 @@ function mergeCaptures(segments) {
 }
 
 export function resolveApproachUtterance({ turns = [], segments = [], sessionId, turnId,
-  now = Date.now(), maxAgeMs = 10_000 } = {}) {
+  now = Date.now(), maxAgeMs = 10_000, requireTranscript = true } = {}) {
   const turn = turns.find(item => item.id === turnId)
   if (!turn) return needsTarget('utterance_turn_not_found')
-  if (turn.transcript_status === 'pending' || !finite(turn.end)) return { status: 'pending', reason: 'utterance_not_complete' }
-  if (turn.transcript_status !== 'valid' || !turn.text) return needsTarget('utterance_has_no_voice_evidence')
-  if (!finite(turn.start) || now < turn.end || now - turn.end > maxAgeMs) return needsTarget('utterance_expired')
+  if (requireTranscript && (turn.transcript_status === 'pending' || !finite(turn.end))) {
+    return { status: 'pending', reason: 'utterance_not_complete' }
+  }
+  if (requireTranscript && (turn.transcript_status !== 'valid' || !turn.text)) {
+    return needsTarget('utterance_has_no_voice_evidence')
+  }
+  const turnReference = finite(turn.end) ? turn.end : turn.start
+  if (!finite(turn.start) || !finite(turnReference)
+    || now < turnReference || now - turnReference > maxAgeMs) return needsTarget('utterance_expired')
   // Speaker segmentation intentionally has a long pre-roll so it can retain
   // the beginning of speech.  That pre-roll must not be used to associate a
   // segment with an Agent turn: the previous robot TTS tail can otherwise be
@@ -180,8 +186,8 @@ export function resolveApproachUtterance({ turns = [], segments = [], sessionId,
     timing_source: timing.audio_timing_source, timing_uncertainty_ms: timing.audio_timing_uncertainty_ms,
     upstream_latency_verified: timing.audio_upstream_latency_verified,
     discontinuity: timing.audio_discontinuity,
-    binding_method: speakerTurnIds.length === 1
-      ? 'unique_overlapping_turn_segment' : 'contiguous_unique_overlapping_turn_segments',
+    binding_method: `${requireTranscript ? '' : 'local_explicit_command_'}${speakerTurnIds.length === 1
+      ? 'unique_overlapping_turn_segment' : 'contiguous_unique_overlapping_turn_segments'}`,
     turn_received_start_time_ms: turn.start, turn_received_end_time_ms: turn.end,
     association_tolerance_ms: { before: 0, after: 0 },
   } }

@@ -45,6 +45,22 @@ test('binds the segment that actually overlaps the current turn and ignores robo
   assert.deepEqual(result.utterance.association_tolerance_ms, { before: 0, after: 0 })
 })
 
+test('local explicit command binds captured audio even when provider transcript is invalid', () => {
+  const result = resolveApproachUtterance({
+    turns: [{ id: 'current', start: 1700, end: 2400,
+      transcript_status: 'invalid', text: '' }],
+    segments: [{ id: 'speaker-current', startedReceivedAt: 1600, endedReceivedAt: 2300,
+      audioComplete: true, capture: capture(20) }],
+    sessionId: 'session-1', turnId: 'current', now: 2500,
+    requireTranscript: false,
+  })
+
+  assert.equal(result.status, 'ready')
+  assert.equal(result.utterance.speaker_turn_id, 'speaker-current')
+  assert.equal(result.utterance.binding_method,
+    'local_explicit_command_unique_overlapping_turn_segment')
+})
+
 test('ignores an unfinished speaker segment orphaned by an earlier Agent restart', () => {
   const result = resolveApproachUtterance({
     turns: [

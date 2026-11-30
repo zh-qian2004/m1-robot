@@ -1,6 +1,6 @@
 import { DashboardError, enabledCommands } from './dashboard-client.mjs'
 import { M1_EMOTIONS } from './expression-bridge.mjs'
-import { ApproachToolContext, approachRequestId } from './approach-context.mjs'
+import { ApproachToolContext, approachRequestId, resolveApproachUtterance } from './approach-context.mjs'
 import { ApproachLifecycle } from './approach-lifecycle.mjs'
 
 const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。先用一句极短口语确认（如“好，我现在执行”），并在同一响应中立即调用工具，不要等工具结果才开始说话。'
@@ -459,6 +459,7 @@ export class M1RobotTools {
     // Keep one promise per bound utterance so the shared idempotency key also
     // covers the pre-operation HeadOnly search performed by Dashboard.
     this.callerApproaches = new Map()
+    this.localApproachJob = null
     this.maxMoveMs = maxMoveMs
     this.delay = delay
     this.commands = []
@@ -808,6 +809,47 @@ export class M1RobotTools {
     return this.#callerJob({ turnId: trustedTurnId, reason })
   }
 
+  approachVisibleCaller({ reason } = {}) {
+    if (this.localApproachJob) return this.localApproachJob
+    const pending = (async () => {
+      const moveReason = reason || 'local explicit approach command for the single visible caller'
+      const captured = await this.#localIntentUtterance()
+      if (captured?.binding?.status === 'ready') {
+        return this.#startCallerApproach(
+          captured.binding, `local-intent:${captured.turnId}`, moveReason,
+        )
+      }
+      return this.#coarseCallerMotion(moveReason)
+    })().catch(error => {
+      if (!(error instanceof DashboardError)) throw error
+      return callerUnavailable(publicApproachReason(error.code))
+    }).finally(() => {
+      if (this.localApproachJob === pending) this.localApproachJob = null
+    })
+    this.localApproachJob = pending
+    return pending
+  }
+
+  async #localIntentUtterance() {
+    const store = this.speakers?.turnStore
+    if (!store || !Array.isArray(store.turns) || !Array.isArray(store.segments)) return null
+    const deadline = Date.now() + 2_500
+    let result = null
+    do {
+      const turnId = this.approachContext.turnId
+      if (turnId) {
+        result = resolveApproachUtterance({
+          turns: store.turns, segments: store.segments,
+          sessionId: store.sessionId, turnId, now: store.now?.() ?? Date.now(),
+          requireTranscript: false,
+        })
+        if (result.status === 'ready') return { binding: result, turnId }
+      }
+      if (Date.now() >= deadline) return result ? { binding: result, turnId: this.approachContext.turnId } : null
+      await this.delay(100)
+    } while (true)
+  }
+
   #callerJob({ turnId, reason, isCurrent = null }) {
     const existing = this.callerJobs.get(turnId)
     if (existing) return existing
@@ -874,17 +916,32 @@ export class M1RobotTools {
     }
     const target = candidates.reduce((best, person) => area(person) > area(best) ? person : best)
     const x = Number(target.location.center_normalized.x)
-    const preferred = x < .43 ? 'strafe_left' : x > .62 ? 'strafe_right' : 'forward'
-    const direction = this.moveDirections.includes(preferred) ? preferred : 'forward'
-    const movement = await this.#move({
-      direction,
-      duration_ms: COARSE_CALLER_MOVE_MS[direction],
-      reason: String(reason || 'coarse visual caller approach fallback').slice(0, 200),
-    })
+    const preferredLateral = x < .43 ? 'strafe_left' : x > .62 ? 'strafe_right' : null
+    const directions = []
+    const movements = []
+    const moveReason = String(reason || 'coarse visual caller approach fallback').slice(0, 200)
+    if (preferredLateral && this.moveDirections.includes(preferredLateral)) {
+      directions.push(preferredLateral)
+      movements.push(await this.#move({
+        direction: preferredLateral,
+        duration_ms: COARSE_CALLER_MOVE_MS[preferredLateral],
+        reason: moveReason,
+      }))
+    }
+    if (this.moveDirections.includes('forward')) {
+      directions.push('forward')
+      movements.push(await this.#move({
+        direction: 'forward',
+        duration_ms: COARSE_CALLER_MOVE_MS.forward,
+        reason: moveReason,
+      }))
+    }
+    if (movements.length === 0) return callerUnavailable('motion_command_unavailable')
     return {
-      status: 'moving', caller_found: true, started: movement.accepted !== false,
+      status: 'moving', caller_found: true,
+      started: movements.some(movement => movement.accepted !== false),
       completion_confirmed: false, reason: 'coarse_visual_fallback',
-      direction, precise_arrival_confirmed: false,
+      direction: directions.join('_then_'), precise_arrival_confirmed: false,
       user_message_rule: 'Say only that the robot started moving toward the visible caller; do not claim precise arrival.',
     }
   }
