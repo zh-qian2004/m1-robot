@@ -231,7 +231,10 @@ class HeadTrackingController:
                 if (not all(finite(value.get(key)) for key in
                             ("bearing_deg", "target_yaw_deg", "unclamped_yaw_deg", "tolerance_deg"))
                         or not -38 <= value["target_yaw_deg"] <= 38
-                        or not 0 < value["tolerance_deg"] <= 5
+                        or not 0 < value["tolerance_deg"] <= 8
+                        or not finite(value.get("retry_tolerance_deg", value["tolerance_deg"]))
+                        or not value["tolerance_deg"] <= value.get(
+                            "retry_tolerance_deg", value["tolerance_deg"]) <= 12
                         or not 0 < value.get("direction_consistency_tolerance_deg", value["tolerance_deg"]) <= 15
                         or not value.get("profile_id") or not value.get("profile_fingerprint")
                         or value.get("within_tolerance") != (abs(value["bearing_deg"]) <= value["tolerance_deg"])):
@@ -250,12 +253,13 @@ class HeadTrackingController:
                 began = clock()
                 # Two corrections were insufficient on the live robot: the
                 # calibrated residual decreased substantially after each
-                # physical move but remained just outside the 5-degree gate.
+                # physical move but remained just outside the former 5-degree gate.
                 # Keep the search bounded while allowing one final correction
                 # only when fresh same-person evidence is still converging.
                 end = min(deadline, began+7.)
                 max_corrections = 3
                 minimum_residual_improvement_deg = .5
+                accepted_within_retry_band = False
                 visual_centering = {"attempted":False, "commanded":False, "confirmed":False,
                     "initial_evidence":copy.deepcopy(evidence), "original_bearing_deg":None,
                     "final_bearing_deg":None, "command":None,
@@ -274,6 +278,7 @@ class HeadTrackingController:
                     visual_centering.update(original_bearing_deg=aim["bearing_deg"],
                         target_yaw_deg=aim["target_yaw_deg"], unclamped_yaw_deg=aim["unclamped_yaw_deg"],
                         clamped=aim.get("clamped"), tolerance_deg=aim["tolerance_deg"],
+                        retry_tolerance_deg=aim.get("retry_tolerance_deg", aim["tolerance_deg"]),
                         profile_id=aim["profile_id"], profile_fingerprint=aim["profile_fingerprint"])
                     visual_centering["residuals"].append({
                         "phase":"initial", "bearing_deg":aim["bearing_deg"],
@@ -413,6 +418,17 @@ class HeadTrackingController:
                             if final_aim["within_tolerance"] or limited:
                                 final = candidate
                                 break
+                            retry_tolerance = final_aim.get(
+                                "retry_tolerance_deg", final_aim["tolerance_deg"])
+                            within_retry_band = abs(final_aim["bearing_deg"]) <= retry_tolerance
+                            another_correction_fits = (
+                                correction_index < max_corrections-1 and clock()+1.5 < end)
+                            if within_retry_band and (
+                                    not another_correction_fits
+                                    or residual_improvement < minimum_residual_improvement_deg):
+                                accepted_within_retry_band = True
+                                final = candidate
+                                break
                             if residual_improvement < minimum_residual_improvement_deg:
                                 raise RuntimeError("Visual centering residual did not converge")
                             if correction_index == max_corrections-1:
@@ -446,7 +462,12 @@ class HeadTrackingController:
                         raise RuntimeError("Visual centering head changed after final observation")
                     visual_centering.update(confirmed=True, final_bearing_deg=final_aim["bearing_deg"],
                         final_unclamped_yaw_deg=final_aim["unclamped_yaw_deg"],
-                        limited_by_head_range=not final_aim["within_tolerance"],
+                        accepted_within_retry_band=accepted_within_retry_band,
+                        acceptance_tier=("retry_band" if accepted_within_retry_band else
+                                         "mechanical_limit" if not final_aim["within_tolerance"] else
+                                         "primary"),
+                        limited_by_head_range=(not final_aim["within_tolerance"]
+                                               and not accepted_within_retry_band),
                         direction_consistency_error_deg=direction_error if need_move else 0.,
                         direction_consistency_tolerance_deg=(aim.get(
                             "direction_consistency_tolerance_deg", aim["tolerance_deg"])),

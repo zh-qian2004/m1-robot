@@ -1219,6 +1219,49 @@ class VisualCenteringTest(unittest.TestCase):
         self.assertEqual(len(center["commands"]), 2)
         self.assertAlmostEqual(center["final_bearing_deg"], 0.)
 
+    def test_mvp_primary_gate_accepts_live_5_216_degree_residual(self):
+        def aim(evidence):
+            target = -25. if not self.f.moves else -30.216
+            bearing = target-evidence["head_yaw_deg"]
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":target, "unclamped_yaw_deg":target,
+                    "clamped":False, "within_tolerance":abs(bearing)<=8,
+                    "tolerance_deg":8, "retry_tolerance_deg":12,
+                    "direction_consistency_tolerance_deg":15,
+                    "profile_id":"camera", "profile_fingerprint":"profile-a"}
+        self.f.controller.visual_aim = aim
+
+        result = self.f.search()
+
+        self.assertEqual([item[:2] for item in self.f.moves], [(-25.,25.)])
+        center = result["visual_centering"]
+        self.assertTrue(center["confirmed"])
+        self.assertAlmostEqual(center["final_bearing_deg"], -5.216)
+        self.assertEqual(center["acceptance_tier"], "primary")
+
+    def test_nonconverging_eight_to_twelve_degree_residual_uses_retry_band(self):
+        def aim(evidence):
+            target = -9. if not self.f.moves else -18.
+            bearing = target-evidence["head_yaw_deg"]
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":target, "unclamped_yaw_deg":target,
+                    "clamped":False, "within_tolerance":abs(bearing)<=8,
+                    "tolerance_deg":8, "retry_tolerance_deg":12,
+                    "direction_consistency_tolerance_deg":15,
+                    "profile_id":"camera", "profile_fingerprint":"profile-a"}
+        self.f.controller.visual_aim = aim
+
+        result = self.f.search()
+
+        self.assertEqual([item[:2] for item in self.f.moves], [(-9.,25.)])
+        center = result["visual_centering"]
+        self.assertTrue(center["confirmed"])
+        self.assertEqual(center["final_bearing_deg"], -9.)
+        self.assertTrue(center["accepted_within_retry_band"])
+        self.assertEqual(center["acceptance_tier"], "retry_band")
+
     def test_monotonically_decreasing_residual_gets_one_final_correction(self):
         targets = (-15., -25., -32., -32.)
         def aim(evidence):

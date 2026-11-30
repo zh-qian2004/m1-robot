@@ -21,6 +21,10 @@ from person_fusion import PersonFusion, _bearing_center, FusionUnavailable
 SCHEMA = "m1-approach-perception-profile/v1"
 CALL_EVENT_SCHEMA = "m1-call-event/v1"
 CALL_DIRECTION_SCHEMA = "m1-call-direction/v1"
+VISUAL_CENTER_TOLERANCE_DEG = 8.0
+VISUAL_CENTER_RETRY_TOLERANCE_DEG = 12.0
+
+
 def call_event_id(utterance):
     """Return a stable audit id for one captured voice turn.
 
@@ -718,7 +722,9 @@ class ApproachPerception:
         result = {"available": False, "reason": None, "track_id": None,
                   "tracking_epoch": None, "bearing_deg": None, "target_yaw_deg": None,
                   "unclamped_yaw_deg": None, "clamped": False, "within_tolerance": False,
-                  "tolerance_deg": 5., "profile_id": self.profile.get("profile_id"),
+                  "tolerance_deg": VISUAL_CENTER_TOLERANCE_DEG,
+                  "retry_tolerance_deg": VISUAL_CENTER_RETRY_TOLERANCE_DEG,
+                  "profile_id": self.profile.get("profile_id"),
                   "profile_fingerprint": self.profile_fingerprint}
         def fail(reason):
             return {**result, "reason": reason}
@@ -786,7 +792,8 @@ class ApproachPerception:
                                and 5 <= native_tolerance <= 15 else 5.)
         return {**result, "available": True, "bearing_deg": bearing,
                 "target_yaw_deg": target, "unclamped_yaw_deg": unclamped,
-                "clamped": target != unclamped, "within_tolerance": abs(bearing) <= 5.,
+                "clamped": target != unclamped,
+                "within_tolerance": abs(bearing) <= VISUAL_CENTER_TOLERANCE_DEG,
                 "direction_consistency_tolerance_deg": direction_tolerance}
 
     def _vendor_head_direction(self, utterance, search, base):
@@ -907,13 +914,20 @@ class ApproachPerception:
                 if centered:
                     limited = centering.get("limited_by_head_range") is True
                     recorded = centering.get("final_bearing_deg")
+                    tolerance = centering.get("tolerance_deg", 5.)
+                    retry_tolerance = centering.get("retry_tolerance_deg", tolerance)
+                    retry_band = centering.get("accepted_within_retry_band") is True
                     direction_error = centering.get("direction_consistency_error_deg")
                     direction_tolerance = centering.get("direction_consistency_tolerance_deg")
-                    if (not _finite(recorded) or abs(recorded-residual) > .001
-                            or limited and (abs(residual) <= 5 or not centering.get("clamped")
+                    if (not all(_finite(value) for value in (recorded, tolerance, retry_tolerance))
+                            or not 0 < tolerance <= 8
+                            or not tolerance <= retry_tolerance <= 12
+                            or abs(recorded-residual) > .001
+                            or limited and (abs(residual) <= tolerance or not centering.get("clamped")
                                 or not _finite(direction_error) or not _finite(direction_tolerance)
                                 or not 0 <= direction_error <= direction_tolerance <= 15)
-                            or not limited and abs(residual) > 5):
+                            or retry_band and not tolerance < abs(residual) <= retry_tolerance
+                            or not limited and not retry_band and abs(residual) > tolerance):
                         return None
                 angle = _bearing_center(matched[1], matched[0], self.profile.get("camera", {}),
                     (yaw-reference["yaw_deg"])*sign)

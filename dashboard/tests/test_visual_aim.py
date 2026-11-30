@@ -40,6 +40,8 @@ class VisualAimTest(unittest.TestCase):
         self.assertEqual(aim["target_yaw_deg"], -38.)
         self.assertTrue(aim["clamped"])
         self.assertFalse(aim["within_tolerance"])
+        self.assertEqual(aim["tolerance_deg"], 8.)
+        self.assertEqual(aim["retry_tolerance_deg"], 12.)
         self.assertNotIn("pitch", aim)
         self.assertEqual(provider.history, original)
         frame = provider.history[-1]["vision"]["result"]
