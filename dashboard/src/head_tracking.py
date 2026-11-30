@@ -252,10 +252,14 @@ class HeadTrackingController:
                     "initial_evidence":copy.deepcopy(evidence), "original_bearing_deg":None,
                     "final_bearing_deg":None, "command":None}
                 try:
+                    # Compute the aim from the frame while it is still fresh.
+                    # playback_reader is an IPC call and took ~350 ms on the
+                    # 2026-11-30 live failure; doing it first pushed an already
+                    # accepted frame past visual_aim's 800-ms age bound.
+                    aim = aim if aim is not None else calibrated_aim(evidence)
                     visual_quiet(force=True)
                     if not idle(self.transport.snapshot()):
                         raise RuntimeError("HeadOnly ownership changed before visual centering")
-                    aim = aim if aim is not None else calibrated_aim(evidence)
                     visual_centering.update(original_bearing_deg=aim["bearing_deg"],
                         target_yaw_deg=aim["target_yaw_deg"], unclamped_yaw_deg=aim["unclamped_yaw_deg"],
                         clamped=aim.get("clamped"), tolerance_deg=aim["tolerance_deg"],
@@ -439,6 +443,13 @@ class HeadTrackingController:
             if current_person and idle(status):
                 visual_quiet(force=True)
                 status = self.transport.snapshot()
+                # The quiet-state check above may be slower than one detector
+                # interval. Prefer a newer same-pose frame when one arrived;
+                # otherwise center_visual consumes the validated frame before
+                # performing any further IPC.
+                refreshed = current_probe.poll()
+                if refreshed is not None:
+                    current_person = refreshed
             if (current_person and idle(status) and current_probe._pose_matches(current_person)
                     and clock()-current_person["received_monotonic"] <= .75):
                 current_error = None

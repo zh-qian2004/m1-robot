@@ -1137,6 +1137,30 @@ class VisualCenteringTest(unittest.TestCase):
         self.assertFalse(result["visual_centering"]["commanded"])
         self.assertTrue(result["visual_centering"]["confirmed"])
 
+    def test_slow_playback_ipc_cannot_expire_an_already_seen_current_person(self):
+        original_aim = self.f.controller.visual_aim
+        aim_ages = []
+        def freshness_checked_aim(evidence):
+            age = self.f.now-evidence["received_monotonic"]
+            aim_ages.append(age)
+            if age > .8:
+                return {"available":False,"reason":"visual_aim_evidence_invalid"}
+            return original_aim(evidence)
+        def slow_playback():
+            # Reproduce the live IPC cost that used to run between accepting a
+            # frame and computing its calibrated aim.
+            self.f.now += .5
+            return False
+        self.f.controller.visual_aim = freshness_checked_aim
+        self.f.controller.playback_reader = slow_playback
+
+        result = self.f.search()
+
+        self.assertTrue(result["completed"] and result["person_observed"])
+        self.assertTrue(result["visual_centering"]["confirmed"])
+        self.assertTrue(aim_ages)
+        self.assertLessEqual(max(aim_ages), .8)
+
     def test_native_stop_pitch_recovery_and_yaw_centering_share_one_command(self):
         self.v.concurrent()
         stop = self.f.transport.stop_tracking

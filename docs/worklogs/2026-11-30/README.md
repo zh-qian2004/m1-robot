@@ -101,3 +101,20 @@
   继续通过，覆盖到达、失败、换人拒绝及同turn去重。
 - 已发布并激活`edge-20261129-200444-fa27703-2e312556`。在线Agent PID `11063`，Gateway、M1 profile、
   Qwen后台均ready；在线源码包含`approach_background`诊断标记。发布未触发录音、放音、转头或底盘运动。
+
+## 13:44 实测：当前画面人物帧被串行 IPC 误判过期
+
+- 两次`m1_approach_caller`分别在84 ms和11 ms返回`searching`，随后Dashboard于13:44:24和13:44:44
+  收到`/api/approach/start`，说明语音入口和后台调度均已工作。
+- 保存的`last_search`确认当前画面已有唯一confirmed person，track为`1779`；4.6608秒搜索中静音等待占
+  4.0771秒，厂家HeadOnly和补扫均未启动。
+- 当前画面候选进入居中前又执行播放状态IPC；该调用约耗时350 ms，使已接受人物帧超过`visual_aim`
+  的800 ms年龄门，返回`Visual centering unavailable: visual_aim_evidence_invalid`。这是仓库串行时序缺陷，
+  不是测试时充电状态、无人、声源定位或厂家FullPlan失败。
+- 修复为：静音确认后优先读取同姿态最新人物帧；进入居中后先计算校准方位，再执行可能耗时的播放状态
+  复核。复核仍能在发命令前阻止恢复播放，最终人物身份与新帧确认规则不变。
+- 新增500 ms慢播放IPC回归；头部搜索82项和53个subtests通过，Dashboard全量535项通过、8项跳过、
+  232个subtests通过；Agent端到端16场景通过。
+- 只部署`head_tracking.py`，机器人端SHA-256为
+  `315fde5c7aa0691733f6233d2730b0ef5855d925a8d855f0558f9508fc67d11f`，旧文件已按时间戳备份。
+  Dashboard新PID为`29731`，ROS、音频、视觉、厂家控制和Agent均在线；部署未发送运动或头部命令。
