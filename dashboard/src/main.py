@@ -105,7 +105,12 @@ APPROACH_PERCEPTION = ApproachPerception(
 )
 APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
 BASE_CONTROL_LOCK = threading.RLock()
-HEAD_COMMAND = HeadCommand(AUDIT, submission_lock=BASE_GATE_LOCK)
+HEAD_COMMAND = HeadCommand(
+    AUDIT,
+    publisher=ROS.publish_head_command,
+    ready=ROS.head_command_ready,
+    submission_lock=BASE_GATE_LOCK,
+)
 
 
 def _sound_gaze_control_status():
@@ -433,7 +438,15 @@ async def health():
 
 @app.get("/api/metadata")
 async def metadata():
+    # Metadata is the only normal consumer of the complete graph. Refresh it
+    # here on demand instead of enumerating every ROS entity every two seconds.
+    await asyncio.to_thread(ROS.refresh_graph)
     return STORE.metadata()
+
+
+@app.post("/api/ros/graph/refresh")
+async def refresh_ros_graph():
+    return await asyncio.to_thread(ROS.refresh_graph)
 
 
 @app.get("/api/state")

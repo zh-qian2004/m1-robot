@@ -90,6 +90,7 @@ class StateStore:
                 "node_count": 0,
                 "topic_count": 0,
                 "nodes": [],
+                "graph_last_update": None,
                 "last_update": None,
             },
             "graph_topics": {},
@@ -189,6 +190,7 @@ class StateStore:
             self.data["ros"]["nodes"] = nodes
             self.data["ros"]["node_count"] = len(nodes)
             self.data["ros"]["topic_count"] = len(topics)
+            self.data["ros"]["graph_last_update"] = time.time()
             self.data["graph_topics"] = topics
             for key, sensor in self.data["sensors"].items():
                 presence = self.config["sensors"][key]["presence_topic"]

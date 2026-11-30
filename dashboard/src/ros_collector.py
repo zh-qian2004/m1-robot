@@ -128,7 +128,14 @@ class ROSCollector:
         self.business_message_type = None
         self.expression_publisher = None
         self.expression_message_type = None
+        self.head_publisher = None
+        self.head_message_type = None
         self.expression_observer = lambda _index: None
+        self.graph_request = threading.Event()
+        self.graph_complete = threading.Event()
+        self.graph_refresh_lock = threading.Lock()
+        self.graph_error = None
+        self.ready_event = threading.Event()
         self.frame_lock = threading.Lock()
         self.latest_jpeg = None
         self.latest_jpeg_mono = None
@@ -143,7 +150,44 @@ class ROSCollector:
 
     def stop(self):
         self.stop_event.set()
+        self.graph_error = "ROS collector stopped"
+        self.ready_event.set()
+        self.graph_complete.set()
         self.thread.join(timeout=5)
+
+    def refresh_graph(self, timeout=3.0):
+        """Request one full graph scan on the collector's ROS executor thread."""
+        with self.graph_refresh_lock:
+            deadline = time.monotonic() + timeout
+            if not self.ready_event.wait(timeout) or self.stop_event.is_set():
+                raise RuntimeError("ROS collector is not ready")
+            self.graph_error = None
+            self.graph_complete.clear()
+            self.graph_request.set()
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self.graph_complete.wait(remaining):
+                self.graph_request.clear()
+                raise TimeoutError("ROS graph refresh timed out")
+            if self.graph_error is not None:
+                raise RuntimeError(f"ROS graph refresh failed: {self.graph_error}")
+            return self.store.metadata()["ros"]
+
+    def _collect_graph(self, node):
+        nodes = sorted(
+            (namespace.rstrip("/") + "/" + name).replace("//", "/")
+            for name, namespace in node.get_node_names_and_namespaces()
+        )
+        topics = {name: types for name, types in node.get_topic_names_and_types()}
+        presence_topics = {
+            item["presence_topic"] for item in self.store.config["sensors"].values()
+        }
+        presence_topics.update(
+            item["name"] for item in self.store.config["topics"].values()
+        )
+        publisher_counts = {
+            topic: node.count_publishers(topic) for topic in presence_topics
+        }
+        self.store.update_graph(nodes, topics, publisher_counts)
 
     def publish_business_request(self, payload):
         """Publish a high-level vendor instruction through the business layer."""
@@ -167,6 +211,24 @@ class ROSCollector:
                 raise RuntimeError("LCD expression subscriber is unavailable")
             message = message_type()
             message.data = int(index)
+            publisher.publish(message)
+
+    def head_command_ready(self):
+        with self.business_lock:
+            publisher = self.head_publisher
+            return publisher is not None and publisher.get_subscription_count() > 0
+
+    def publish_head_command(self, data):
+        """Publish through the collector node instead of creating another DDS participant."""
+        with self.business_lock:
+            publisher = self.head_publisher
+            message_type = self.head_message_type
+            if publisher is None or message_type is None:
+                raise RuntimeError("ROS head publisher is not ready")
+            if publisher.get_subscription_count() == 0:
+                raise RuntimeError("Vendor head converter has no subscriber")
+            message = message_type()
+            message.data = list(data)
             publisher.publish(message)
 
     def run(self):
@@ -195,6 +257,9 @@ class ROSCollector:
                     String, "/BusinessAppReq_topic", reliable)
                 self.expression_message_type = Int32
                 self.expression_publisher = node.create_publisher(Int32, "/emoji/index", reliable)
+                self.head_message_type = Int16MultiArray
+                self.head_publisher = node.create_publisher(
+                    Int16MultiArray, "/ControlHeadMotion_topic", reliable)
 
             def subscribe(message_type, topic, callback, qos=best_effort):
                 return node.create_subscription(message_type, topic, callback, qos)
@@ -328,22 +393,20 @@ class ROSCollector:
             # Keep the subscription handles alive for the lifetime of the node.
             _ = subscriptions
             self.store.set_ros_status("online")
+            self.ready_event.set()
             LOG.info("ROS 2 collector started with %d subscriptions", len(subscriptions))
-            next_graph = 0.0
             while not self.stop_event.is_set() and rclpy.ok():
                 executor.spin_once(timeout_sec=0.2)
-                now = time.monotonic()
-                if now >= next_graph:
-                    next_graph = now + 2.0
-                    nodes = sorted(
-                        (namespace.rstrip("/") + "/" + name).replace("//", "/")
-                        for name, namespace in node.get_node_names_and_namespaces()
-                    )
-                    topics = {name: types for name, types in node.get_topic_names_and_types()}
-                    presence_topics = {item["presence_topic"] for item in self.store.config["sensors"].values()}
-                    presence_topics.update(item["name"] for item in self.store.config["topics"].values())
-                    publisher_counts = {topic: node.count_publishers(topic) for topic in presence_topics}
-                    self.store.update_graph(nodes, topics, publisher_counts)
+                if self.graph_request.is_set():
+                    self.graph_request.clear()
+                    try:
+                        self._collect_graph(node)
+                        self.graph_error = None
+                    except Exception as error:
+                        self.graph_error = str(error)
+                        LOG.exception("On-demand ROS graph refresh failed")
+                    finally:
+                        self.graph_complete.set()
             executor.shutdown()
         except Exception as error:
             LOG.exception("ROS 2 collector stopped")
@@ -354,6 +417,13 @@ class ROSCollector:
                 self.business_message_type = None
                 self.expression_publisher = None
                 self.expression_message_type = None
+                self.head_publisher = None
+                self.head_message_type = None
+            if self.graph_request.is_set():
+                self.graph_error = "ROS collector stopped"
+                self.graph_request.clear()
+            self.ready_event.set()
+            self.graph_complete.set()
             if self.node is not None:
                 try:
                     self.node.destroy_node()

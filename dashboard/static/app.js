@@ -1081,7 +1081,8 @@ function renderSensors() {
 
 function renderGraph() {
   const ros = stateView.state.ros;
-  text("graph-count", `${ros.node_count} 节点 · ${ros.topic_count} 话题 · 图每 2 秒刷新`);
+  const graphUpdated = ros.graph_last_update ? clock(ros.graph_last_update) : "尚未扫描";
+  text("graph-count", `${ros.node_count} 节点 · ${ros.topic_count} 话题 · 按需扫描 ${graphUpdated}`);
   const nodes = $("node-list"); nodes.replaceChildren();
   ros.nodes.forEach(name => { const chip = document.createElement("span"); chip.className = "node-chip"; chip.textContent = name; nodes.append(chip); });
   if (!ros.nodes.length) nodes.textContent = "等待 ROS 图发现";
