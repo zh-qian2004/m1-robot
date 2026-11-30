@@ -483,12 +483,12 @@ class ApproachController:
                            "cancelled" if cancelled else "failed", force=cancelled)
 
     def _retry_acquisition(self, op, reasons):
-        """Keep a prepared, stationary operation alive across brief LiDAR gaps."""
+        """Keep a prepared, stationary operation alive across brief sensor gaps."""
         # Capture sources publish independently.  These reasons describe a
         # transient absence of a synchronized pair, not a contradictory
         # target, so keep the robot stationary and retry within the same
         # bounded acquisition deadline.
-        retryable = {"scan_unavailable", "lidar_stale", "vision_stale",
+        retryable = {"scan_unavailable", "lidar_stale", "vision_stale", "head_pose_stale",
                      "sensor_time_mismatch", "range_history_unavailable",
                      "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered",
                      # The vendor producer is enabled immediately before

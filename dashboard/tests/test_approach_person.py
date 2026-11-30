@@ -310,7 +310,7 @@ class ApproachControllerTest(unittest.TestCase):
                 self.assertEqual(self.session.calls, [("start", 2)])
 
     def test_development_prelock_retries_transient_sensor_pairing_gap(self):
-        for transient_reason in ("sensor_time_mismatch", "range_history_unavailable"):
+        for transient_reason in ("sensor_time_mismatch", "range_history_unavailable", "head_pose_stale"):
             with self.subTest(reason=transient_reason):
                 clock = Clock()
                 ros, session, motion = Ros(clock), Session(), Motion()
