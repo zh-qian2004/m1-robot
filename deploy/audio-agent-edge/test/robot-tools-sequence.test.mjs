@@ -26,9 +26,13 @@ test('sequence tool exposes safe actions and submits them in one request', async
   const tools = new M1RobotTools({ dashboard })
   await tools.initialize()
   const definition = tools.definitions().find(item => item.name === 'm1_execute_sequence')
+  const singleDefinition = tools.definitions().find(item => item.name === 'm1_execute_action')
 
   assert.deepEqual(definition.inputSchema.properties.steps.items.properties.action_id.enum,
     ['head_up', 'wave_hand'])
+  assert.match(definition.description, /必须只调用一次本工具/)
+  assert.match(definition.description, /禁止拆成多个 m1_execute_action/)
+  assert.match(singleDefinition.description, /必须只调用一次 m1_execute_sequence/)
   const handled = await tools.handle({
     name: 'm1_execute_sequence',
     arguments: { steps: [{ action_id: 'head_up' }, { action_id: 'wave_hand' }] },

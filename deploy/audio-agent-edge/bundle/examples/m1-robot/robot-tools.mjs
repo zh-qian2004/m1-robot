@@ -687,9 +687,9 @@ export class M1RobotTools {
     definitions.splice(3, 0, ...vehicleTools)
     if (this.safeActionIds.length) {
       definitions.splice(3, 0,
-        tool('m1_execute_action', `${ACTION_ACK}提交一个已启用、无需二次确认的 M1 预编排动作。工具在厂商受理后立即返回 operation_id；completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
+        tool('m1_execute_action', `${ACTION_ACK}仅执行一个已启用、无需二次确认的 M1 预编排动作。若用户在同一句话中要求两个或更多动作按顺序执行，禁止调用本工具，必须只调用一次 m1_execute_sequence。工具在厂商受理后立即返回 operation_id；completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
       definitions.splice(4, 0,
-        tool('m1_execute_sequence', `${ACTION_ACK}把两个到八个已启用动作作为一个串行组合动作执行。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。`, sequenceSchema, 'auto', 1))
+        tool('m1_execute_sequence', `${ACTION_ACK}用户在同一句话中要求两个或更多动作按“先、再、然后、最后”或给定列表顺序执行时，必须只调用一次本工具，按原顺序填写 steps；禁止拆成多个 m1_execute_action，也禁止并行调用。支持两个到八个已启用动作。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。例如“先挥手，再把手臂复位”应提交 wave_hand、hand_reset 两步。`, sequenceSchema, 'auto', 1))
     }
     if (this.moveDirections.length) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,

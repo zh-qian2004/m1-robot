@@ -41,7 +41,9 @@ const actionSpeechConstraint = '立即调用动作工具。当动作需要明显
 const robotTools = await readReleaseFile('examples/m1-robot/robot-tools.mjs')
 const assistantProfile = await readReleaseFile('examples/m1-robot/profile/ASSISTANT.md')
 if (!robotTools.includes("tool('m1_execute_sequence'")
-  || !robotTools.includes("name === 'm1_execute_sequence'")) {
+  || !robotTools.includes("name === 'm1_execute_sequence'")
+  || !robotTools.includes('禁止拆成多个 m1_execute_action')
+  || !assistantProfile.includes('必须只调用一次 `m1_execute_sequence`')) {
   throw new Error('M1 serial action sequence tool is not present in the release')
 }
 if (!robotTools.includes(actionSpeechConstraint) || !assistantProfile.includes(actionSpeechConstraint)
