@@ -324,6 +324,46 @@ test('approach-caller falls back to bounded lateral and forward vendor moves whe
   assert.equal(dashboard.calls[1].options.durationMs, 1_500)
 })
 
+test('accepted approach falls back after asynchronous sensor acquisition blocks before motion', async () => {
+  const dashboard = dashboardFixture()
+  dashboard.approachPerson = async payload => {
+    dashboard.calls.push({ approach: payload })
+    return {
+      operation_id: 'approach-operation-acquiring', state: 'acquiring',
+      accepted: true, started: false, completion_confirmed: false,
+    }
+  }
+  dashboard.approachStatus = async operationId => ({
+    operation_id: operationId, state: 'blocked', accepted: true, started: false,
+    completion_confirmed: false, reason: 'range_history_unavailable',
+  })
+  dashboard.visionStatus = async () => ({
+    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
+  })
+  dashboard.visionPeople = async () => ({
+    available: true, stale: false, age_seconds: .1,
+    result: { source_frame_sequence: 15, source_width: 960, source_height: 544, tracks: [{
+      label: 'person', track_id: 10, track_state: 'confirmed', missed_frames: 0,
+      confidence: .9, bbox_normalized: { x1: .35, y1: .1, x2: .62, y2: .9 },
+    }] },
+  })
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+
+  const result = await tools.approachCallerForTurn({
+    turnId: 'turn-accepted-fallback', reason: '过来',
+  })
+
+  assert.equal(tools.approachLifecycle.startupMs, 10_000)
+  assert.equal(result.status, 'moving')
+  assert.equal(result.reason, 'coarse_visual_fallback')
+  assert.equal(result.direction, 'forward')
+  assert.equal(dashboard.calls.length, 2)
+  assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-accepted-fallback')
+  assert.equal(dashboard.calls[1].commandId, 'move_forward')
+  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+})
+
 test('local explicit approach intent moves toward the single stable visible caller', async () => {
   const dashboard = dashboardFixture()
   dashboard.motionCapabilities = async () => ({ commands: [

@@ -29,6 +29,20 @@ const COARSE_CALLER_MOVE_MS = Object.freeze({
   strafe_right: 700,
 })
 
+// FullPlan acquisition can be accepted before asynchronous sensor pairing
+// finishes.  These terminal reasons mean the base never started and the
+// existing single-person visual fallback may still provide useful motion.
+// Safety, charging and ownership failures are intentionally excluded.
+const COARSE_CALLER_ACQUISITION_FALLBACKS = new Set([
+  'head_pose_stale',
+  'lidar_stale',
+  'native_target_unavailable',
+  'range_history_unavailable',
+  'scan_unavailable',
+  'sensor_time_mismatch',
+  'vision_stale',
+])
+
 const VEHICLE_ACTIONS = Object.freeze({
   m1_mount_cart: {
     commandId: 'visual_get_on_car',
@@ -450,7 +464,12 @@ export class M1RobotTools {
     this.speakers = speakers
     this.textDisplay = textDisplay
     this.approachContext = new ApproachToolContext()
-    this.approachLifecycle = approachLifecycle || new ApproachLifecycle({ dashboard, publishEvent: publishApproachEvent })
+    // Dashboard's bounded sensor acquisition window is eight seconds after
+    // the synchronous head search returns.  Observe beyond that boundary so
+    // a terminal pre-motion result is not mistaken for indefinite searching.
+    this.approachLifecycle = approachLifecycle || new ApproachLifecycle({
+      dashboard, publishEvent: publishApproachEvent, startupMs: 10_000,
+    })
     // A voice tool call must acknowledge immediately.  Binding the completed
     // utterance and preparing the vendor target can take several seconds, so
     // keep that work in one background job per turn.  The deterministic path
@@ -880,9 +899,14 @@ export class M1RobotTools {
         })
         // The voice-facing call has only reported "searching".  Let the
         // lifecycle publish the later transition when movement really starts.
-        return summarizeCallerApproach(await this.approachLifecycle.startup(
+        const observed = await this.approachLifecycle.startup(
           operation, { startedReported: false },
-        ))
+        )
+        if (observed?.started !== true && observed?.state === 'blocked'
+          && COARSE_CALLER_ACQUISITION_FALLBACKS.has(observed?.reason)) {
+          return this.#coarseCallerMotion(reason)
+        }
+        return summarizeCallerApproach(observed)
       } catch (error) {
         if (!(error instanceof DashboardError)) throw error
         if (error.code === 'head_tracking_busy') {
