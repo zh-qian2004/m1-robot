@@ -27,6 +27,7 @@ from head_tracking import HeadTrackingController
 from head_command import HeadCommand
 from head_tracking_ros import HeadTrackingRosTransport
 from motion_control import MotionControlError, MotionController
+from motion_sequence import MotionSequenceController
 from ros_collector import ROSCollector
 from speaker_volume import SpeakerVolume, VolumeError
 from sound_localization_client import SoundLocalizationClient
@@ -190,6 +191,17 @@ class MotionCommandRequest(BaseModel):
     duration_ms: int | None = None
 
 
+class MotionSequenceStep(BaseModel):
+    action_id: str = Field(min_length=1, max_length=80)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class MotionSequenceRequest(BaseModel):
+    steps: list[MotionSequenceStep] = Field(min_length=2, max_length=8)
+    reason: str | None = Field(default=None, max_length=200)
+    client_request_id: str | None = Field(default=None, max_length=200)
+
+
 class MotionSimpleRequest(BaseModel):
     reason: str | None = None
     client_request_id: str | None = None
@@ -265,6 +277,7 @@ async def lifespan(_):
         SOUND_LOCALIZATION.stop()
         await asyncio.to_thread(HEAD_TRACKING.close)
         await asyncio.to_thread(HEAD_COMMAND.close)
+        await asyncio.to_thread(SEQUENCES.close)
         VISION.stop()
         TTS.stop()
         MOTION.shutdown()
@@ -779,6 +792,8 @@ def _speech_capture_timing():
 def _start_approach(payload, actor, control_epoch=None, vendor_head_search=None):
     with BASE_CONTROL_LOCK:
         _check_base_gate(control_epoch)
+        if SEQUENCES.active():
+            raise ApproachError("motion_busy", "A motion sequence is already in progress.")
         motion = MOTION.status()
         command = motion.get("command") or {}
         if motion.get("emergency", {}).get("active"):
@@ -838,9 +853,11 @@ async def approach_cancel(payload: ApproachCancelRequest):
         return _control_error(error)
 
 
-def _manual_motion(payload, actor, control_epoch=None):
+def _manual_motion(payload, actor, control_epoch=None, sequence_id=None):
     with BASE_CONTROL_LOCK:
         _check_base_gate(control_epoch)
+        if SEQUENCES.active() and SEQUENCES.snapshot().get("sequence_id") != sequence_id:
+            raise MotionControlError("A motion sequence is already in progress", 409, "sequence_busy")
         active = APPROACH.snapshot()
         if active.get("active"):
             stopped = APPROACH.cancel("manual motion override", wait=True)
@@ -863,6 +880,18 @@ def _manual_motion(payload, actor, control_epoch=None):
         _check_base_gate(control_epoch)
         return MOTION.command(payload.command_id, payload.client_request_id, payload.reason, actor,
                               payload.duration_ms / 1000.0 if payload.duration_ms is not None else None)
+
+
+def _execute_sequence_step(step, actor, control_epoch, sequence_id, index):
+    payload = MotionCommandRequest(
+        command_id=step["action_id"],
+        reason=step.get("reason") or "motion sequence step",
+        client_request_id=f"{sequence_id}:{index}",
+    )
+    return _manual_motion(payload, actor, control_epoch, sequence_id=sequence_id)
+
+
+SEQUENCES = MotionSequenceController(_execute_sequence_step, MOTION.status)
 
 
 @app.get("/api/audio/localization")
@@ -1085,6 +1114,11 @@ async def motion_status():
     return MOTION.status()
 
 
+@app.get("/api/motion/sequence/status")
+async def motion_sequence_status(sequence_id: str | None = None):
+    return SEQUENCES.snapshot(sequence_id)
+
+
 @app.get("/api/motion/history")
 async def motion_history(limit: int = 100):
     return MOTION.history(limit)
@@ -1106,6 +1140,44 @@ async def motion_command(payload: MotionCommandRequest, request: Request):
     return _command_result(result)
 
 
+@app.post("/api/motion/sequence")
+async def motion_sequence(payload: MotionSequenceRequest, request: Request):
+    steps = []
+    for item in payload.steps:
+        definition = MOTION.commands.get(item.action_id)
+        if (not definition or definition.get("dashboard_enabled") is False
+                or definition.get("interaction") == "hold"
+                or definition.get("confirmation") not in (None, "none")
+                or item.action_id in ("motion_stop", "emergency_stop")):
+            return JSONResponse(status_code=400, content={
+                "accepted": False,
+                "error": {"code": "action_not_available",
+                          "message": f"Action is not available in a sequence: {item.action_id}"},
+            })
+        steps.append({
+            "action_id": item.action_id,
+            "reason": item.reason or payload.reason or "voice agent motion sequence",
+        })
+    try:
+        with BASE_CONTROL_LOCK:
+            control_epoch = _base_epoch()
+            _check_base_gate(control_epoch)
+            if MOTION.motion.is_busy():
+                raise MotionControlError("A motion command is already in progress", 409, "motion_busy")
+            result = SEQUENCES.start(
+                steps, payload.reason, _actor(request), control_epoch,
+                payload.client_request_id,
+            )
+    except (MotionControlError, ApproachError) as error:
+        return _control_error(error)
+    except RuntimeError as error:
+        return JSONResponse(status_code=409, content={
+            "accepted": False,
+            "error": {"code": "sequence_busy", "message": str(error)},
+        })
+    return JSONResponse(status_code=202, content=result)
+
+
 async def _base_stop(request, payload, emergency=False):
     global BASE_CONTROL_EPOCH, BASE_STOP_INFLIGHT
     # A short independent gate lets STOP invalidate queued work immediately,
@@ -1113,6 +1185,7 @@ async def _base_stop(request, payload, emergency=False):
     with BASE_GATE_LOCK:
         BASE_CONTROL_EPOCH += 1
         BASE_STOP_INFLIGHT += 1
+    SEQUENCES.cancel(payload.reason or ("operator emergency stop" if emergency else "operator stop"))
     cancellation = asyncio.create_task(asyncio.to_thread(APPROACH.cancel,
         payload.reason or ("operator emergency stop" if emergency else "operator stop")))
     try:

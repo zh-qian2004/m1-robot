@@ -122,6 +122,32 @@ function summarizeOperation(result, { commandId, interaction, durationMs } = {})
   }
 }
 
+function summarizeSequence(result) {
+  const state = result?.state || result?.phase || 'unknown'
+  const steps = Array.isArray(result?.steps) ? result.steps.map(step => ({
+    index: step.index,
+    action_id: step.action_id,
+    state: step.state,
+    phase: step.phase ?? null,
+    operation_id: step.operation_id ?? null,
+  })) : []
+  return {
+    accepted: result?.accepted === true,
+    sequence_id: result?.sequence_id || result?.operation_id || null,
+    execution_state: state,
+    completion_confirmed: result?.completion_confirmed === true,
+    current_step_index: result?.current_step_index ?? null,
+    step_count: steps.length,
+    steps,
+    error: result?.error || null,
+    user_message_rule: state === 'completed'
+      ? 'The complete action sequence is confirmed finished.'
+      : state === 'failed' || state === 'cancelled'
+        ? 'Say briefly that the action sequence stopped; do not claim remaining steps ran.'
+        : 'The sequence has started; do not claim it has finished.',
+  }
+}
+
 function inferLocomotionMode(robot = {}) {
   const wheelSpeeds = [robot.left_wheel_speed, robot.right_wheel_speed]
     .filter(value => Number.isFinite(Number(value)))
@@ -529,6 +555,29 @@ export class M1RobotTools {
       required: ['action_id'],
       additionalProperties: false,
     }
+    const sequenceSchema = {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array', minItems: 2, maxItems: 8,
+          items: {
+            type: 'object',
+            properties: {
+              action_id: {
+                type: 'string',
+                ...(this.safeActionIds.length ? { enum: this.safeActionIds } : {}),
+              },
+              reason: { type: 'string', maxLength: 200 },
+            },
+            required: ['action_id'],
+            additionalProperties: false,
+          },
+        },
+        reason: { type: 'string', maxLength: 200 },
+      },
+      required: ['steps'],
+      additionalProperties: false,
+    }
     const definitions = [
       tool('m1_get_state', '查询 M1 机器人的当前电量、姿态、传感器、运动和故障状态。仅在用户明确询问当前状态时调用；禁止把本工具用作任何动作的前置检查，动作工具会自行完成安全预检查。'),
       tool('m1_get_motion_status', '查询当前运动命令、急停和运动观测。M1 可处于步态或轮式模式：步态模式下轮速不适用；“遥测未确认”不代表机器人没有移动。'),
@@ -639,6 +688,8 @@ export class M1RobotTools {
     if (this.safeActionIds.length) {
       definitions.splice(3, 0,
         tool('m1_execute_action', `${ACTION_ACK}提交一个已启用、无需二次确认的 M1 预编排动作。工具在厂商受理后立即返回 operation_id；completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
+      definitions.splice(4, 0,
+        tool('m1_execute_sequence', `${ACTION_ACK}把两个到八个已启用动作作为一个串行组合动作执行。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。`, sequenceSchema, 'auto', 1))
     }
     if (this.moveDirections.length) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
@@ -680,6 +731,9 @@ export class M1RobotTools {
         additionalProperties: false,
       }))
     }
+    definitions.push(tool('m1_get_sequence_status', '查询当前或指定组合动作的执行状态。只有 completion_confirmed=true 才能说整组动作已完成。', {
+      type: 'object', properties: { sequence_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
+    }))
     definitions.push(tool('m1_get_approach_status', '查询靠近指定说话人的本机闭环操作。只在 outcome 确认到达时说明已到达；blocked、needs_target、失败或取消均不能当作到达。', {
       type: 'object', properties: { operation_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
     }))
@@ -710,6 +764,9 @@ export class M1RobotTools {
       else if (name === 'm1_manage_speaker' && this.speakers) output = await this.speakers.manage(args)
       else if (name === 'm1_list_actions') output = { commands: this.commands }
       else if (name === 'm1_execute_action') output = await this.#executeAction(args)
+      else if (name === 'm1_execute_sequence') output = await this.#executeSequence(args)
+      else if (name === 'm1_get_sequence_status') output = summarizeSequence(
+        await this.dashboard.motionSequenceStatus(args.sequence_id))
       else if (Object.hasOwn(VEHICLE_ACTIONS, name)) output = await this.#executeVehicleAction(name, args)
       else if (name === 'm1_approach_caller') output = await this.#approachCaller(args)
       else if (name === 'm1_move') output = await this.#move(args)
@@ -747,6 +804,21 @@ export class M1RobotTools {
       commandId: args.action_id,
       interaction: command?.interaction || 'trigger',
     })
+  }
+
+  async #executeSequence(args) {
+    if (!Array.isArray(args.steps) || args.steps.length < 2 || args.steps.length > 8) {
+      throw new DashboardError('invalid_sequence', 'A sequence requires two to eight actions')
+    }
+    for (const step of args.steps) {
+      if (!this.safeActionIds.includes(step?.action_id)) {
+        throw new DashboardError('action_not_available', `Action is not available to the voice agent: ${step?.action_id}`)
+      }
+    }
+    const result = await this.dashboard.sequence(args.steps, {
+      reason: args.reason || 'qwen audio agent motion sequence',
+    })
+    return summarizeSequence(result)
   }
 
   async #approachPerson(args) {

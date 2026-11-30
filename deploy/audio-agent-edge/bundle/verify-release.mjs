@@ -40,6 +40,10 @@ if (!approachIntent.includes('approachCallerForTurn')
 const actionSpeechConstraint = '立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
 const robotTools = await readReleaseFile('examples/m1-robot/robot-tools.mjs')
 const assistantProfile = await readReleaseFile('examples/m1-robot/profile/ASSISTANT.md')
+if (!robotTools.includes("tool('m1_execute_sequence'")
+  || !robotTools.includes("name === 'm1_execute_sequence'")) {
+  throw new Error('M1 serial action sequence tool is not present in the release')
+}
 if (!robotTools.includes(actionSpeechConstraint) || !assistantProfile.includes(actionSpeechConstraint)
   || robotTools.includes('好，我现在执行') || assistantProfile.includes('好，我先找一下你')) {
   throw new Error('M1 actions must use the non-scripted speech constraint')

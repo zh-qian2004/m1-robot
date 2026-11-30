@@ -123,6 +123,10 @@ export class DashboardClient {
     return this.request('/api/approach/status' + (operationId ? `?operation_id=${encodeURIComponent(operationId)}` : ''), options)
   }
   motionStatus() { return this.request('/api/motion/status') }
+  motionSequenceStatus(sequenceId) {
+    const query = sequenceId ? `?sequence_id=${encodeURIComponent(sequenceId)}` : ''
+    return this.request(`/api/motion/sequence/status${query}`)
+  }
   motionCapabilities() { return this.request('/api/motion/capabilities') }
   vehicleStatus() { return this.request('/api/vehicle/status') }
   visionStatus() { return this.request('/api/vision/status') }
@@ -161,6 +165,14 @@ export class DashboardClient {
         client_request_id: clientRequestId,
         ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
       },
+    })
+  }
+  sequence(steps, {
+    reason = 'qwen audio agent motion sequence', clientRequestId = randomUUID(),
+  } = {}) {
+    return this.request('/api/motion/sequence', {
+      method: 'POST',
+      body: { steps, reason, client_request_id: clientRequestId },
     })
   }
   stop({ reason = 'qwen audio agent stop', clientRequestId = randomUUID() } = {}) {
