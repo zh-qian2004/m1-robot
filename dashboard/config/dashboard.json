@@ -192,12 +192,14 @@
   },
   "sound_gaze": {
     "enabled": true,
-    "poll_interval_seconds": 0.2,
+    "poll_interval_seconds": 0.1,
     "max_observation_age_ms": 700,
     "confirm_tolerance_deg": 15,
-    "deadband_deg": 10,
-    "max_step_deg": 12,
-    "min_command_interval_seconds": 0.5,
+    "deadband_deg": 4,
+    "max_step_deg": 4,
+    "min_command_interval_seconds": 0.1,
+    "target_filter_alpha": 0.35,
+    "playback_check_interval_seconds": 0.5,
     "pitch_command_deg": 25
   },
   "sensors": {

@@ -94,6 +94,29 @@ class SoundGazeTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "sound_behind_not_supported")
 
+    def test_confirmed_target_continues_in_small_feedback_steps(self):
+        controller = SoundGazeController(
+            lambda: self.sound, lambda: self.pose,
+            lambda **kwargs: self.moves.append(kwargs) or {"accepted": True},
+            lambda: False, lambda: self.control,
+            {"enabled": True, "poll_interval_seconds": .1, "deadband_deg": 4,
+             "max_step_deg": 4, "min_command_interval_seconds": .1,
+             "pitch_command_deg": 25}, clock=self.clock)
+        self.observation("a", 30)
+        controller.tick()
+        self.observation("b", 30)
+        controller.tick()
+        self.assertEqual(self.moves[-1]["yaw"], 4)
+
+        # The same localization frame remains fresh while head feedback moves.
+        # Continue the trajectory without waiting for another confirmation pair.
+        self.clock.value += .11
+        self.pose["head_yaw"] = 4
+        controller.tick()
+        self.assertEqual(self.moves[-1]["yaw"], 8)
+        self.assertEqual(len(self.moves), 2)
+        self.assertEqual(controller.snapshot()["tracking_target"]["yaw_deg"], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

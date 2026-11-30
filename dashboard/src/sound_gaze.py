@@ -32,8 +32,11 @@ class SoundGazeController:
         self.max_age_ms = min(1500., max(100., float(config.get("max_observation_age_ms", 700))))
         self.confirm_tolerance_deg = min(30., max(5., float(config.get("confirm_tolerance_deg", 15))))
         self.deadband_deg = min(20., max(3., float(config.get("deadband_deg", 10))))
-        self.max_step_deg = min(25., max(5., float(config.get("max_step_deg", 12))))
-        self.min_command_interval = min(2., max(.2, float(config.get("min_command_interval_seconds", .5))))
+        self.max_step_deg = min(25., max(1., float(config.get("max_step_deg", 4))))
+        self.min_command_interval = min(2., max(.08, float(config.get("min_command_interval_seconds", .1))))
+        self.target_filter_alpha = min(1., max(.05, float(config.get("target_filter_alpha", .35))))
+        self.playback_check_interval = min(2., max(.2, float(
+            config.get("playback_check_interval_seconds", .5))))
         self.pitch_deg = float(config.get("pitch_command_deg", 25.))
         if not -33 <= self.pitch_deg <= 38:
             raise ValueError("sound gaze pitch must be within head command limits")
@@ -48,6 +51,9 @@ class SoundGazeController:
         self.last_observation_id = None
         self.last_command_mono = float("-inf")
         self.last_command = None
+        self.tracking_target = None
+        self.last_playback_check_mono = float("-inf")
+        self.last_playback_active = False
         self.last_error = None
         self.metrics = {"polls": 0, "fresh_observations": 0, "confirmed_observations": 0,
                         "commands": 0, "command_errors": 0, "playback_checks": 0}
@@ -71,6 +77,7 @@ class SoundGazeController:
                 with self.lock:
                     self.yielded_until = max(self.yielded_until, self.clock() + float(seconds))
                     self.pending = None
+                    self.tracking_target = None
 
     def _set_state(self, state, reason):
         with self.lock:
@@ -126,6 +133,7 @@ class SoundGazeController:
         if sound is None:
             with self.lock:
                 self.pending = None
+                self.tracking_target = None
             if self.reason != "sound_behind_not_supported":
                 self._set_state("idle", "waiting_for_sound")
             return
@@ -135,28 +143,55 @@ class SoundGazeController:
         if blocked:
             with self.lock:
                 self.pending = None
+                self.tracking_target = None
             self._set_state("blocked", blocked)
             return
         with self.lock:
-            if sound["id"] == self.last_observation_id:
-                return
-            self.last_observation_id = sound["id"]
-            self.metrics["fresh_observations"] += 1
-            pending = copy.deepcopy(self.pending)
-            if pending is None or abs(angular_error(sound["azimuth_deg"], pending["azimuth_deg"])) > self.confirm_tolerance_deg:
+            is_new = sound["id"] != self.last_observation_id
+            if is_new:
+                self.last_observation_id = sound["id"]
+                self.metrics["fresh_observations"] += 1
+                pending = copy.deepcopy(self.pending)
+                if (pending is None or abs(angular_error(
+                        sound["azimuth_deg"], pending["azimuth_deg"])) > self.confirm_tolerance_deg):
+                    self.pending = sound
+                    self.tracking_target = None
+                    self._set_state("confirming", "waiting_for_consistent_direction")
+                    return
                 self.pending = sound
-                self._set_state("confirming", "waiting_for_consistent_direction")
-                return
-            self.pending = sound
-            self.metrics["confirmed_observations"] += 1
+                self.metrics["confirmed_observations"] += 1
+                desired = max(-38., min(38., sound["azimuth_deg"]))
+                if self.tracking_target is not None:
+                    previous = self.tracking_target["yaw_deg"]
+                    desired = previous + self.target_filter_alpha * angular_error(desired, previous)
+                self.tracking_target = {
+                    "yaw_deg": max(-38., min(38., desired)),
+                    "updated_mono": self.clock(),
+                    "sound": copy.deepcopy(sound),
+                }
+            tracking_target = copy.deepcopy(self.tracking_target)
+        if tracking_target is None:
+            return
         with self.lock:
             if self.clock() - self.last_command_mono < self.min_command_interval:
                 self._set_state("tracking", "command_rate_limited")
                 return
         try:
+            now = self.clock()
             with self.lock:
-                self.metrics["playback_checks"] += 1
-            if self.playback_reader():
+                check_playback = now - self.last_playback_check_mono >= self.playback_check_interval
+            if check_playback:
+                active = bool(self.playback_reader())
+                with self.lock:
+                    self.metrics["playback_checks"] += 1
+                    self.last_playback_check_mono = self.clock()
+                    self.last_playback_active = active
+            else:
+                with self.lock:
+                    active = self.last_playback_active
+            if active:
+                with self.lock:
+                    self.tracking_target = None
                 self._set_state("blocked", "playback")
                 return
         except Exception as error:
@@ -165,7 +200,7 @@ class SoundGazeController:
             self._set_state("blocked", "playback_status_unavailable")
             return
         current = float(observation["head_yaw"])
-        desired = max(-38., min(38., sound["azimuth_deg"]))
+        desired = tracking_target["yaw_deg"]
         error = desired - current
         if abs(error) <= self.deadband_deg:
             self._set_state("aligned", "within_deadband")
@@ -178,7 +213,9 @@ class SoundGazeController:
             with self.lock:
                 self.last_command_mono = self.clock()
                 self.last_command = {"target_yaw_deg": target, "target_pitch_deg": self.pitch_deg,
-                                     "sound": copy.deepcopy(sound), "receipt": copy.deepcopy(receipt)}
+                                     "sound": copy.deepcopy(tracking_target["sound"]),
+                                     "filtered_target_yaw_deg": desired,
+                                     "receipt": copy.deepcopy(receipt)}
                 self.last_error = None
                 self.metrics["commands"] += 1
             self._set_state("tracking", "head_command_submitted")
@@ -206,6 +243,7 @@ class SoundGazeController:
         with self.lock:
             return {"enabled": self.enabled, "state": self.state, "reason": self.reason,
                     "pending": copy.deepcopy(self.pending),
+                    "tracking_target": copy.deepcopy(self.tracking_target),
                     "last_command": copy.deepcopy(self.last_command),
                     "last_error": self.last_error, "metrics": copy.deepcopy(self.metrics),
                     "yielded": self.clock() < self.yielded_until,
@@ -215,4 +253,6 @@ class SoundGazeController:
                                "deadband_deg": self.deadband_deg,
                                "max_step_deg": self.max_step_deg,
                                "min_command_interval_seconds": self.min_command_interval,
+                               "target_filter_alpha": self.target_filter_alpha,
+                               "playback_check_interval_seconds": self.playback_check_interval,
                                "pitch_command_deg": self.pitch_deg}}
