@@ -146,12 +146,12 @@ class SoundGazeTest(unittest.TestCase):
             lambda: False, lambda: self.control,
             {"enabled": True, "poll_interval_seconds": .1, "deadband_deg": 4,
              "max_step_deg": 76, "min_command_interval_seconds": .1,
-             "pitch_command_deg": 35}, clock=self.clock)
+             "pitch_command_deg": -25}, clock=self.clock)
         self.observation("a", 30)
         controller.tick()
         self.observation("b", 30)
         controller.tick()
-        self.assertEqual([(move["yaw"], move["pitch"]) for move in self.moves], [(30, 35)])
+        self.assertEqual([(move["yaw"], move["pitch"]) for move in self.moves], [(30, -25)])
 
         # Stale feedback at the old pose must not cause repeated endpoint
         # publications; the vendor controller is already executing it.
