@@ -78,3 +78,74 @@ test('Dashboard client posts a sequence and reads its status', async () => {
   assert.equal(requests[1].url,
     'http://dashboard.local/api/motion/sequence/status?sequence_id=sequence-1')
 })
+
+
+test('move tool forwards a requested forward distance without a time stop', async () => {
+  const calls = []
+  const dashboard = {
+    async motionCapabilities() {
+      return { commands: [
+        { id: 'move_forward', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
+        { id: 'strafe_left', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
+      ] }
+    },
+    async currentState() {
+      return {
+        battery: { is_charging: false, on_charger_raw: 0 },
+        business: { is_on_car: 1 },
+      }
+    },
+    async command(commandId, options) {
+      calls.push({ commandId, options })
+      return {
+        accepted: true, request_id: 'distance-1', command_id: commandId,
+        distance_m: options.distanceM, duration_ms: 10_000,
+      }
+    },
+  }
+  const tools = new M1RobotTools({ dashboard })
+  await tools.initialize()
+  const definition = tools.definitions().find(item => item.name === 'm1_move')
+  assert.equal(definition.inputSchema.properties.distance_m.maximum, 3)
+
+  const handled = await tools.handle({
+    name: 'm1_move', arguments: { direction: 'forward', distance_m: 1 },
+  })
+
+  assert.equal(handled.status, 'completed')
+  assert.deepEqual(calls, [{
+    commandId: 'move_forward',
+    options: { reason: 'qwen audio agent bounded move forward', distanceM: 1 },
+  }])
+  assert.equal(handled.output.distance_m, 1)
+  assert.equal(handled.output.stop_basis, 'wheel_mileage')
+
+  const rejected = await tools.handle({
+    name: 'm1_move', arguments: { direction: 'strafe_left', distance_m: 0.5 },
+  })
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.error.code, 'distance_not_supported')
+})
+
+
+test('Dashboard client includes distance_m in a motion command', async () => {
+  const requests = []
+  const client = new DashboardClient({
+    baseUrl: 'http://dashboard.local',
+    fetchImpl: async (url, options) => {
+      requests.push({ url: String(url), options })
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+
+  await client.command('move_forward', {
+    reason: 'one metre', clientRequestId: 'distance-client-1', distanceM: 1,
+  })
+
+  assert.deepEqual(JSON.parse(requests[0].options.body), {
+    command_id: 'move_forward', reason: 'one metre',
+    client_request_id: 'distance-client-1', distance_m: 1,
+  })
+})

@@ -285,6 +285,8 @@ class MotionStateTests(unittest.TestCase):
             "fall_state": 0,
             "left_wheel_speed": 0,
             "right_wheel_speed": 0,
+            "left_wheel_mileage_raw": 1000,
+            "right_wheel_mileage_raw": 1000,
             "head_yaw": 0.0,
             "head_pitch": 0.0,
             "joint_angles": [0.0] * 20,
@@ -553,10 +555,12 @@ class FakeStore:
             "fall_state": 0,
             "left_wheel_speed": 0,
             "right_wheel_speed": 0,
+            "left_wheel_mileage_raw": 1000,
+            "right_wheel_mileage_raw": 1000,
             "head_yaw": 0.0,
             "head_pitch": 0.0,
             "joint_angles": [0.0] * 20,
-            "ages": {},
+            "ages": {"vehicle": 0.0},
         }
 
     def motion_observation(self):
@@ -643,6 +647,38 @@ class ControllerTests(unittest.TestCase):
                 "move_forward", str(uuid.uuid4()), "test", "unit", duration_seconds=0.1,
             )
         self.assertEqual(context.exception.code, "invalid_duration")
+
+    def test_forward_distance_uses_wheel_mileage_and_stops_at_target(self):
+        result = self.controller.command(
+            "move_forward", str(uuid.uuid4()), "test", "unit", distance_m=1.0,
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["distance_m"], 1.0)
+        self.assertEqual(result["duration_ms"], 10_000)
+        self.store.observation.update({
+            "left_wheel_mileage_raw": 1980,
+            "right_wheel_mileage_raw": 2020,
+        })
+        request_id = self.controller.motion.update_distance_progress(self.store.motion_observation())
+        self.assertEqual(request_id, result["request_id"])
+        self.controller._auto_stop(request_id, reason="distance target reached")
+        self.assertIn(("command", "MOTION_STOP"), self.vendor.calls)
+        command = self.controller.motion.snapshot()["command"]
+        self.assertEqual(command["distance_travelled_m"], 1.0)
+        self.assertTrue(command["stop_requested"])
+
+    def test_distance_rejects_strafe_and_stale_mileage(self):
+        with self.assertRaises(MotionControlError) as context:
+            self.controller.command(
+                "strafe_left", str(uuid.uuid4()), "test", "unit", distance_m=0.5,
+            )
+        self.assertEqual(context.exception.code, "distance_not_supported")
+        self.store.observation["ages"]["vehicle"] = 2.0
+        with self.assertRaises(MotionControlError) as context:
+            self.controller.command(
+                "move_forward", str(uuid.uuid4()), "test", "unit", distance_m=0.5,
+            )
+        self.assertEqual(context.exception.code, "distance_feedback_unavailable")
 
     def test_disabled_frontend_command_is_rejected(self):
         with self.assertRaises(MotionControlError) as context:

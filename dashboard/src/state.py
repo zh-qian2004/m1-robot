@@ -569,6 +569,8 @@ class StateStore:
             "fall_state": motion.get("fall_state"),
             "left_wheel_speed": vehicle.get("left_speed_raw"),
             "right_wheel_speed": vehicle.get("right_speed_raw"),
+            "left_wheel_mileage_raw": vehicle.get("left_mileage_raw"),
+            "right_wheel_mileage_raw": vehicle.get("right_mileage_raw"),
             "head_yaw": head.get("yaw"),
             "head_pitch": head.get("pitch"),
             "joint_angles": joints,

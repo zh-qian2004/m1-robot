@@ -189,6 +189,7 @@ class MotionCommandRequest(BaseModel):
     reason: str | None = None
     client_request_id: str | None = None
     duration_ms: int | None = None
+    distance_m: float | None = Field(default=None, ge=0.05, le=3.0)
 
 
 class MotionSequenceStep(BaseModel):
@@ -880,7 +881,8 @@ def _manual_motion(payload, actor, control_epoch=None, sequence_id=None):
             SOUND_GAZE.yield_head(float(definition.get("timeout_seconds", 10)) + 1)
         _check_base_gate(control_epoch)
         return MOTION.command(payload.command_id, payload.client_request_id, payload.reason, actor,
-                              payload.duration_ms / 1000.0 if payload.duration_ms is not None else None)
+                              payload.duration_ms / 1000.0 if payload.duration_ms is not None else None,
+                              payload.distance_m)
 
 
 def _execute_sequence_step(step, actor, control_epoch, sequence_id, index):

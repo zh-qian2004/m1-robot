@@ -134,9 +134,12 @@ class MotionController:
 
     # -- command dispatch ------------------------------------------------
     def command(self, command_id, client_request_id=None, reason=None, actor="unknown",
-                duration_seconds=None):
+                duration_seconds=None, distance_m=None):
         command_def = self._lookup(command_id)
         duration_seconds = self._validate_duration(command_def, duration_seconds)
+        distance_control = self._validate_distance(command_def, distance_m)
+        if distance_control and duration_seconds is None:
+            duration_seconds = float(self.meta.get("max_hold_seconds", 10))
         reason = (reason or "dashboard manual control")[:500]
         if client_request_id:
             client_request_id = str(client_request_id)[:64]
@@ -151,6 +154,7 @@ class MotionController:
             self.motion.begin(
                 command_def, request_id, client_request_id, reason,
                 hold_seconds=duration_seconds,
+                distance_control=distance_control,
             )
             if command_def.get("interaction") == "hold":
                 self._active_hold = {"request_id": request_id, "command_id": command_id}
@@ -163,6 +167,7 @@ class MotionController:
             "vendor_command": command_def["vendor_command"],
             "interaction": command_def.get("interaction"),
             "duration_ms": round(duration_seconds * 1000) if duration_seconds is not None else None,
+            "distance_m": distance_m,
             "reason": reason,
             "actor": actor,
         })
@@ -203,8 +208,12 @@ class MotionController:
         })
         result = self._success_response(
             command_id, command_def, request_id, client_request_id, response,
-            extra={"duration_ms": round(duration_seconds * 1000)}
-            if duration_seconds is not None else None,
+            extra={
+                **({"duration_ms": round(duration_seconds * 1000)}
+                   if duration_seconds is not None else {}),
+                **({"distance_m": float(distance_m), "distance_source": "wheel_mileage"}
+                   if distance_control else {}),
+            } or None,
         )
         self._idempotent_store(client_request_id, command_id, result)
         return result
@@ -452,6 +461,56 @@ class MotionController:
             )
         return duration
 
+    def _validate_distance(self, command_def, distance_m):
+        if distance_m is None:
+            return None
+        if command_def.get("id") not in {"move_forward", "move_backward"}:
+            raise MotionControlError(
+                "distance_m is currently supported only for forward/backward movement",
+                400, "distance_not_supported",
+            )
+        settings = self.meta.get("wheel_mileage_distance_control") or {}
+        if not settings.get("enabled"):
+            raise MotionControlError(
+                "wheel mileage distance control is not enabled",
+                409, "distance_control_unavailable",
+            )
+        try:
+            target = float(distance_m)
+            scale = float(settings.get("m_per_count"))
+        except (TypeError, ValueError):
+            raise MotionControlError(
+                "distance_m and wheel mileage scale must be numeric",
+                400, "invalid_distance",
+            )
+        maximum = float(settings.get("max_distance_m", 3.0))
+        if target < 0.05 or target > maximum or scale <= 0:
+            raise MotionControlError(
+                f"distance_m must be between 0.05 and {maximum}",
+                400, "invalid_distance",
+            )
+        observation = self._observation()
+        age = (observation.get("ages") or {}).get("vehicle")
+        max_age = float(settings.get("max_feedback_age_seconds", 0.5))
+        left = observation.get("left_wheel_mileage_raw")
+        right = observation.get("right_wheel_mileage_raw")
+        if (not isinstance(left, (int, float)) or not isinstance(right, (int, float))
+                or not isinstance(age, (int, float)) or age > max_age):
+            raise MotionControlError(
+                "fresh left/right wheel mileage feedback is required for distance control",
+                409, "distance_feedback_unavailable",
+            )
+        return {
+            "target_m": target,
+            "baseline": {"left": left, "right": right},
+            "metadata": {
+                "source": "wheel_mileage",
+                "m_per_count": scale,
+                "scale_verified": bool(settings.get("scale_verified", False)),
+                "scale_basis": settings.get("scale_basis"),
+            },
+        }
+
     # -- health monitor --------------------------------------------------
     def _health_loop(self):
         counter = 0
@@ -498,6 +557,9 @@ class MotionController:
             try:
                 observation = self._observation()
                 self.motion.tick(observation)
+                distance_reached = self.motion.update_distance_progress(observation)
+                if distance_reached:
+                    self._auto_stop(distance_reached, reason="distance target reached")
                 expired = self.motion.hold_expired()
                 if expired:
                     self._auto_stop(expired)
@@ -508,10 +570,10 @@ class MotionController:
                 LOG.exception("motion monitor tick failed")
             self._stop_event.wait(0.1)
 
-    def _auto_stop(self, request_id):
-        LOG.warning("hold timeout reached for %s; sending MOTION_STOP", request_id)
+    def _auto_stop(self, request_id, reason="hold timeout"):
+        LOG.warning("%s for %s; sending MOTION_STOP", reason, request_id)
         self.motion.note_stop_requested(request_id)
-        self._audit("auto_stop", {"request_id": request_id, "reason": "hold timeout"})
+        self._audit("auto_stop", {"request_id": request_id, "reason": reason})
         try:
             response = self.vendor.send_command("MOTION_STOP", str(uuid.uuid4()))
         except VendorControlError as error:

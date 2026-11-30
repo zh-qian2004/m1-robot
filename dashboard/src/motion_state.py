@@ -130,7 +130,7 @@ class MotionState:
 
     # -- command lifecycle ----------------------------------------------
     def begin(self, command_def, request_id, client_request_id=None, reason=None, now_mono=None,
-              hold_seconds=None):
+              hold_seconds=None, distance_control=None):
         now = time.time()
         now_mono = now_mono if now_mono is not None else time.monotonic()
         with self._lock:
@@ -144,6 +144,7 @@ class MotionState:
             hold_duration = timeout
             if command_def.get("interaction") == "hold" and hold_seconds is not None:
                 hold_duration = float(hold_seconds)
+                timeout = max(timeout, hold_duration + 2.0)
             observation_timeout = self._observation_timeout(
                 command_def, max(timeout, hold_duration))
             command = {
@@ -172,6 +173,9 @@ class MotionState:
                 "timeout_seconds": timeout,
                 "hold_duration_seconds": hold_duration
                 if command_def.get("interaction") == "hold" else None,
+                "distance_target_m": (distance_control or {}).get("target_m"),
+                "distance_travelled_m": 0.0 if distance_control else None,
+                "distance_control": copy.deepcopy((distance_control or {}).get("metadata")),
                 "observation_timeout_seconds": observation_timeout,
                 "expects_motion": expects_motion,
                 "observation_result": "pending" if expects_motion else "not_required",
@@ -190,6 +194,7 @@ class MotionState:
                 "_effect": copy.deepcopy(command_def.get("physical_effect") or {}),
                 "_completion": copy.deepcopy(command_def.get("completion_signal")),
                 "_completion_runtime": {},
+                "_distance_baseline": copy.deepcopy((distance_control or {}).get("baseline")),
             }
             if command_def.get("interaction") == "hold":
                 command["_hold_deadline_mono"] = now_mono + hold_duration
@@ -198,6 +203,35 @@ class MotionState:
             self._emit("dashboard", "created", f"{command['display_name']} created",
                        request_id=request_id, command_id=command["command_id"])
             return copy.deepcopy(self._public_command(command))
+
+    def update_distance_progress(self, observation):
+        """Update encoder-based straight-line travel and return a stop request when due."""
+        with self._lock:
+            command = self.command
+            if (not command or command.get("phase") in FINAL_PHASES
+                    or command.get("stop_requested")
+                    or command.get("distance_target_m") is None):
+                return None
+            baseline = command.get("_distance_baseline") or {}
+            left = observation.get("left_wheel_mileage_raw")
+            right = observation.get("right_wheel_mileage_raw")
+            if not all(isinstance(value, (int, float)) for value in (
+                    baseline.get("left"), baseline.get("right"), left, right)):
+                return None
+            metadata = command.get("distance_control") or {}
+            scale = metadata.get("m_per_count")
+            if not isinstance(scale, (int, float)) or scale <= 0:
+                return None
+            travelled = ((abs(left - baseline["left"]) + abs(right - baseline["right"])) / 2.0) * scale
+            # Ignore an implausible counter reset/wrap; the independent hold deadline
+            # remains the bounded-motion stop path.
+            if travelled > max(10.0, float(command["distance_target_m"]) * 5.0):
+                return None
+            command["distance_travelled_m"] = round(travelled, 4)
+            command["last_update"] = time.time()
+            if travelled >= float(command["distance_target_m"]):
+                return command["request_id"]
+            return None
 
     def mark_sending(self):
         self._enter_phase("sending", "request sent to vendor service", source="dashboard")
@@ -468,6 +502,8 @@ class MotionState:
                 "fall_state": observation.get("fall_state"),
                 "left_wheel_speed": observation.get("left_wheel_speed"),
                 "right_wheel_speed": observation.get("right_wheel_speed"),
+                "left_wheel_mileage_raw": observation.get("left_wheel_mileage_raw"),
+                "right_wheel_mileage_raw": observation.get("right_wheel_mileage_raw"),
                 "linear_velocity_x": observation.get("linear_velocity_x"),
                 "angular_rate_z": observation.get("angular_rate_z"),
                 "head_yaw": observation.get("head_yaw"),

@@ -702,11 +702,12 @@ export class M1RobotTools {
     }
     if (this.moveDirections.length) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_move', `${ACTION_ACK}普通方向移动直接调用本工具，不要预先调用 m1_get_vehicle_status 或 m1_get_state；本工具内部完成充电和在车模式安全预检查。轮式小车模式支持前进、后退及向左/向右平移，但原地左右转会被拒绝。Dashboard 按 duration_ms 在后台自动停止。厂商受理后立即返回；completion_confirmed=false 时只能说已开始运动。步态模式下轮速为 0 不是失败。`, {
+        tool('m1_move', `${ACTION_ACK}普通方向移动直接调用本工具，不要预先调用 m1_get_vehicle_status 或 m1_get_state；本工具内部完成充电和在车模式安全预检查。用户明确要求前进或后退多少米时填写 distance_m，Dashboard 按左右轮累计里程增量闭环停止；当前计数到米的比例仍待实车标定。横移不支持 distance_m，继续按 duration_ms 限时停止。厂商受理后立即返回；completion_confirmed=false 时只能说已开始运动。步态模式下轮速为 0 不是失败。`, {
           type: 'object',
           properties: {
             direction: { type: 'string', enum: this.moveDirections },
             duration_ms: { type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: this.maxMoveMs },
+            distance_m: { type: 'number', minimum: 0.05, maximum: 3, description: '仅前进/后退可用；按轮累计里程闭环停止的目标距离（米）' },
             reason: { type: 'string', maxLength: 200 },
           },
           required: ['direction'],
@@ -883,16 +884,21 @@ export class M1RobotTools {
       throw new DashboardError('invalid_direction', `Unsupported or unavailable direction: ${args.direction}`)
     }
     await this.#assertLocomotionAllowed(args.direction)
+    const distanceM = args.distance_m === undefined ? undefined : Number(args.distance_m)
+    if (distanceM !== undefined && !['forward', 'backward'].includes(args.direction)) {
+      throw new DashboardError('distance_not_supported', 'distance_m is supported only for forward/backward movement')
+    }
     const durationMs = Math.min(this.maxMoveMs, Math.max(200, Number(args.duration_ms) || this.maxMoveMs))
     const result = await this.dashboard.command(commandId, {
       reason: args.reason || `qwen audio agent bounded move ${args.direction}`,
-      durationMs,
+      ...(distanceM === undefined ? { durationMs } : { distanceM }),
     })
     return {
       ...summarizeOperation(result, { commandId, interaction: 'hold', durationMs }),
       direction: args.direction,
       safety_owner: 'dashboard',
       automatic_stop: true,
+      ...(distanceM === undefined ? {} : { distance_m: distanceM, stop_basis: 'wheel_mileage' }),
     }
   }
 

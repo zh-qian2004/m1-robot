@@ -155,7 +155,7 @@ export class DashboardClient {
     })
   }
   command(commandId, {
-    reason = 'qwen audio agent tool call', clientRequestId = randomUUID(), durationMs,
+    reason = 'qwen audio agent tool call', clientRequestId = randomUUID(), durationMs, distanceM,
   } = {}) {
     return this.request('/api/motion/command', {
       method: 'POST',
@@ -164,6 +164,7 @@ export class DashboardClient {
         reason,
         client_request_id: clientRequestId,
         ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
+        ...(distanceM === undefined ? {} : { distance_m: distanceM }),
       },
     })
   }

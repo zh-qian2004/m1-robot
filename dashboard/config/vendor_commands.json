@@ -6,6 +6,14 @@
     "vendor_emergency_stop_path": "/api/emergency_stop",
     "vendor_emergency_reset_path": "/api/reset_emergency",
     "max_hold_seconds": 10,
+    "wheel_mileage_distance_control": {
+      "enabled": true,
+      "m_per_count": 0.001,
+      "scale_verified": false,
+      "scale_basis": "provisional assumption: one MCU mileage count equals one millimetre; requires tape-measure calibration",
+      "max_distance_m": 3.0,
+      "max_feedback_age_seconds": 0.5
+    },
     "command_timeout_seconds": 5,
     "history_limit": 200,
     "control_mode_labels": {
