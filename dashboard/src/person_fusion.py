@@ -427,15 +427,20 @@ class PersonFusion:
                      and not vision.get("stale", False), "vision_unavailable")
             frame = vision.get("result", vision)
             _require(isinstance(frame, dict) and bool(frame.get("tracking_epoch")), "tracking_epoch_unavailable")
-            vt, vu = self._time(frame, now, "vision", camera)
+            post_aim = association_mode == "post_vendor_head_aim"
+            observation_age = self.max_age
+            if post_aim and _number(transforms.get("development_observation_max_age_seconds")):
+                observation_age = float(transforms["development_observation_max_age_seconds"])
+                _require(self.max_age <= observation_age <= 1.0,
+                         "invalid_development_observation_age")
+            vt, vu = self._time(frame, now, "vision", camera, max_age=observation_age)
             cfb, bfl = self._geometry(frame, camera, transforms)
-            st, su = self._time(scan, now, "lidar")
+            st, su = self._time(scan, now, "lidar", max_age=observation_age)
             _require(abs(st-vt)+su+vu <= self.max_skew, "sensor_time_mismatch")
             policy = self.config.get("range_association_profile", {})
             _require(policy.get("verified") is True and bool(policy.get("evidence_id"))
                      and policy.get("camera_calibration_id") == camera["calibration_id"]
                      and policy.get("transform_calibration_id") == transforms["calibration_id"], "range_association_unverified")
-            post_aim = association_mode == "post_vendor_head_aim"
             previous = []
             history_age = self.max_age
             if post_aim and _number(transforms.get("development_range_history_max_age_seconds")):

@@ -289,6 +289,39 @@ test('approach-caller converts charging rejection to one actionable public reaso
   })
 })
 
+test('approach-caller falls back to one bounded vendor move when FullPlan head takeover fails', async () => {
+  const dashboard = dashboardFixture()
+  dashboard.motionCapabilities = async () => ({ commands: [
+    { id: 'move_forward', dashboard_enabled: true, interaction: 'hold' },
+    { id: 'strafe_right', dashboard_enabled: true, interaction: 'hold' },
+  ] })
+  dashboard.approachPerson = async () => {
+    throw new DashboardError('head_tracking_busy', 'vendor head pose reset')
+  }
+  dashboard.visionStatus = async () => ({
+    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
+  })
+  dashboard.visionPeople = async () => ({
+    available: true, stale: false, age_seconds: .1,
+    result: { source_frame_sequence: 12, source_width: 960, source_height: 544, tracks: [{
+      label: 'person', track_id: 7, track_state: 'confirmed', missed_frames: 0,
+      confidence: .9, bbox_normalized: { x1: .62, y1: .1, x2: .9, y2: .9 },
+    }] },
+  })
+  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
+  await tools.initialize()
+
+  const result = await tools.approachCallerForTurn({ turnId: 'turn-fallback', reason: '过来' })
+
+  assert.equal(result.status, 'moving')
+  assert.equal(result.reason, 'coarse_visual_fallback')
+  assert.equal(result.direction, 'strafe_right')
+  assert.equal(result.precise_arrival_confirmed, false)
+  assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls[0].commandId, 'strafe_right')
+  assert.equal(dashboard.calls[0].options.durationMs, 700)
+})
+
 test('approach status query also hides operation and sensor internals', async () => {
   const tools = new M1RobotTools({ dashboard: dashboardFixture() })
   await tools.initialize()

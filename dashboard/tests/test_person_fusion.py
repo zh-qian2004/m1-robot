@@ -118,6 +118,25 @@ class PersonFusionTest(unittest.TestCase):
         self.assertEqual(self.resolve(values, association_mode="post_vendor_head_aim")["reason"],
                          "invalid_development_range_history_age")
 
+    def test_post_aim_development_observation_age_is_explicit_and_bounded(self):
+        values = fixture()
+        values[1].update(source_capture_mono=9.4, source_time_uncertainty_ms=80)
+        values[2].update(stamp_mono=9.41, time_uncertainty_ms=80)
+        values[2]["history"][0].update(stamp_mono=9.2, time_uncertainty_ms=80)
+        values[5]["stamp_mono"] = 9.2
+        values[4]["head_pose_samples"] = [
+            {"yaw_deg":0., "pitch_deg":0., "received_mono":9.1+index/10, "sequence":index+1}
+            for index in range(10)]
+        self.assertEqual(self.resolve(values, association_mode="post_vendor_head_aim")["reason"],
+                         "vision_stale")
+        values[4]["development_observation_max_age_seconds"] = .7
+        values[4]["development_range_history_max_age_seconds"] = 1.0
+        result = self.resolve(values, association_mode="post_vendor_head_aim")
+        self.assertTrue(result["available"], result)
+        values[4]["development_observation_max_age_seconds"] = 1.01
+        self.assertEqual(self.resolve(values, association_mode="post_vendor_head_aim")["reason"],
+                         "invalid_development_observation_age")
+
     def test_empirical_horizontal_bearing_path_avoids_unverified_optical_axes(self):
         values = fixture()
         config, frame, scan, camera, transforms, _ = values

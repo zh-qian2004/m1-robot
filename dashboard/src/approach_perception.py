@@ -623,6 +623,8 @@ class ApproachPerception:
                     raise ValueError("runtime_camera_calibration_mismatch")
         transforms = copy.deepcopy(self.profile.get("transforms") or {})
         pitch_tolerance = (self.config.get("development_perception") or {}).get("head_pitch_tolerance_deg")
+        observation_age = (self.config.get("development_perception") or {}).get(
+            "max_observation_age_seconds")
         range_history_age = (self.config.get("development_perception") or {}).get(
             "range_history_max_age_seconds")
         if development and pitch_tolerance is not None:
@@ -632,6 +634,11 @@ class ApproachPerception:
             # the calibrated reference angle and strict profile stay unchanged.
             transforms["head_reference"]["pitch_tolerance_deg"] = pitch_tolerance
             transforms["development_head_pitch_tolerance_deg"] = pitch_tolerance
+        if development and observation_age is not None:
+            if (not _finite(observation_age) or
+                    not self.fusion.max_age <= observation_age <= 1.0):
+                raise ValueError("invalid_development_observation_age")
+            transforms["development_observation_max_age_seconds"] = float(observation_age)
         if development and range_history_age is not None:
             if (not _finite(range_history_age) or
                     not self.fusion.max_age <= range_history_age <= 1.0):
@@ -1385,7 +1392,12 @@ class ApproachPerception:
         bound = latency_bound/1000
         captured = record["collected_mono"]-age/1000-bound/2
         max_skew = float(mapping.get("max_time_skew_ms", 250))/1000
-        if now-captured+bound/2 > self.fusion.max_age or abs(captured-target["observation_mono"])+bound/2 > max_skew:
+        age_limit = self.fusion.max_age
+        development_age = (self.config.get("development_perception") or {}).get(
+            "max_observation_age_seconds")
+        if development and _finite(development_age) and self.fusion.max_age <= development_age <= 1.0:
+            age_limit = float(development_age)
+        if now-captured+bound/2 > age_limit or abs(captured-target["observation_mono"])+bound/2 > max_skew:
             return fail("native_target_time_mismatch")
         tolerance = mapping.get("bearing_tolerance_deg")
         distance_tolerance = mapping.get("distance_tolerance_m")

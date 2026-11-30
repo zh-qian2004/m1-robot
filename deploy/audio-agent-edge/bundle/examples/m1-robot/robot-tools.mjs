@@ -23,6 +23,12 @@ const TERMINAL_MOTION_PHASES = new Set([
   'state_mismatch', 'cancelled',
 ])
 
+const COARSE_CALLER_MOVE_MS = Object.freeze({
+  forward: 1_500,
+  strafe_left: 700,
+  strafe_right: 700,
+})
+
 const VEHICLE_ACTIONS = Object.freeze({
   m1_mount_cart: {
     commandId: 'visual_get_on_car',
@@ -624,7 +630,7 @@ export class M1RobotTools {
     }
     if (this.speakers) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具绑定本轮讲话，先用厂家能力寻找并锁定呼叫者，再由厂家 FullPlan 靠近。找不到人或目标不一致时保持停止，绝不静默退回固定向前。只按工具的 searching、moving、arrived、not_found 结果简短反馈，不播报传感器或内部规划状态。`, {
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具绑定本轮讲话并优先使用厂家 FullPlan。若厂家头部接管明确失败但视觉仍看到单人，则按人物在画面左/中/右执行一次有限的厂家左移/前进/右移动作，保证初版产生实际运动；该降级动作不声称精确到达，也绝不静默退回固定向前。只按工具的 searching、moving、arrived、not_found 结果简短反馈，不播报传感器或内部规划状态。`, {
           type: 'object',
           properties: {
             reason: { type: 'string', maxLength: 200 },
@@ -837,6 +843,9 @@ export class M1RobotTools {
         ))
       } catch (error) {
         if (!(error instanceof DashboardError)) throw error
+        if (error.code === 'head_tracking_busy') {
+          return this.#coarseCallerMotion(reason)
+        }
         return {
           status: 'not_found', caller_found: false, started: false,
           completion_confirmed: false, reason: publicApproachReason(error.code),
@@ -849,6 +858,35 @@ export class M1RobotTools {
       this.callerApproaches.delete(this.callerApproaches.keys().next().value)
     }
     return pending
+  }
+
+  async #coarseCallerMotion(reason) {
+    const observation = await this.#locatePeople()
+    const candidates = Array.isArray(observation?.people)
+      ? observation.people.filter(person => person?.stable && person?.visible !== false
+        && Number.isFinite(Number(person?.location?.center_normalized?.x)))
+      : []
+    if (!observation?.ok || candidates.length === 0) return callerUnavailable('caller_not_visible')
+    const area = person => {
+      const box = person.location?.bbox_normalized || {}
+      return Math.max(0, Number(box.x2) - Number(box.x1))
+        * Math.max(0, Number(box.y2) - Number(box.y1))
+    }
+    const target = candidates.reduce((best, person) => area(person) > area(best) ? person : best)
+    const x = Number(target.location.center_normalized.x)
+    const preferred = x < .43 ? 'strafe_left' : x > .62 ? 'strafe_right' : 'forward'
+    const direction = this.moveDirections.includes(preferred) ? preferred : 'forward'
+    const movement = await this.#move({
+      direction,
+      duration_ms: COARSE_CALLER_MOVE_MS[direction],
+      reason: String(reason || 'coarse visual caller approach fallback').slice(0, 200),
+    })
+    return {
+      status: 'moving', caller_found: true, started: movement.accepted !== false,
+      completion_confirmed: false, reason: 'coarse_visual_fallback',
+      direction, precise_arrival_confirmed: false,
+      user_message_rule: 'Say only that the robot started moving toward the visible caller; do not claim precise arrival.',
+    }
   }
 
   async #assertLocomotionAllowed(direction) {

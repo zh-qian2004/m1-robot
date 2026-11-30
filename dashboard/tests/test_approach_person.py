@@ -271,40 +271,43 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertEqual(perception.calls[-1][0],"track-development")
         self.assertTrue(perception.calls[-1][2])
 
-    def test_development_prelock_retries_a_brief_lidar_stale_result_before_fullplan(self):
-        perception = DevelopmentPerception(self.clock)
-        original = perception.prelock_call
-        attempts = 0
+    def test_development_prelock_retries_brief_stale_sensor_results_before_fullplan(self):
+        for stale_reason in ("lidar_stale", "vision_stale"):
+            with self.subTest(reason=stale_reason):
+                self.setUp()
+                perception = DevelopmentPerception(self.clock)
+                original = perception.prelock_call
+                attempts = 0
 
-        def prelock(utterance, *, vendor_head_search=None):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                perception.calls.append(("prelock", utterance, copy.deepcopy(vendor_head_search)))
-                return {"available": False, "reason": "lidar_stale"}
-            return original(utterance, vendor_head_search=vendor_head_search)
+                def prelock(utterance, *, vendor_head_search=None):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 1:
+                        perception.calls.append(("prelock", utterance, copy.deepcopy(vendor_head_search)))
+                        return {"available": False, "reason": stale_reason}
+                    return original(utterance, vendor_head_search=vendor_head_search)
 
-        perception.prelock_call = prelock
-        controller = ApproachController(perception, self.session, self.ros, self.motion, config={
-            "development_motion": {"enabled": True, "backend": "vendor_fullplan"},
-            "verified_max_speed_m_s": .3,
-            "motion_profile_evidence": {"verified": False, "source": "vendor/planner_params.yaml",
-                                        "profile": "native-wheel-FullPlan"},
-            "acquisition_retry_seconds": 8,
-        }, clock=self.clock, auto_run=False)
-        controller.start({"turn_id": "turn-v2", "session_id": "voice-v2"})
-        controller.tick()
-        retrying = controller.snapshot()
-        self.assertEqual(retrying["state"], "acquiring", retrying)
-        self.assertEqual(retrying["acquire_retries"], 1)
-        self.assertEqual(retrying["last_acquire_retry_reason"], "lidar_stale")
-        self.assertEqual(self.session.calls, [])
-        self.clock.value += .2
-        controller.tick()
-        running = controller.snapshot()
-        self.assertEqual(running["state"], "approaching", running)
-        self.assertTrue(running["started"])
-        self.assertEqual(self.session.calls, [("start", 2)])
+                perception.prelock_call = prelock
+                controller = ApproachController(perception, self.session, self.ros, self.motion, config={
+                    "development_motion": {"enabled": True, "backend": "vendor_fullplan"},
+                    "verified_max_speed_m_s": .3,
+                    "motion_profile_evidence": {"verified": False, "source": "vendor/planner_params.yaml",
+                                                "profile": "native-wheel-FullPlan"},
+                    "acquisition_retry_seconds": 8,
+                }, clock=self.clock, auto_run=False)
+                controller.start({"turn_id": "turn-v2", "session_id": "voice-v2"})
+                controller.tick()
+                retrying = controller.snapshot()
+                self.assertEqual(retrying["state"], "acquiring", retrying)
+                self.assertEqual(retrying["acquire_retries"], 1)
+                self.assertEqual(retrying["last_acquire_retry_reason"], stale_reason)
+                self.assertEqual(self.session.calls, [])
+                self.clock.value += .2
+                controller.tick()
+                running = controller.snapshot()
+                self.assertEqual(running["state"], "approaching", running)
+                self.assertTrue(running["started"])
+                self.assertEqual(self.session.calls, [("start", 2)])
 
     def test_development_prelock_retries_transient_sensor_pairing_gap(self):
         for transient_reason in ("sensor_time_mismatch", "range_history_unavailable"):
