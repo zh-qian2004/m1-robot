@@ -1219,6 +1219,51 @@ class VisualCenteringTest(unittest.TestCase):
         self.assertEqual(len(center["commands"]), 2)
         self.assertAlmostEqual(center["final_bearing_deg"], 0.)
 
+    def test_monotonically_decreasing_residual_gets_one_final_correction(self):
+        targets = (-15., -25., -32., -32.)
+        def aim(evidence):
+            target = targets[min(len(self.f.moves), len(targets)-1)]
+            bearing = target-evidence["head_yaw_deg"]
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":target, "unclamped_yaw_deg":target,
+                    "clamped":False, "within_tolerance":abs(bearing)<=5,
+                    "tolerance_deg":5, "direction_consistency_tolerance_deg":15,
+                    "profile_id":"camera", "profile_fingerprint":"profile-a"}
+        self.f.controller.visual_aim = aim
+
+        result = self.f.search()
+
+        self.assertTrue(result["completed"] and result["person_observed"])
+        self.assertEqual([item[:2] for item in self.f.moves],
+                         [(-15.,25.),(-25.,25.),(-32.,25.)])
+        center = result["visual_centering"]
+        self.assertEqual(len(center["commands"]), 3)
+        self.assertEqual([item["absolute_bearing_deg"] for item in center["residuals"]],
+                         [15.,10.,7.,0.])
+        self.assertIn("centering_retry_2", result["visual_checks"])
+
+    def test_non_decreasing_residual_stops_without_extra_correction(self):
+        def aim(evidence):
+            target = -15. if not self.f.moves else -30.
+            bearing = target-evidence["head_yaw_deg"]
+            return {"available":True, "reason":None, "track_id":evidence["track_id"],
+                    "tracking_epoch":evidence["tracking_epoch"], "bearing_deg":bearing,
+                    "target_yaw_deg":target, "unclamped_yaw_deg":target,
+                    "clamped":False, "within_tolerance":abs(bearing)<=5,
+                    "tolerance_deg":5, "direction_consistency_tolerance_deg":15,
+                    "profile_id":"camera", "profile_fingerprint":"profile-a"}
+        self.f.controller.visual_aim = aim
+
+        with self.assertRaisesRegex(RuntimeError,"residual did not converge"):
+            self.f.search()
+
+        self.assertEqual([item[:2] for item in self.f.moves],[(-15.,25.)])
+        center = self.f.controller.last_search["visual_centering"]
+        self.assertFalse(center["confirmed"])
+        self.assertEqual([item["absolute_bearing_deg"] for item in center["residuals"]],
+                         [15.,15.])
+
     def test_native_stop_pitch_recovery_and_yaw_centering_share_one_command(self):
         self.v.concurrent()
         stop = self.f.transport.stop_tracking

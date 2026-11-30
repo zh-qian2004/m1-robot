@@ -248,10 +248,20 @@ class HeadTrackingController:
                 """
                 nonlocal visual_centering, post_stop_correction
                 began = clock()
-                end = min(deadline, began+5.)
+                # Two corrections were insufficient on the live robot: the
+                # calibrated residual decreased substantially after each
+                # physical move but remained just outside the 5-degree gate.
+                # Keep the search bounded while allowing one final correction
+                # only when fresh same-person evidence is still converging.
+                end = min(deadline, began+7.)
+                max_corrections = 3
+                minimum_residual_improvement_deg = .5
                 visual_centering = {"attempted":False, "commanded":False, "confirmed":False,
                     "initial_evidence":copy.deepcopy(evidence), "original_bearing_deg":None,
-                    "final_bearing_deg":None, "command":None}
+                    "final_bearing_deg":None, "command":None,
+                    "max_corrections":max_corrections,
+                    "minimum_residual_improvement_deg":minimum_residual_improvement_deg,
+                    "residuals":[]}
                 try:
                     # Compute the aim from the frame while it is still fresh.
                     # playback_reader is an IPC call and took ~350 ms on the
@@ -265,6 +275,12 @@ class HeadTrackingController:
                         target_yaw_deg=aim["target_yaw_deg"], unclamped_yaw_deg=aim["unclamped_yaw_deg"],
                         clamped=aim.get("clamped"), tolerance_deg=aim["tolerance_deg"],
                         profile_id=aim["profile_id"], profile_fingerprint=aim["profile_fingerprint"])
+                    visual_centering["residuals"].append({
+                        "phase":"initial", "bearing_deg":aim["bearing_deg"],
+                        "absolute_bearing_deg":abs(aim["bearing_deg"]),
+                        "target_yaw_deg":aim["target_yaw_deg"],
+                        "head_yaw_deg":evidence["head_yaw_deg"],
+                    })
                     pose = self.observe()
                     if after_stop is not None:
                         # An ACK precedes the native pitch reset on this firmware.
@@ -303,7 +319,7 @@ class HeadTrackingController:
                         final = None
                         current_evidence, current_aim = evidence, aim
                         commands = []
-                        for correction_index in range(2):
+                        for correction_index in range(max_corrections):
                             if need_move:
                                 if not self.head_move:
                                     raise RuntimeError("Visual centering head command unavailable")
@@ -328,8 +344,10 @@ class HeadTrackingController:
                                     raise RuntimeError("Visual centering head publication unconfirmed")
                                 if post_stop_correction is not None and not post_stop_correction["attempted"]:
                                     post_stop_correction.update(attempted=True, sent_mono=sent_mono)
-                            probe = visual_probe(clock(), "centering" if correction_index == 0
-                                else "centering_retry")
+                            phase = ("centering" if correction_index == 0 else
+                                     "centering_retry" if correction_index == 1 else
+                                     f"centering_retry_{correction_index}")
+                            probe = visual_probe(clock(), phase)
                             if probe is None:
                                 raise RuntimeError("Visual centering observation unavailable")
                             candidate = None
@@ -354,6 +372,15 @@ class HeadTrackingController:
                             if any(final_aim[key] != aim[key] for key in
                                    ("profile_id","profile_fingerprint")):
                                 raise RuntimeError("Visual centering calibration changed")
+                            residual_improvement = (abs(current_aim["bearing_deg"])
+                                                    - abs(final_aim["bearing_deg"]))
+                            visual_centering["residuals"].append({
+                                "phase":phase, "bearing_deg":final_aim["bearing_deg"],
+                                "absolute_bearing_deg":abs(final_aim["bearing_deg"]),
+                                "target_yaw_deg":final_aim["target_yaw_deg"],
+                                "head_yaw_deg":candidate["head_yaw_deg"],
+                                "improvement_deg":residual_improvement,
+                            })
                             direction_error = abs((final_aim["unclamped_yaw_deg"]
                                 - aim["unclamped_yaw_deg"] + 180) % 360 - 180)
                             direction_tolerance = aim.get("direction_consistency_tolerance_deg",
@@ -386,7 +413,9 @@ class HeadTrackingController:
                             if final_aim["within_tolerance"] or limited:
                                 final = candidate
                                 break
-                            if correction_index == 1:
+                            if residual_improvement < minimum_residual_improvement_deg:
+                                raise RuntimeError("Visual centering residual did not converge")
+                            if correction_index == max_corrections-1:
                                 raise RuntimeError("Visual centering residual exceeds tolerance")
                             current_evidence, current_aim = candidate, final_aim
                             need_move = True
