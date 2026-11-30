@@ -53,13 +53,14 @@ class SoundGazeTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(len(self.moves), 1)
 
-    def test_deadband_and_stale_sound_do_not_move(self):
+    def test_yaw_deadband_still_raises_head_once_and_stale_sound_stops(self):
         self.observation("a", 8)
         self.controller.tick()
         self.observation("b", 9)
         self.controller.tick()
-        self.assertEqual(self.moves, [])
-        self.assertEqual(self.controller.snapshot()["state"], "aligned")
+        self.assertEqual(len(self.moves), 1)
+        self.assertEqual(self.moves[0]["yaw"], 9)
+        self.assertEqual(self.moves[0]["pitch"], 25)
         self.observation("c", 30, age=900)
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "waiting_for_sound")
@@ -137,6 +138,27 @@ class SoundGazeTest(unittest.TestCase):
         self.clock.value += .11
         controller.tick()
         self.assertEqual([move["yaw"] for move in self.moves], [4, 8, 12])
+
+    def test_production_target_is_one_continuous_vendor_motion_and_raises_head(self):
+        controller = SoundGazeController(
+            lambda: self.sound, lambda: self.pose,
+            lambda **kwargs: self.moves.append(kwargs) or {"accepted": True},
+            lambda: False, lambda: self.control,
+            {"enabled": True, "poll_interval_seconds": .1, "deadband_deg": 4,
+             "max_step_deg": 76, "min_command_interval_seconds": .1,
+             "pitch_command_deg": 35}, clock=self.clock)
+        self.observation("a", 30)
+        controller.tick()
+        self.observation("b", 30)
+        controller.tick()
+        self.assertEqual([(move["yaw"], move["pitch"]) for move in self.moves], [(30, 35)])
+
+        # Stale feedback at the old pose must not cause repeated endpoint
+        # publications; the vendor controller is already executing it.
+        self.clock.value += .11
+        controller.tick()
+        self.assertEqual(len(self.moves), 1)
+        self.assertEqual(controller.snapshot()["reason"], "continuous_command_in_flight")
 
 
 if __name__ == "__main__":

@@ -32,7 +32,11 @@ class SoundGazeController:
         self.max_age_ms = min(1500., max(100., float(config.get("max_observation_age_ms", 700))))
         self.confirm_tolerance_deg = min(30., max(5., float(config.get("confirm_tolerance_deg", 15))))
         self.deadband_deg = min(20., max(3., float(config.get("deadband_deg", 10))))
-        self.max_step_deg = min(25., max(1., float(config.get("max_step_deg", 4))))
+        # 76 degrees spans the complete documented yaw envelope (-38..38).
+        # Production uses one absolute target and lets the vendor controller
+        # generate the continuous trajectory.  Smaller values remain useful
+        # for bounded diagnostic configurations and tests.
+        self.max_step_deg = min(76., max(1., float(config.get("max_step_deg", 76))))
         self.min_command_interval = min(2., max(.08, float(config.get("min_command_interval_seconds", .1))))
         self.target_filter_alpha = min(1., max(.05, float(config.get("target_filter_alpha", .35))))
         self.playback_check_interval = min(2., max(.2, float(
@@ -206,7 +210,13 @@ class SoundGazeController:
         current = float(observation["head_yaw"])
         desired = tracking_target["yaw_deg"]
         error = desired - current
-        if abs(error) <= self.deadband_deg:
+        with self.lock:
+            last_command = copy.deepcopy(self.last_command)
+        same_session_command = (last_command is not None
+            and last_command.get("tracking_session_mono") == tracking_target["session_mono"])
+        # The first reliable voice bearing must also raise the head, even when
+        # the speaker is already inside the horizontal deadband.
+        if abs(error) <= self.deadband_deg and same_session_command:
             self._set_state("aligned", "within_deadband")
             return
         # Head feedback arrives after the command trajectory has started.  If
@@ -215,8 +225,6 @@ class SoundGazeController:
         # from this tracking session's last submitted target while retaining
         # feedback as the source of truth for final alignment.
         anchor = current
-        with self.lock:
-            last_command = copy.deepcopy(self.last_command)
         if (last_command is not None
                 and last_command.get("tracking_session_mono") == tracking_target["session_mono"]
                 and finite(last_command.get("target_yaw_deg"))):
@@ -228,6 +236,14 @@ class SoundGazeController:
         anchor_error = desired - anchor
         target = anchor + max(-self.max_step_deg, min(self.max_step_deg, anchor_error))
         target = max(-38., min(38., target))
+        # A reliable absolute-position command already leaves the head moving
+        # continuously.  Do not keep republishing the same endpoint while
+        # hardware feedback catches up, which looks and sounds like point-to-
+        # point stepping at the policy layer.
+        if (same_session_command and finite(last_command.get("target_yaw_deg"))
+                and abs(target - last_command["target_yaw_deg"]) < .25):
+            self._set_state("tracking", "continuous_command_in_flight")
+            return
         try:
             receipt = self.head_move(yaw=target, pitch=self.pitch_deg, timeout=1.5,
                                      actor="sound_gaze")
