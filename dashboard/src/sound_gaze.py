@@ -164,9 +164,13 @@ class SoundGazeController:
                 if self.tracking_target is not None:
                     previous = self.tracking_target["yaw_deg"]
                     desired = previous + self.target_filter_alpha * angular_error(desired, previous)
+                    tracking_session = self.tracking_target["session_mono"]
+                else:
+                    tracking_session = self.clock()
                 self.tracking_target = {
                     "yaw_deg": max(-38., min(38., desired)),
                     "updated_mono": self.clock(),
+                    "session_mono": tracking_session,
                     "sound": copy.deepcopy(sound),
                 }
             tracking_target = copy.deepcopy(self.tracking_target)
@@ -205,7 +209,24 @@ class SoundGazeController:
         if abs(error) <= self.deadband_deg:
             self._set_state("aligned", "within_deadband")
             return
-        target = current + max(-self.max_step_deg, min(self.max_step_deg, error))
+        # Head feedback arrives after the command trajectory has started.  If
+        # it has not moved yet, repeatedly deriving the next 4-degree step
+        # from that old feedback republishes the same tiny target.  Continue
+        # from this tracking session's last submitted target while retaining
+        # feedback as the source of truth for final alignment.
+        anchor = current
+        with self.lock:
+            last_command = copy.deepcopy(self.last_command)
+        if (last_command is not None
+                and last_command.get("tracking_session_mono") == tracking_target["session_mono"]
+                and finite(last_command.get("target_yaw_deg"))):
+            direction = 1. if error > 0 else -1.
+            commanded_progress = direction * (last_command["target_yaw_deg"] - current)
+            remaining = abs(error)
+            if commanded_progress > 0:
+                anchor = current + direction * min(commanded_progress, remaining)
+        anchor_error = desired - anchor
+        target = anchor + max(-self.max_step_deg, min(self.max_step_deg, anchor_error))
         target = max(-38., min(38., target))
         try:
             receipt = self.head_move(yaw=target, pitch=self.pitch_deg, timeout=1.5,
@@ -215,6 +236,7 @@ class SoundGazeController:
                 self.last_command = {"target_yaw_deg": target, "target_pitch_deg": self.pitch_deg,
                                      "sound": copy.deepcopy(tracking_target["sound"]),
                                      "filtered_target_yaw_deg": desired,
+                                     "tracking_session_mono": tracking_target["session_mono"],
                                      "receipt": copy.deepcopy(receipt)}
                 self.last_error = None
                 self.metrics["commands"] += 1

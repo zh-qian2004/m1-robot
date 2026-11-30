@@ -117,6 +117,27 @@ class SoundGazeTest(unittest.TestCase):
         self.assertEqual(len(self.moves), 2)
         self.assertEqual(controller.snapshot()["tracking_target"]["yaw_deg"], 30)
 
+    def test_small_steps_advance_while_head_feedback_lags(self):
+        controller = SoundGazeController(
+            lambda: self.sound, lambda: self.pose,
+            lambda **kwargs: self.moves.append(kwargs) or {"accepted": True},
+            lambda: False, lambda: self.control,
+            {"enabled": True, "poll_interval_seconds": .1, "deadband_deg": 4,
+             "max_step_deg": 4, "min_command_interval_seconds": .1,
+             "pitch_command_deg": 25}, clock=self.clock)
+        self.observation("a", 30)
+        controller.tick()
+        self.observation("b", 30)
+        controller.tick()
+
+        # Vendor feedback still reports zero while the target trajectory is
+        # already in flight.  Targets must advance instead of repeating 4.
+        self.clock.value += .11
+        controller.tick()
+        self.clock.value += .11
+        controller.tick()
+        self.assertEqual([move["yaw"] for move in self.moves], [4, 8, 12])
+
 
 if __name__ == "__main__":
     unittest.main()
