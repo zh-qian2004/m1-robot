@@ -306,6 +306,28 @@ test('approach-caller without an exact current tool-call binding never falls bac
   assert.equal(dashboard.calls.length, 0)
 })
 
+test('background caller failure publishes one user-facing terminal update', async () => {
+  const events = []
+  const tools = new M1RobotTools({
+    dashboard: dashboardFixture(), speakers: speakerFixture(),
+    publishApproachEvent: async event => { events.push(event); return { accepted: true } },
+  })
+  await tools.initialize()
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-feedback' })
+  tools.observeGatewayEvent({
+    type: 'tool.call', name: 'm1_approach_caller', callId: 'call-feedback',
+    turnId: 'turn-feedback', status: 'received', arguments: {},
+  })
+  tools.speakers.approachUtterance = async () => ({ status: 'unavailable' })
+
+  await tools.handle({ name: 'm1_approach_caller', arguments: {} })
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(events.length, 1)
+  assert.equal(events[0].delivery_hint, 'respond')
+  assert.match(events[0].text, /movement failed/u)
+})
+
 test('associated approach accepts the requested 0.3 metre distance', async () => {
   const dashboard = dashboardFixture()
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })

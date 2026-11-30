@@ -473,6 +473,8 @@ export class M1RobotTools {
     this.approachLifecycle = approachLifecycle || new ApproachLifecycle({
       dashboard, publishEvent: publishApproachEvent, startupMs: 10_000,
     })
+    this.publishApproachEvent = publishApproachEvent
+    this.approachEventSequence = 0
     // A voice tool call must acknowledge immediately.  Binding the completed
     // utterance and preparing the vendor target can take several seconds, so
     // keep that work in one background job per turn.  The deterministic path
@@ -813,14 +815,33 @@ export class M1RobotTools {
       isCurrent: () => this.approachContext.isCurrent(context),
     })
     pending.then(
-      result => console.info(
-        `[m1] approach_background ${result?.status || 'unknown'} reason=${result?.reason || 'none'} started=${result?.started === true} duration_ms=${Date.now() - queuedAt}`,
-      ),
+      result => {
+        console.info(
+          `[m1] approach_background ${result?.status || 'unknown'} reason=${result?.reason || 'none'} started=${result?.started === true} duration_ms=${Date.now() - queuedAt}`,
+        )
+        this.#publishCallerTerminal(result, context.turnId).catch(() => {})
+      },
       error => console.error(
         `[m1] approach_background failed code=${error?.code || 'm1_tool_failed'} duration_ms=${Date.now() - queuedAt}`,
       ),
     )
     return callerSearching()
+  }
+
+  async #publishCallerTerminal(result, turnId) {
+    if (typeof this.publishApproachEvent !== 'function') return
+    const failed = result?.status === 'not_found'
+    const coarseMoved = result?.reason === 'coarse_visual_fallback' && result?.started === true
+    if (!failed && !coarseMoved) return
+    this.approachEventSequence += 1
+    const text = coarseMoved
+      ? 'Approach update: the robot physically moved toward the visible caller and the bounded move has stopped. Briefly tell the user it moved closer, but do not claim precise arrival.'
+      : 'Approach update: the robot could not physically confirm the requested approach and has stayed stopped or was told to stop. Briefly tell the user that movement failed; do not narrate internal sensors or task identifiers.'
+    await this.publishApproachEvent({
+      event_id: `m1-caller-${String(turnId || 'unknown')}-${this.approachEventSequence}`,
+      text,
+      delivery_hint: 'respond',
+    })
   }
 
   async approachCallerForTurn({ turnId, reason } = {}) {
