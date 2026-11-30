@@ -1191,6 +1191,26 @@ class ApproachPerception:
                 identity = transition["to_identity"]
                 direction["search_target_identity"] = copy.deepcopy(identity)
                 direction["prelock_identity_transition"] = transition
+        # The development FullPlan producer already publishes the polar target
+        # consumed by its planner. Once the post-search view contains one
+        # stable person and that producer agrees with the bound call direction,
+        # do not hold motion behind a second reconstruction of old camera,
+        # head and LiDAR timestamps. The strict geometric path below remains
+        # the fallback and diagnostic path.
+        if records and records[-1].get("collected_mono", 0) > sound_end:
+            association = self._fast_vendor_polar_lock(
+                records[-1], direction=direction, identity=identity,
+                now=evaluation_time)
+            if association.get("available"):
+                result.update(
+                    status="locked", available=True, reason=None, association=association,
+                    target_lock_verified=True, native_target_lock_verified=True,
+                    motion_ready=True, target=copy.deepcopy(association["target"]),
+                    head_pose=None, lock_context=copy.deepcopy(association["lock_context"]),
+                    native_target_evidence=copy.deepcopy(association["native_target_evidence"]))
+                self._remember(association)
+                return result
+            failures.append(association.get("reason"))
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
@@ -1222,6 +1242,162 @@ class ApproachPerception:
         result["blocking_reasons"] = sorted({reason for reason in failures if reason})
         self._remember(self._unavailable(result["reason"], blocking_reasons=result["blocking_reasons"]))
         return result
+
+    def _fast_vendor_polar_lock(self, record, *, direction=None, identity=None,
+                                lock_context=None, now=None):
+        """Bind the documented vendor polar target to one visible person.
+
+        This is intentionally available only under the explicit development
+        contract. It avoids historical sensor fusion, but never treats vision
+        alone as range and never permits an ambiguous person selection.
+        """
+        mapping = self.config.get("development_native_target") or {}
+        evidence = {
+            "verified": False,
+            "reason": None,
+            "mapping_evidence_id": mapping.get("evidence_id"),
+            "timing_scope": mapping.get("scope", "single_person_development"),
+            "fast_start": True,
+        }
+
+        def fail(reason):
+            evidence["reason"] = reason
+            return self._unavailable(reason, native_target_evidence=evidence)
+
+        if mapping.get("enabled") is not True or not mapping.get("evidence_id"):
+            return fail("fast_vendor_polar_contract_unavailable")
+        evaluation_time = self.clock() if now is None else now
+        vision = record.get("vision") or {}
+        frame = _frame(vision)
+        people = _people(vision)
+        if vision.get("available") is not True or vision.get("stale") is True:
+            return fail("fast_vendor_polar_visual_stale")
+        if len(people) != 1:
+            return fail("native_target_visual_selection_ambiguous")
+        person = people[0]
+        epoch = frame.get("tracking_epoch")
+        track_id = person.get("track_id")
+        if track_id is None or not epoch or person.get("tracking_epoch") != epoch:
+            return fail("fast_vendor_polar_visual_identity_unavailable")
+        expected_identity = identity or lock_context or {}
+        if (expected_identity.get("track_id") is not None
+                and (track_id != expected_identity.get("track_id")
+                     or epoch != expected_identity.get("tracking_epoch", expected_identity.get("epoch")))):
+            return fail("head_search_target_changed" if lock_context is None else "locked_target_lost")
+        received = frame.get("received_monotonic")
+        age_limit = (self.config.get("development_perception") or {}).get(
+            "max_observation_age_seconds", 1.)
+        if (not _finite(received) or not _finite(age_limit) or not 0 < age_limit <= 1.
+                or evaluation_time-received < -.001 or evaluation_time-received > age_limit):
+            return fail("fast_vendor_polar_visual_stale")
+
+        value = record.get("native") or {}
+        if value.get("valid") is not True:
+            return fail("native_target_unavailable")
+        raw = value.get("raw") or {}
+        angle = raw.get(mapping.get("angle_field", "angle"))
+        distance = raw.get(mapping.get("distance_field", "distance"))
+        units = {"m": 1., "cm": .01, "mm": .001}
+        if (not _finite(angle) or not _finite(distance)
+                or mapping.get("angle_unit") not in ("degrees", "radians")
+                or mapping.get("distance_unit") not in units
+                or mapping.get("angle_sign") not in (-1, 1)
+                or not _finite(mapping.get("angle_offset_deg"))
+                or mapping.get("frame") != (self.profile.get("transforms") or {}).get("base_frame")):
+            return fail("native_target_mapping_invalid")
+        angle = ((math.degrees(angle) if mapping["angle_unit"] == "radians" else angle)
+                 * mapping["angle_sign"] + mapping["angle_offset_deg"])
+        angle = (angle+180)%360-180
+        distance *= units[mapping["distance_unit"]]
+        latency = mapping.get("latency_bound_ms")
+        native_age = value.get("age_ms")
+        if not _finite(latency) or latency < 0 or not _finite(native_age) or native_age < 0:
+            return fail("native_target_capture_timing_unverified")
+        collected = record.get("collected_mono")
+        if not _finite(collected) or evaluation_time-collected < -.001:
+            return fail("native_target_capture_timing_unverified")
+        record_age_ms = max(0., evaluation_time-collected)*1000
+        total_age_ms = native_age+latency+record_age_ms
+        if total_age_ms > age_limit*1000:
+            return fail("native_target_time_mismatch")
+        tolerance = mapping.get("bearing_tolerance_deg")
+        distance_tolerance = mapping.get("distance_tolerance_m")
+        if (not _finite(tolerance) or not 0 < tolerance <= 30
+                or not _finite(distance_tolerance) or not 0 < distance_tolerance <= .5):
+            return fail("native_target_validation_tolerances_unverified")
+        direction_angle = None if direction is None else direction.get("azimuth_deg")
+        angle_error = (None if not _finite(direction_angle)
+                       else abs((angle-direction_angle+180)%360-180))
+        if direction is not None and (angle_error is None or angle_error > tolerance):
+            return fail("native_target_geometric_mismatch")
+        if not _finite(distance) or distance <= 0:
+            return fail("native_target_range_invalid")
+
+        x = distance*math.cos(math.radians(angle))
+        y = distance*math.sin(math.radians(angle))
+        call_id = None if direction is None else direction.get("call_event_id")
+        if lock_context is None:
+            association_material = {
+                "call_event_id": call_id,
+                "tracking_epoch": epoch,
+                "track_id": track_id,
+                "mapping_evidence_id": mapping["evidence_id"],
+            }
+            association_id = hashlib.sha256(json.dumps(association_material,
+                sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+        else:
+            association_id = lock_context.get("association_evidence_id")
+        native_observation_mono = collected-native_age/1000
+        observation_mono = min(received, native_observation_mono)
+        context = {
+            "schema": "m1-vendor-polar-person-lock/v1",
+            "mode": "vendor_polar_fast_start",
+            "association_evidence_id": association_id,
+            "utterance_id": ((None if direction is None else direction.get("utterance_id"))
+                             or (lock_context or {}).get("utterance_id")),
+            "tracking_epoch": epoch,
+            "track_id": track_id,
+            "last_observation_mono": observation_mono,
+            "last_position_base_m": {"x": x, "y": y},
+            "provider_profile_fingerprint": self.profile_fingerprint,
+        }
+        target = {
+            "track_id": track_id,
+            "tracking_epoch": epoch,
+            "epoch": epoch,
+            "position_base_m": {"x": x, "y": y},
+            "frame": mapping["frame"],
+            "distance_m": distance,
+            "bearing_deg": angle,
+            "age_ms": max((evaluation_time-received)*1000, total_age_ms),
+            "uncertainty_m": distance_tolerance,
+            "range_scope": "vendor_fullplan_polar_target",
+            "range_verified": True,
+            "identity_verified": False,
+            "association_scope": "unique_visible_vendor_polar_candidate",
+            "sequence": f"{epoch}:{frame.get('source_frame_sequence')}:{round(observation_mono, 3)}",
+            "observation_mono": observation_mono,
+            "lock_context": copy.deepcopy(context),
+        }
+        evidence.update(
+            verified=True, reason=None, mapped_bearing_deg=angle,
+            mapped_distance_m=distance, bearing_error_deg=angle_error,
+            distance_error_m=None, captured_interval_mono=[
+                native_observation_mono-latency/1000, native_observation_mono],
+            track_id=track_id, tracking_epoch=epoch, identity_verified=False,
+            scope="unique_visible_vendor_polar_candidate_only")
+        return {
+            "available": True,
+            "reason": None,
+            "blocking_reasons": [],
+            "target": target,
+            "lock_context": context,
+            "association_scope": "unique_visible_vendor_polar_candidate",
+            "identity_verified": False,
+            "target_lock_verified": True,
+            "native_target_lock_verified": True,
+            "native_target_evidence": evidence,
+        }
 
     def _stable_prelock_identity_transition(self, direction, records, anchor_mono):
         """Accept detector churn only when one physical, centered target persists.
@@ -1624,6 +1800,10 @@ class ApproachPerception:
         if not records:
             return self._remember(self._unavailable("perception_history_unavailable"))
         now = self.clock()
+        if development and lock_context.get("mode") == "vendor_polar_fast_start":
+            result = self._fast_vendor_polar_lock(
+                records[-1], lock_context=lock_context, now=now)
+            return self._remember(result)
         result = self._resolve_record(records[-1], records, lock_context=lock_context, now=now,
             development=development,
             association_mode="post_vendor_head_aim" if development else None)

@@ -506,15 +506,74 @@ class ApproachPerceptionTest(unittest.TestCase):
                 "max_time_skew_ms":300.,"latency_bound_ms":120.,
             }},clock=clock)
         self.populate(provider,source)
+        # The startup path must not wait for historical LiDAR/head fusion once
+        # the unique visual person and the vendor's own polar target agree.
+        for record in provider.history:
+            record["sensors"]["scan"]={}
+            record["sensors"]["scan_history"]=[]
+            record["sensors"]["head"]={}
+            record["sensors"]["head_history"]=[]
         result=provider.prelock_call(utterance())
         self.assertTrue(result["available"],result)
         self.assertTrue(result["native_target_lock_verified"],result)
+        self.assertTrue(result["native_target_evidence"]["fast_start"],result)
+        self.assertEqual(result["target"]["range_scope"],"vendor_fullplan_polar_target")
         self.assertEqual(result["native_target_evidence"]["mapping_evidence_id"],
                          "vendor-fullplan-polar-contract:test")
         self.assertEqual(result["native_target_evidence"]["timing_scope"],
                          "single_person_front_hemisphere_development")
         self.assertIsInstance(result["lock_context"],dict)
         self.assertFalse(provider.status()["motion_authorized"])
+
+        source.set_frame(10.1,sound_valid=False)
+        source.sensors["scan"]={}
+        source.sensors["head"]={}
+        provider.poll_once()
+        followed=provider.track(result["lock_context"],development=True)
+        self.assertTrue(followed["available"],followed)
+        self.assertTrue(followed["native_target_lock_verified"],followed)
+        self.assertEqual(followed["lock_context"]["association_evidence_id"],
+                         result["lock_context"]["association_evidence_id"])
+
+    def test_fast_vendor_polar_lock_rejects_stale_mismatched_or_ambiguous_input(self):
+        profile=make_profile()
+        config={
+            "profile":profile,
+            "development_native_target":{
+                "enabled":True,"scope":"single_person_front_hemisphere_development",
+                "evidence_id":"vendor-fullplan-polar-contract:test",
+                "angle_field":"angle","angle_unit":"degrees","angle_sign":1,
+                "angle_offset_deg":0.,"distance_field":"distance","distance_unit":"m",
+                "frame":"base_link","bearing_tolerance_deg":15.,"distance_tolerance_m":.5,
+                "max_time_skew_ms":300.,"latency_bound_ms":120.,
+            },
+            "development_perception":{"max_observation_age_seconds":1.},
+        }
+        clock=Clock();source=Sources(clock)
+        provider=ApproachPerception(source,source,source,source.native_target,
+                                    config=config,clock=clock)
+        source.set_frame(10.)
+        provider.poll_once()
+        record=provider._records()[-1]
+        direction={"azimuth_deg":0.,"call_event_id":"call-test","utterance_id":"turn-test"}
+
+        stale=copy.deepcopy(record)
+        stale["native"]["age_ms"]=1000.
+        self.assertEqual(provider._fast_vendor_polar_lock(
+            stale,direction=direction,now=10.)["reason"],"native_target_time_mismatch")
+
+        mismatched=copy.deepcopy(record)
+        mismatched["native"]["raw"]["angle"]=30.
+        self.assertEqual(provider._fast_vendor_polar_lock(
+            mismatched,direction=direction,now=10.)["reason"],"native_target_geometric_mismatch")
+
+        ambiguous=copy.deepcopy(record)
+        second=copy.deepcopy(ambiguous["vision"]["result"]["tracks"][0])
+        second["track_id"]=2
+        ambiguous["vision"]["result"]["tracks"].append(second)
+        self.assertEqual(provider._fast_vendor_polar_lock(
+            ambiguous,direction=direction,now=10.)["reason"],
+            "native_target_visual_selection_ambiguous")
 
     def test_call_event_id_is_stable_and_requires_bound_turn(self):
         first={**utterance(),"audio_instance_id":"audio-a","audio_start_sequence":100,"audio_end_sequence":130}
