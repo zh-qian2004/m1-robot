@@ -11,6 +11,8 @@ test('sequence tool exposes safe actions and submits them in one request', async
     async motionCapabilities() {
       return { commands: [
         { id: 'head_up', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
+        { id: 'move_forward', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
+        { id: 'move_backward', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
         { id: 'wave_hand', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
       ] }
     },
@@ -29,20 +31,27 @@ test('sequence tool exposes safe actions and submits them in one request', async
   const singleDefinition = tools.definitions().find(item => item.name === 'm1_execute_action')
 
   assert.deepEqual(definition.inputSchema.properties.steps.items.properties.action_id.enum,
-    ['head_up', 'wave_hand'])
+    ['head_up', 'move_backward', 'move_forward', 'wave_hand'])
+  assert.equal(definition.response_on_success, 'none')
   assert.match(definition.description, /必须只调用一次本工具/)
   assert.match(definition.description, /禁止拆成多个 m1_execute_action/)
   assert.match(singleDefinition.description, /必须只调用一次 m1_execute_sequence/)
   const handled = await tools.handle({
     name: 'm1_execute_sequence',
-    arguments: { steps: [{ action_id: 'head_up' }, { action_id: 'wave_hand' }] },
+    arguments: { steps: [
+      { action_id: 'move_forward', duration_ms: 700 },
+      { action_id: 'move_backward', duration_ms: 700 },
+    ] },
   })
 
   assert.equal(handled.status, 'completed')
   assert.equal(handled.output.sequence_id, 'sequence-1')
   assert.equal(handled.output.execution_state, 'running')
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].steps, [{ action_id: 'head_up' }, { action_id: 'wave_hand' }])
+  assert.deepEqual(calls[0].steps, [
+    { action_id: 'move_forward', duration_ms: 700 },
+    { action_id: 'move_backward', duration_ms: 700 },
+  ])
 })
 
 

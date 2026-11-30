@@ -514,6 +514,7 @@ export class M1RobotTools {
     this.delay = delay
     this.commands = []
     this.safeActionIds = []
+    this.sequenceActionIds = []
     this.moveDirections = []
     this.vehicleActionNames = []
   }
@@ -531,6 +532,10 @@ export class M1RobotTools {
     this.moveDirections = Object.entries(MOVE_IDS)
       .filter(([, commandId]) => available.has(commandId))
       .map(([direction]) => direction)
+    this.sequenceActionIds = [...new Set([
+      ...this.safeActionIds,
+      ...this.moveDirections.map(direction => MOVE_IDS[direction]),
+    ])].sort()
     this.vehicleActionNames = Object.entries(VEHICLE_ACTIONS)
       .filter(([, action]) => available.has(action.commandId))
       .map(([name]) => name)
@@ -565,7 +570,11 @@ export class M1RobotTools {
             properties: {
               action_id: {
                 type: 'string',
-                ...(this.safeActionIds.length ? { enum: this.safeActionIds } : {}),
+                ...(this.sequenceActionIds.length ? { enum: this.sequenceActionIds } : {}),
+              },
+              duration_ms: {
+                type: 'integer', minimum: 200, maximum: this.maxMoveMs, default: 1_000,
+                description: '仅方向移动步骤使用；动作步骤忽略。',
               },
               reason: { type: 'string', maxLength: 200 },
             },
@@ -689,7 +698,7 @@ export class M1RobotTools {
       definitions.splice(3, 0,
         tool('m1_execute_action', `${ACTION_ACK}仅执行一个已启用、无需二次确认的 M1 预编排动作。若用户在同一句话中要求两个或更多动作按顺序执行，禁止调用本工具，必须只调用一次 m1_execute_sequence。工具在厂商受理后立即返回 operation_id；completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
       definitions.splice(4, 0,
-        tool('m1_execute_sequence', `${ACTION_ACK}用户在同一句话中要求两个或更多动作按“先、再、然后、最后”或给定列表顺序执行时，必须只调用一次本工具，按原顺序填写 steps；禁止拆成多个 m1_execute_action，也禁止并行调用。支持两个到八个已启用动作。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。例如“先挥手，再把手臂复位”应提交 wave_hand、hand_reset 两步。`, sequenceSchema, 'auto', 1))
+        tool('m1_execute_sequence', `${ACTION_ACK}用户在同一句话中要求两个或更多动作按“先、再、然后、最后”或给定列表顺序执行时，必须只调用一次本工具，按原顺序填写 steps；禁止拆成多个 m1_execute_action 或 m1_move，也禁止并行调用。支持两个到八个已启用动作，并支持 move_forward、move_backward、strafe_left、strafe_right 等有限时长移动步骤。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。例如“先前进，再后退”应提交 move_forward、move_backward 两步；“先挥手，再把手臂复位”应提交 wave_hand、hand_reset 两步。序列受理后不要再调用任何动作工具补做步骤。`, sequenceSchema, 'none', 1))
     }
     if (this.moveDirections.length) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
@@ -810,12 +819,17 @@ export class M1RobotTools {
     if (!Array.isArray(args.steps) || args.steps.length < 2 || args.steps.length > 8) {
       throw new DashboardError('invalid_sequence', 'A sequence requires two to eight actions')
     }
-    for (const step of args.steps) {
-      if (!this.safeActionIds.includes(step?.action_id)) {
+    const steps = args.steps.map(step => {
+      if (typeof step === 'string') return { action_id: step }
+      const actionId = step?.action_id || MOVE_IDS[step?.direction]
+      return { ...step, action_id: actionId }
+    })
+    for (const step of steps) {
+      if (!this.sequenceActionIds.includes(step?.action_id)) {
         throw new DashboardError('action_not_available', `Action is not available to the voice agent: ${step?.action_id}`)
       }
     }
-    const result = await this.dashboard.sequence(args.steps, {
+    const result = await this.dashboard.sequence(steps, {
       reason: args.reason || 'qwen audio agent motion sequence',
     })
     return summarizeSequence(result)

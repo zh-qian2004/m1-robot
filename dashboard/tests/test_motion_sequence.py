@@ -15,12 +15,14 @@ class FakeMotion:
     def __init__(self, phases=None):
         self.phases = list(phases or ["completed"])
         self.calls = []
+        self.steps = []
         self.current = None
         self.called = threading.Event()
 
     def execute(self, step, actor, control_epoch, sequence_id, index):
         operation_id = f"operation-{index}"
         self.calls.append(step["action_id"])
+        self.steps.append(dict(step))
         self.current = {"request_id": operation_id, "phase": self.phases[index]}
         self.called.set()
         return {"accepted": True, "operation_id": operation_id,
@@ -85,6 +87,17 @@ class MotionSequenceTests(unittest.TestCase):
         self.assertEqual(result["state"], "cancelled")
         self.assertEqual(motion.calls, ["head_up"])
         self.assertEqual(result["steps"][1]["state"], "pending")
+
+    def test_preserves_bounded_move_duration_for_executor(self):
+        motion = FakeMotion(["completed", "completed"])
+        controller = MotionSequenceController(motion.execute, motion.status, .001)
+        controller.start([
+            {"action_id": "move_forward", "duration_ms": 700},
+            {"action_id": "move_backward", "duration_ms": 800},
+        ])
+        wait_terminal(controller)
+
+        self.assertEqual([step["duration_ms"] for step in motion.steps], [700, 800])
 
 
 if __name__ == "__main__":

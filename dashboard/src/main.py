@@ -194,6 +194,7 @@ class MotionCommandRequest(BaseModel):
 class MotionSequenceStep(BaseModel):
     action_id: str = Field(min_length=1, max_length=80)
     reason: str | None = Field(default=None, max_length=200)
+    duration_ms: int | None = Field(default=None, ge=200, le=3000)
 
 
 class MotionSequenceRequest(BaseModel):
@@ -887,6 +888,7 @@ def _execute_sequence_step(step, actor, control_epoch, sequence_id, index):
         command_id=step["action_id"],
         reason=step.get("reason") or "motion sequence step",
         client_request_id=f"{sequence_id}:{index}",
+        duration_ms=step.get("duration_ms"),
     )
     return _manual_motion(payload, actor, control_epoch, sequence_id=sequence_id)
 
@@ -1146,7 +1148,6 @@ async def motion_sequence(payload: MotionSequenceRequest, request: Request):
     for item in payload.steps:
         definition = MOTION.commands.get(item.action_id)
         if (not definition or definition.get("dashboard_enabled") is False
-                or definition.get("interaction") == "hold"
                 or definition.get("confirmation") not in (None, "none")
                 or item.action_id in ("motion_stop", "emergency_stop")):
             return JSONResponse(status_code=400, content={
@@ -1157,6 +1158,8 @@ async def motion_sequence(payload: MotionSequenceRequest, request: Request):
         steps.append({
             "action_id": item.action_id,
             "reason": item.reason or payload.reason or "voice agent motion sequence",
+            "duration_ms": (item.duration_ms or 1000)
+            if definition.get("interaction") == "hold" else None,
         })
     try:
         with BASE_CONTROL_LOCK:

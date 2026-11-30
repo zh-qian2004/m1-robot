@@ -43,6 +43,8 @@ const assistantProfile = await readReleaseFile('examples/m1-robot/profile/ASSIST
 if (!robotTools.includes("tool('m1_execute_sequence'")
   || !robotTools.includes("name === 'm1_execute_sequence'")
   || !robotTools.includes('禁止拆成多个 m1_execute_action')
+  || !robotTools.includes('move_forward、move_backward')
+  || !robotTools.includes("sequenceSchema, 'none'")
   || !assistantProfile.includes('必须只调用一次 `m1_execute_sequence`')) {
   throw new Error('M1 serial action sequence tool is not present in the release')
 }

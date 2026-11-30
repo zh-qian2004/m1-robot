@@ -47,6 +47,7 @@ class MotionSequenceController:
                         "index": index,
                         "action_id": step["action_id"],
                         "reason": step.get("reason"),
+                        "duration_ms": step.get("duration_ms"),
                         "state": "pending",
                         "operation_id": None,
                         "phase": None,
