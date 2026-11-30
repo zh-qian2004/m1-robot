@@ -187,8 +187,9 @@ class Localizer:
         self.processing_version = (f"noise-profile-srp-v1:chunks={c.get('spectral_smoothing_frames', 5)}"
                                    f":interp={self.interpolation}"
                                    if self._noise_profile is not None else "legacy-srp-v1")
+        self.fingerprint_runtime_step_deg = float(c.get("fingerprint_runtime_step_deg", 1.0))
         self.estimator_version = (f"cross-spectrum-fingerprint-v2:chunks={self.spectral_smoothing_frames}"
-                                  f":step=1:interp={self.interpolation}"
+                                  f":step={self.fingerprint_runtime_step_deg:g}:interp={self.interpolation}"
                                   if c.get("steering_fingerprint_model") is not None
                                   else self.processing_version)
         self.temporal_confirmation_frames = self.min_stable_frames
@@ -276,7 +277,8 @@ class Localizer:
         fingerprint = self.config.get("steering_fingerprint_model")
         if fingerprint is not None:
             from localization.fingerprint import FingerprintModel
-            self._fingerprint = FingerprintModel(fingerprint)
+            self._fingerprint = FingerprintModel(
+                fingerprint, runtime_resolution_deg=self.fingerprint_runtime_step_deg)
             self._mode = "fingerprint"
             angles = self._fingerprint.search_angles
             self._candidate_angles = np.column_stack((angles, np.zeros(len(angles))))
@@ -448,6 +450,17 @@ class Localizer:
         band_powers = energies/parameters["window_power"]
         spectral_power = np.mean(averaged_power[mask], axis=1)
         effective_bins = float(spectral_power.sum()**2/max(float(np.sum(spectral_power**2)), 1e-30))
+        self._averaged_cross = averaged_cross.copy()
+        self._averaged_power = averaged_power.copy()
+        self._averaged_energies = energies
+        if self._mode == "fingerprint":
+            # Fingerprint scoring consumes the averaged cross spectra directly.
+            # The oversampled GCC curves below are legacy diagnostics only and
+            # cost three 32768-point inverse FFTs per 64 ms input frame. Keep
+            # them in calibration/geometry modes, but do not spend the robot's
+            # real-time budget on unused diagnostics in fingerprint mode.
+            zeros = [0.0, 0.0, 0.0]
+            return [], [], zeros, zeros, zeros, band_powers, effective_bins, False
         curves, lags, delays, ratios = [], [], [], []
         for pair, (first, second) in enumerate(PAIRS):
             speech_cross = averaged_cross[pair]-self._noise_profile["cross_spectrum"][pair]
@@ -476,10 +489,7 @@ class Localizer:
             lags.append(lag)
             delays.append(delay)
         coherences = self._coherence_at_delays(averaged_cross, energies, delays, parameters)
-        self._averaged_cross = averaged_cross.copy()
-        self._averaged_power = averaged_power.copy()
-        self._averaged_energies = energies
-        return curves, lags, delays, coherences, ratios, band_powers, effective_bins
+        return curves, lags, delays, coherences, ratios, band_powers, effective_bins, True
 
     def _curves(self, values):
         parameters = self._window_parameters(len(values))
@@ -559,8 +569,12 @@ class Localizer:
         levels = [_db(power) for power in powers]
         level = float(np.median(levels))
         clip_ratio = float(np.mean(np.abs(values) >= 32700.0 / 32768))
-        curves, lags, raw_delays, coherences, pair_ratios, band_powers, spectral_bins = (
-            self._profile_curves(values) if self._noise_profile is not None else self._curves(values))
+        if self._noise_profile is not None:
+            (curves, lags, raw_delays, coherences, pair_ratios, band_powers,
+             spectral_bins, raw_spatial_diagnostics) = self._profile_curves(values)
+        else:
+            curves, lags, raw_delays, coherences, pair_ratios, band_powers, spectral_bins = self._curves(values)
+            raw_spatial_diagnostics = True
         window_chunks = len(self._spectral_history) if self._noise_profile is not None else 1
         warmup = window_chunks < self.spectral_smoothing_frames
         if self._noise_profile is not None:
@@ -621,6 +635,7 @@ class Localizer:
             "pair_coherence": [round(value, 4) for value in coherences],
             "pair_peak_ratio": [round(value, 4) for value in pair_ratios],
             "pair_peak_ratios": [round(value, 4) for value in pair_ratios],
+            "raw_spatial_diagnostics_available": raw_spatial_diagnostics,
             "tdoa_consistency_samples": round(consistency, 4),
             "channel_levels_db": [round(value, 2) for value in levels],
             "level_db": round(level, 2), "snr_db": round(snr, 2),

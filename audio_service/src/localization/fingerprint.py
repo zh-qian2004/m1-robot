@@ -11,7 +11,7 @@ PAIRS = ((0, 1), (0, 2), (1, 2))
 
 
 class FingerprintModel:
-    def __init__(self, value, *, require_activation=True):
+    def __init__(self, value, *, require_activation=True, runtime_resolution_deg=1.0):
         if not isinstance(value, dict) or value.get("schema") != "m1-localization-steering-fingerprint/v1":
             raise ValueError("invalid steering fingerprint schema")
         if value.get("mode") != "empirical_cross_spectrum":
@@ -77,10 +77,16 @@ class FingerprintModel:
         differences = np.diff(np.r_[np.sort(wrapped), np.sort(wrapped)[0] + 360])
         self.resolution_deg = float(np.median(differences))
         # Keep the persisted model resolution tied to its measured anchors,
-        # while exposing a denser runtime search made from circular complex
-        # interpolation.  A denser search is not a claim of one-degree
-        # accuracy; callers report a separate score-width uncertainty.
-        self.output_resolution_deg = 1.0
+        # while exposing a configurable denser runtime search made from
+        # circular complex interpolation. The runtime step is not an accuracy
+        # claim; callers report a separate score-width uncertainty.
+        runtime_resolution_deg = float(runtime_resolution_deg)
+        if (not math.isfinite(runtime_resolution_deg)
+                or runtime_resolution_deg < 1.0 or runtime_resolution_deg > self.resolution_deg
+                or not math.isclose(360.0 / runtime_resolution_deg,
+                                    round(360.0 / runtime_resolution_deg))):
+            raise ValueError("fingerprint runtime resolution is invalid")
+        self.output_resolution_deg = runtime_resolution_deg
         self.search_angles = np.arange(-180.0, 180.0, self.output_resolution_deg)
         self._anchor_unit = np.asarray([[pair["unit"] for pair in template]
                                         for template in parsed])

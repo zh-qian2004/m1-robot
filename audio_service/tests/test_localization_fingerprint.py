@@ -76,6 +76,13 @@ class FingerprintModelTest(unittest.TestCase):
         self.assertEqual(parsed.output_resolution_deg, 1)
         self.assertEqual(parsed.resolution_deg, 45)
 
+    def test_runtime_search_resolution_can_be_coarsened(self):
+        parsed = FingerprintModel(model(), runtime_resolution_deg=5)
+        self.assertEqual(parsed.output_resolution_deg, 5)
+        self.assertEqual(len(parsed.search_angles), 72)
+        self.assertEqual(parsed.search_angles[0], -180)
+        self.assertEqual(parsed.search_angles[-1], 175)
+
     def test_hash_relevant_content_and_frequency_grid_are_strict(self):
         value = model()
         broken = copy.deepcopy(value)

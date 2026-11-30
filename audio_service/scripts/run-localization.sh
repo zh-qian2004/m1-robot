@@ -56,7 +56,10 @@ if [[ -f "$CONSOLE_LOG" ]]; then
   SIZE=$(stat -c %s "$CONSOLE_LOG" 2>/dev/null || echo 0)
   if [[ "$SIZE" -gt 5242880 ]]; then mv -f "$CONSOLE_LOG" "$CONSOLE_LOG.1"; fi
 fi
-nohup "$PY" "$ENTRY" </dev/null >>"$CONSOLE_LOG" 2>&1 &
+# The six-channel reader has a 64 ms deadline and must win short CPU bursts
+# against dashboard/vision workloads. A modest negative niceness is enough;
+# real-time scheduling would risk starving vendor control processes.
+nohup nice -n -10 "$PY" "$ENTRY" </dev/null >>"$CONSOLE_LOG" 2>&1 &
 PID=$!
 echo "$PID" > "$PID_FILE"
 
