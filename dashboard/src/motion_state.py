@@ -255,9 +255,10 @@ class MotionState:
                         )
                     return
                 if self.command.get("phase") == "observing" and not self.command.get("motion_observed_at"):
-                    self.command["observation_result"] = "not_confirmed"
-                    self._enter_phase("observed_stopped", "stop accepted before movement telemetry was confirmed")
-                    self._enter_phase("completed", "vendor accepted stop; prior movement was not confirmed by available telemetry")
+                    # Remain in observing. A vendor MOVE may reach the wheel
+                    # controller after its HTTP response and after this stop.
+                    # tick() owns physical movement/stop confirmation.
+                    self.command["observation_result"] = "pending"
 
     def mark_vendor_error(self, error, phase=None):
         with self._lock:
@@ -380,10 +381,18 @@ class MotionState:
                     command["_last_motion_mono"] = now_mono
                     self._enter_phase("observed_running", "; ".join(reasons), source="ros")
                 elif command.get("stop_requested"):
-                    if not self._locomotion_active(observation):
+                    # Do not close on the first stationary sample. The live
+                    # cart can apply a queued move after MOTION_STOP was
+                    # accepted; keep watching for that delayed movement.
+                    started = command.get("_started_observe_mono")
+                    elapsed = now_mono - (started if started is not None else now_mono)
+                    if elapsed > command.get("observation_timeout_seconds", 10):
+                        command["error"] = {
+                            "code": "timed_out",
+                            "message": "vendor accepted the command but no physical movement was observed before or after stop",
+                        }
                         command["observation_result"] = "not_confirmed"
-                        self._enter_phase("observed_stopped", "stop confirmed before movement telemetry was available")
-                        self._enter_phase("completed", "vendor accepted; physical movement was not confirmed by available telemetry")
+                        self._enter_phase("timed_out", command["error"]["message"], source="ros")
                 elif not completion and command.get("_started_observe_mono") is not None:
                     elapsed = now_mono - command["_started_observe_mono"]
                     if elapsed > command.get("observation_timeout_seconds", 10):

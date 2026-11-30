@@ -32,6 +32,19 @@ function dashboardFixture() {
         duration_ms: options.durationMs,
       }
     },
+    async motionStatus() {
+      return {
+        command: {
+          request_id: 'approach-operation-1', phase: 'completed',
+          observation_result: 'observed_moving',
+          motion_evidence: ['wheel telemetry indicates motion'],
+        },
+        robot: {
+          locomotion_mode: 'wheeled', wheel_speed_applicable: true,
+          left_wheel_speed: 0, right_wheel_speed: 0,
+        },
+      }
+    },
     async approachPrelock(utterance) {
       calls.push({ prelock: utterance })
       return {
@@ -362,7 +375,7 @@ test('approach-caller falls back to bounded lateral and forward vendor moves whe
   assert.equal(dashboard.calls[0].commandId, 'strafe_right')
   assert.equal(dashboard.calls[0].options.durationMs, 700)
   assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
 })
 
 test('accepted approach falls back after asynchronous sensor acquisition blocks before motion', async () => {
@@ -402,7 +415,7 @@ test('accepted approach falls back after asynchronous sensor acquisition blocks 
   assert.equal(dashboard.calls.length, 2)
   assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-accepted-fallback')
   assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
 })
 
 test('head feedback gap after accepted acquisition uses the same bounded fallback', async () => {
@@ -469,7 +482,7 @@ test('local explicit approach intent moves toward the single stable visible call
   assert.equal(dashboard.calls[0].commandId, 'strafe_right')
   assert.equal(dashboard.calls[0].options.durationMs, 700)
   assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 1_500)
+  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
 })
 
 test('local explicit approach intent reuses captured audio for the vendor FullPlan path', async () => {

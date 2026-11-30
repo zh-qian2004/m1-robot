@@ -24,7 +24,9 @@ const TERMINAL_MOTION_PHASES = new Set([
 ])
 
 const COARSE_CALLER_MOVE_MS = Object.freeze({
-  forward: 1_500,
+  // The wheeled base has a visible command-to-wheel ramp. A 1.5 s hold could
+  // be stopped before the cart had produced useful motion.
+  forward: 3_000,
   strafe_left: 700,
   strafe_right: 700,
 })
@@ -952,7 +954,7 @@ export class M1RobotTools {
     const moveReason = String(reason || 'coarse visual caller approach fallback').slice(0, 200)
     if (preferredLateral && this.moveDirections.includes(preferredLateral)) {
       directions.push(preferredLateral)
-      movements.push(await this.#move({
+      movements.push(await this.#verifiedBoundedMove({
         direction: preferredLateral,
         duration_ms: COARSE_CALLER_MOVE_MS[preferredLateral],
         reason: moveReason,
@@ -960,19 +962,45 @@ export class M1RobotTools {
     }
     if (this.moveDirections.includes('forward')) {
       directions.push('forward')
-      movements.push(await this.#move({
+      movements.push(await this.#verifiedBoundedMove({
         direction: 'forward',
         duration_ms: COARSE_CALLER_MOVE_MS.forward,
         reason: moveReason,
       }))
     }
     if (movements.length === 0) return callerUnavailable('motion_command_unavailable')
+    const movementObserved = movements.some(movement => movement.movement_observed === true)
+    const stopUnconfirmed = movements.some(movement => movement.movement_observed === true
+      && movement.stop_confirmed === false)
+    if (stopUnconfirmed) {
+      await this.stopActive('coarse caller fallback stop confirmation failed').catch(() => {})
+      return callerUnavailable('physical_stop_unconfirmed')
+    }
+    if (!movementObserved) return callerUnavailable('motion_not_observed')
     return {
       status: 'moving', caller_found: true,
-      started: movements.some(movement => movement.accepted !== false),
+      started: true,
       completion_confirmed: false, reason: 'coarse_visual_fallback',
       direction: directions.join('_then_'), precise_arrival_confirmed: false,
       user_message_rule: 'Say only that the robot started moving toward the visible caller; do not claim precise arrival.',
+    }
+  }
+
+  async #verifiedBoundedMove(args) {
+    const movement = await this.#move(args)
+    if (!movement.operation_id || typeof this.dashboard.motionStatus !== 'function') {
+      return { ...movement, movement_observed: false, stop_confirmed: false }
+    }
+    const verification = await this.#waitForMotion({
+      operation_id: movement.operation_id,
+      timeout_ms: Math.min(15_000, Number(args.duration_ms || 0) + 10_000),
+      poll_interval_ms: 200,
+    })
+    return {
+      ...movement,
+      movement_observed: verification?.motion_status?.movement?.observed === true,
+      stop_confirmed: verification?.outcome === 'completed',
+      verification_outcome: verification?.outcome || null,
     }
   }
 

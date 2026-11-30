@@ -151,8 +151,8 @@ def _search_cancelled(epoch):
 
 def _search_head(epoch):
     _check_base_gate(epoch)
-    SOUND_GAZE.yield_head(16)
-    return HEAD_TRACKING.search_once(timeout=15, vendor_timeout=6,
+    SOUND_GAZE.yield_head(19)
+    return HEAD_TRACKING.search_once(timeout=18, vendor_timeout=6,
         cancelled=lambda: _search_cancelled(epoch))
 
 

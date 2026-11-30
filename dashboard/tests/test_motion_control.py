@@ -497,11 +497,21 @@ class MotionStateTests(unittest.TestCase):
         self.assertEqual(self.state.hold_expired(now_mono=0.2), None)
         self.assertEqual(self.state.hold_expired(now_mono=0.3), "req-1")
 
-    def test_stop_before_motion_completes(self):
+    def test_stop_before_motion_waits_for_delayed_motion(self):
         definition, _ = self.begin()
         self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.0)
         self.state.mark_stop_accepted(vendor_response("stop-1"), now_mono=0.1)
-        self.assertEqual(self.state.command["phase"], "completed")
+        self.assertEqual(self.state.command["phase"], "observing")
+        self.assertEqual(self.state.command["observation_result"], "pending")
+        self.state.tick(self.observation(left_wheel_speed=80, right_wheel_speed=82), now_mono=1.0)
+        self.assertEqual(self.state.command["phase"], "observed_running")
+
+    def test_stop_before_unobserved_motion_times_out_truthfully(self):
+        definition, _ = self.begin()
+        self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.0)
+        self.state.mark_stop_accepted(vendor_response("stop-1"), now_mono=0.1)
+        self.state.tick(self.observation(), now_mono=8.5)
+        self.assertEqual(self.state.command["phase"], "timed_out")
         self.assertEqual(self.state.command["observation_result"], "not_confirmed")
 
     def test_stop_cancels_workflow_and_releases_command_slot(self):
@@ -694,6 +704,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_wheeled_mode_allows_forward_and_lateral_motion(self):
         self.store.observation["is_on_car"] = 1
+        self.controller.motion.update_observation(self.store.observation)
         for command_id, vendor_command in (
             ("move_forward", "MOVE_FORWARD"),
             ("strafe_left", "STRAFE_LEFT"),
@@ -706,6 +717,12 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(result["accepted"])
                 self.assertIn(("command", vendor_command), self.vendor.calls)
                 self.controller.stop("test cleanup", "unit")
+                command = self.controller.motion.command
+                self.controller.motion.tick(
+                    self.store.observation,
+                    now_mono=(command["_started_observe_mono"]
+                              + command["observation_timeout_seconds"] + .1),
+                )
 
     def test_unknown_mount_state_fails_closed_for_mode_specific_motion(self):
         self.store.observation["is_on_car"] = None

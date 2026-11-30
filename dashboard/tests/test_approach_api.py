@@ -105,7 +105,7 @@ class ApproachApiTest(unittest.TestCase):
         response = asyncio.run(main.approach_start(self.payload, self.request))
 
         self.assertEqual(response.status_code, 202)
-        self.head.search_once.assert_called_once_with(timeout=15, vendor_timeout=6, cancelled=mock.ANY)
+        self.head.search_once.assert_called_once_with(timeout=18, vendor_timeout=6, cancelled=mock.ANY)
         self.approach.start.assert_called_once()
         self.assertEqual(
             self.approach.start.call_args.kwargs['vendor_head_search'],
@@ -249,7 +249,7 @@ class ApproachApiTest(unittest.TestCase):
             result = asyncio.run(main.approach_prelock(payload))
         self.assertEqual(result['status'], 'locked')
         self.assertFalse(result['motion_ready'])
-        self.head.search_once.assert_called_once_with(timeout=15, vendor_timeout=6, cancelled=mock.ANY)
+        self.head.search_once.assert_called_once_with(timeout=18, vendor_timeout=6, cancelled=mock.ANY)
         self.assertTrue(result['vendor_head_search']['person_observed'])
         self.native.prepare_perception.assert_called_once_with(timeout=2)
         self.native.stop_preparation.assert_called_once_with(preparation_id='prep-1', timeout=2)
