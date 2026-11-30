@@ -111,13 +111,17 @@ class BoundedHeadSweep:
                 "source_frame_sequence", "received_monotonic", "source_capture_mono", "tracking_epoch")}
         if not isinstance(frame.get("tracks"), list):
             return None, None
+        # The tracker intentionally retains lost/tentative history in the
+        # frame.  Those entries are not additional visible people and must
+        # not hide one current confirmed caller during the bounded sweep.
         tracks = [track for track in frame["tracks"] if isinstance(track, dict)
-                  and track.get("label") == "person"]
+                  and track.get("label") == "person"
+                  and track.get("track_state") == "confirmed"
+                  and track.get("missed_frames", 0) == 0]
         if len(tracks) != 1:
             return None, None
         track = tracks[0]
-        if (track.get("track_id") is None or track.get("track_state") != "confirmed"
-                or track.get("missed_frames", 0) != 0):
+        if track.get("track_id") is None:
             return None, None
         return {**settled, "track_id":track["track_id"], "tracking_epoch":track.get("tracking_epoch"),
                 "source_frame_sequence":sequence, "received_monotonic":stamp,

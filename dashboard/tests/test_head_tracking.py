@@ -396,6 +396,26 @@ class HeadSweepTest(unittest.TestCase):
         self.assertFalse(result["sweep"]["restoration"]["attempted"])
         self.assertLessEqual(result["elapsed_ms"],15000.)
 
+    def test_sweep_ignores_lost_tracker_history_beside_one_visible_person(self):
+        original = self.controller.search_vision
+        def with_history():
+            data = original()
+            if data["result"]["tracks"]:
+                data["result"]["tracks"].extend([
+                    {"label":"person", "track_id":"lost", "tracking_epoch":"epoch",
+                     "track_state":"lost", "missed_frames":4},
+                    {"label":"person", "track_id":"tentative", "tracking_epoch":"epoch",
+                     "track_state":"tentative", "missed_frames":0},
+                ])
+            return data
+        self.controller.search_vision = with_history
+
+        result = self.search()
+
+        self.assertTrue(result["person_observed"])
+        self.assertEqual(result["evidence_source"],"bounded_head_sweep")
+        self.assertEqual(result["sweep"]["visual_evidence"]["track_id"],"0")
+
     def test_two_independent_fresh_empty_frames_advance_pose_and_restore(self):
         self.people = 0
         result = self.search()
