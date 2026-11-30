@@ -34,6 +34,7 @@ const COARSE_CALLER_MOVE_MS = Object.freeze({
 // existing single-person visual fallback may still provide useful motion.
 // Safety, charging and ownership failures are intentionally excluded.
 const COARSE_CALLER_ACQUISITION_FALLBACKS = new Set([
+  'head_pose_feedback_gap',
   'head_pose_stale',
   'lidar_stale',
   'native_target_unavailable',
@@ -887,7 +888,12 @@ export class M1RobotTools {
   }
 
   async #startCallerApproach(binding, requestId, reason) {
-    const clientRequestId = approachRequestId(binding.utterance.session_id, requestId)
+    // The realtime model and local deterministic ASR may recognize the same
+    // command concurrently.  Bind both paths to the captured turn so they
+    // share one Dashboard operation instead of racing 202 against 409.
+    const turnId = String(binding?.utterance?.turn_id || '').trim()
+    const canonicalRequestId = turnId ? `caller-turn:${turnId}` : requestId
+    const clientRequestId = approachRequestId(binding.utterance.session_id, canonicalRequestId)
     const existing = this.callerApproaches.get(clientRequestId)
     if (existing) return existing
     const pending = (async () => {
