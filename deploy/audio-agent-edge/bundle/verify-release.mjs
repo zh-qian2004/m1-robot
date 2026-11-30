@@ -42,10 +42,18 @@ if (!wakeWord.includes('retained_command_audio_ms: this.ringBytes / 32')
   || !wakeWord.includes("source === 'local_asr' && Number.isFinite(replayMs)")) {
   throw new Error('M1 local wake keyword suppression is not present in the release')
 }
+if (!wakeWord.includes("'n ǐ h ǎo x iǎo m ài @你好小麦'")
+  || wakeWord.includes('@你好M1')) {
+  throw new Error('Edge release must use the 你好小麦 wake phrase')
+}
 const wakeAsr = await readReleaseFile('examples/m1-robot/wake_asr.py')
 if (!wakeAsr.includes('def command_tail_ms(text, audio_ms):')
   || !wakeAsr.includes("'replay_ms': elapsed_ms + 200 + tail_ms if tail_ms else 0")) {
   throw new Error('M1 same-utterance wake command retention is not present in the release')
+}
+if (!wakeAsr.includes("WAKE_PHRASE = re.compile(r'你好小麦')")
+  || wakeAsr.includes('你好(?:m')) {
+  throw new Error('Local wake ASR must use the 你好小麦 phrase')
 }
 const realtimeRuntime = await readReleaseFile('server/src/voice/realtime-session-runtime.mjs')
 if (!realtimeRuntime.includes('first local')

@@ -1,0 +1,87 @@
+diff --git a/examples/m1-robot/wake-word.mjs b/examples/m1-robot/wake-word.mjs
+--- a/examples/m1-robot/wake-word.mjs
++++ b/examples/m1-robot/wake-word.mjs
+@@ -1,14 +1,10 @@
+ import { WakeWordRuntime } from '../../shared/wake-word/runtime.mjs'
+ import { NativeWakeWordRuntime } from './native-wake-word.mjs'
+ 
+-// English letter M + Chinese 一, or English M one. Tokens are checked against
+-// the downloaded model before inference; both pronunciations have one label.
++// A pure-Mandarin phrase avoids the letter/digit pronunciation ambiguity of
++// "M1". Tokens are checked against the downloaded model before inference.
+ export const M1_WAKE_KEYWORDS = [
+-  'n ǐ h ǎo EH1 M y ī @你好M1',
+-  'n ǐ h ǎo EH1 M IY1 @你好M1',
+-  'n ǐ h ǎo EH1 M W AH1 N @你好M1',
+-  'n ǐ h ǎo ài m ǔ y ī @你好M1',
+-  'n ǐ h ǎo ài m ǔ IY1 @你好M1',
++  'n ǐ h ǎo x iǎo m ài @你好小麦',
+ ].join('\n') + '\n'
+ 
+ export class M1WakeWord {
+@@ -72,7 +68,7 @@ export class M1WakeWord {
+       : this.muted ? 'muted' : this.suspended ? 'suspended'
+         : !this.runtime.ready ? 'loading' : !this.connected ? 'disconnected'
+           : this.sleeping ? 'waiting' : !this.voiceReady ? 'waking' : 'awake'
+-    this.onStatus({ component: 'wake_word', state, keyword: '你好M1', ...(error ? { error } : {}) })
++    this.onStatus({ component: 'wake_word', state, keyword: '你好小麦', ...(error ? { error } : {}) })
+   }
+ 
+   connection(state) {
+@@ -133,7 +129,7 @@ export class M1WakeWord {
+     this.onWake()
+     this.lastActivity = detectedAt
+     this.runtime.reset()
+-    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好M1', source,
++    this.onTelemetry({ event: 'wake_word.detected', keyword: '你好小麦', source,
+       detected_at_ms: detectedAt, discarded_keyword_audio_ms: (originalBytes - this.ringBytes) / 32,
+       retained_command_audio_ms: this.ringBytes / 32,
+       detector_lookback_ms: Number.isFinite(lookbackMs) ? lookbackMs : null })
+@@ -248,7 +244,7 @@ export class M1WakeWord {
+   definitions() {
+     return this.enabled ? [{
+       name: 'm1_sleep',
+-      description: '用户说“进入休眠”“先别听了”“语音待机”“休息一下”等明确要求暂停语音交互时，立即调用本工具进入语音待机。无需查询机器人状态或等待后台任务。成功后保持安静，用户说“你好M1”即可重新唤醒。该工具只控制语音交互，保留后台任务与机器人当前运动状态。',
++      description: '用户说“进入休眠”“先别听了”“语音待机”“休息一下”等明确要求暂停语音交互时，立即调用本工具进入语音待机。无需查询机器人状态或等待后台任务。成功后保持安静，用户说“你好小麦”即可重新唤醒。该工具只控制语音交互，保留后台任务与机器人当前运动状态。',
+       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+       response_on_success: 'none', max_calls_per_turn: 1,
+     }] : []
+@@ -264,7 +260,7 @@ export class M1WakeWord {
+         status: 'failed', error: { code: 'invalid_arguments', message: '语音休眠工具不接受参数。' },
+       }
+       this.sleep('voice_command')
+-      return { status: 'completed', output: { state: 'sleeping', wake_word: '你好M1' } }
++      return { status: 'completed', output: { state: 'sleeping', wake_word: '你好小麦' } }
+     }
+     if (!this.enabled || event.name !== 'desktop.presence.enter_sleep') return null
+     this.sleep('requested')
+diff --git a/examples/m1-robot/wake_asr.py b/examples/m1-robot/wake_asr.py
+--- a/examples/m1-robot/wake_asr.py
++++ b/examples/m1-robot/wake_asr.py
+@@ -9,7 +9,7 @@ import ctypes
+ import numpy as np
+ 
+ 
+-WAKE_PHRASE = re.compile(r'你好(?:m(?:1|一|幺|one)|(?:艾姆|爱姆|艾木)(?:1|一|幺))(?![a-z0-9])')
++WAKE_PHRASE = re.compile(r'你好小麦')
+ 
+ 
+ def normalized_text(text):
+@@ -20,7 +20,7 @@ def normalized_text(text):
+ 
+ def matches_wake_phrase(text):
+     text = normalized_text(text)
+-    # Require the complete greeting and robot name; never match M1/你好 alone.
++    # Require the complete phrase; never match 小麦/你好 alone.
+     return bool(WAKE_PHRASE.search(text))
+ 
+ 
+@@ -194,7 +194,7 @@ class LocalWakeFallback:
+                         elapsed_ms = (time.monotonic()-enqueued)*1000
+                         tail_ms = command_tail_ms(text, len(samples)/16)
+                         self.emit({'type': 'detected', 'source': 'local_asr',
+-                                   'generation': generation, 'keyword': '你好M1',
++                                   'generation': generation, 'keyword': '你好小麦',
+                                    'lookback_ms': len(samples)/16 + elapsed_ms + 200,
+                                    'command_tail_ms': tail_ms,
+                                    'replay_ms': elapsed_ms + 200 + tail_ms if tail_ms else 0})

@@ -2,7 +2,7 @@
 
 > **2026-11-29 前半球 V2：** 正前方 1.5 秒固定前进仅作为已通过的历史基线，不再是 `m1_approach_caller` 的默认实现。当前工具精确绑定本轮 utterance，调用 Dashboard 的无底盘预锁，并在缺少可信方向或人员一致性时保持停止；预锁通过后启动厂家 FullPlan 仍是下一阶段。
 
-> **发布依赖：** 端侧 bundle 必须包含 `sherpa-onnx 1.13.8`；缺失时 Agent 主体仍显示在线，但唤醒模块会进入 `error`，无法响应“你好 M1”。发布还会包含 `examples/m1-robot/*.py`，避免屏幕文字 worker 被遗漏。
+> **发布依赖：** 端侧 bundle 必须包含 `sherpa-onnx 1.13.8`；缺失时 Agent 主体仍显示在线，但唤醒模块会进入 `error`，无法响应“你好小麦”。发布还会包含 `examples/m1-robot/*.py`，避免屏幕文字 worker 被遗漏。
 
 ## 连续数字串识别（2026-11-13）
 
