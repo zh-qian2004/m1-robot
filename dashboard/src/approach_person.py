@@ -513,6 +513,7 @@ class ApproachController:
         retryable = {"scan_unavailable", "lidar_stale", "vision_stale", "head_pose_stale",
                      "sensor_time_mismatch", "range_history_unavailable",
                      "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered",
+                     "fullplan_probe_observation_stale",
                      # The vendor producer is enabled immediately before
                      # prelock and may need several detector frames before a
                      # finite polar target appears. Keep it owned and the base

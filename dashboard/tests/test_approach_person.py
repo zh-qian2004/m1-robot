@@ -301,7 +301,7 @@ class ApproachControllerTest(unittest.TestCase):
         self.assertTrue(perception.calls[-1][2])
 
     def test_development_prelock_retries_brief_stale_sensor_results_before_fullplan(self):
-        for stale_reason in ("lidar_stale", "vision_stale"):
+        for stale_reason in ("lidar_stale", "vision_stale", "fullplan_probe_observation_stale"):
             with self.subTest(reason=stale_reason):
                 self.setUp()
                 perception = DevelopmentPerception(self.clock)

@@ -1172,6 +1172,8 @@ class ApproachPerception:
             "association_mode": "post_vendor_head_aim",
         }
         failures = []
+        probe_enabled = ((self.config.get("development_motion") or {}).get(
+            "allow_fullplan_target_acquisition_probe") is True)
         # Newest successful synchronized observation wins.  Requiring the
         # record to postdate the sound window prevents pre-turn camera frames
         # from being relabelled as a post-aim lock.
@@ -1225,6 +1227,21 @@ class ApproachPerception:
                 self._remember(probe)
                 return result
             failures.append(probe.get("reason"))
+            if probe_enabled:
+                # A FullPlan acquisition probe may only use the newest
+                # jointly observed visual/LiDAR record. If that record is not
+                # usable, let the controller retry after the perception
+                # poller publishes another one; never fall back to an older
+                # target record merely because it still exists in history.
+                result["reason"] = probe.get("reason") or association.get("reason")
+                result["blocking_reasons"] = sorted({reason for reason in failures if reason})
+                self._remember(self._unavailable(
+                    result["reason"] or "fresh_post_aim_observation_unavailable",
+                    blocking_reasons=result["blocking_reasons"]))
+                return result
+        # The strict calibrated path may still close timing coverage with a
+        # later poll record. The probe-enabled path returned above, so none of
+        # these historical records can authorize a FullPlan acquisition probe.
         for record in reversed(records):
             if record.get("collected_mono", 0) <= sound_end:
                 continue
@@ -1456,12 +1473,19 @@ class ApproachPerception:
                 "head_search_target_changed" if lock_context is None else "locked_target_lost")
         age_limit = (self.config.get("development_perception") or {}).get(
             "max_observation_age_seconds", 1.)
+        target_max_age_ms = self.config.get("target_max_age_ms", 700)
         received = frame.get("received_monotonic")
         sensors = record.get("sensors") or {}
         scan, head = sensors.get("scan") or {}, sensors.get("head") or {}
         scan_received, head_received = scan.get("received_mono"), head.get("received_mono")
         if (not _finite(age_limit) or not 0 < age_limit <= 1.
-                or not all(_finite(value) for value in (received, scan_received, head_received))
+                or not _finite(target_max_age_ms) or not 0 < target_max_age_ms <= 1000):
+            return self._unavailable("fullplan_probe_freshness_invalid")
+        # The probe is handed straight to ApproachController, whose target
+        # freshness check is authoritative for starting motion. Never create a
+        # lock that perception accepts but the controller immediately rejects.
+        age_limit = min(age_limit, target_max_age_ms/1000.)
+        if (not all(_finite(value) for value in (received, scan_received, head_received))
                 or any(evaluation_time-value < -.001 or evaluation_time-value > age_limit
                        for value in (received, scan_received, head_received))):
             return self._unavailable("fullplan_probe_observation_stale")

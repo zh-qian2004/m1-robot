@@ -628,6 +628,24 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["lock_context"]["mode"],
                          "fullplan_target_acquisition_probe")
 
+        clock.value=10.8
+        stale=provider._fullplan_probe_lock(
+            provider._records()[-1],direction=direction,now=clock())
+        self.assertFalse(stale["available"],stale)
+        self.assertEqual(stale["reason"],"fullplan_probe_observation_stale")
+
+        # A bad newest record must not cause prelock to reuse the older valid
+        # target record. The controller will retry after a new poll instead.
+        source.set_frame(10.9)
+        source.native.update(valid=False,reason="target_lost")
+        source.native["raw"].update(distance=-1.,has_face=False)
+        source.sensors["scan"]["timestamp_valid"]=False
+        self.assertTrue(provider.poll_once())
+        no_fallback=provider.prelock_call(utterance())
+        self.assertFalse(no_fallback["available"],no_fallback)
+        self.assertFalse(no_fallback["motion_ready"],no_fallback)
+        self.assertEqual(no_fallback["reason"],"scan_unavailable")
+
     def test_call_event_id_is_stable_and_requires_bound_turn(self):
         first={**utterance(),"audio_instance_id":"audio-a","audio_start_sequence":100,"audio_end_sequence":130}
         self.assertEqual(call_event_id(first),call_event_id(dict(reversed(list(first.items())))))
