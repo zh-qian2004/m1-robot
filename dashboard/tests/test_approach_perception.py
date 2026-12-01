@@ -181,7 +181,7 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["status"],"locked",result)
         self.assertTrue(result["motion_ready"],result)
 
-    def test_vendor_headonly_fallback_requires_local_complete_person_receipt(self):
+    def test_vendor_headonly_requires_complete_owned_search_receipt(self):
         provider,source,_=self.build()
         self.populate(provider,source,sound_valid=False)
         base={
@@ -195,7 +195,7 @@ class ApproachPerceptionTest(unittest.TestCase):
             with self.subTest(field=field):
                 result=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
                 self.assertFalse(result["available"])
-                self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
+                self.assertEqual(result["reason"],"vendor_head_direction_unavailable")
 
     def visual_search_fixture(self, source_name, *, sound_valid=False, sound_angle=0.):
         profile=make_profile()
@@ -310,24 +310,24 @@ class ApproachPerceptionTest(unittest.TestCase):
                     self.assertTrue(direction["available"],direction)
                     self.assertEqual(direction["search_target_identity"]["track_id"],1)
                     self.assertEqual(direction["association_anchor_mono"],9.81)
-                    if sound_valid:
-                        self.assertEqual(direction["direction_source"],"bound_utterance_sound")
-                        self.assertGreaterEqual(direction["sound_measurements"],2)
+                    self.assertEqual(direction["direction_source"],source_name)
+                    self.assertEqual(direction["sound_measurements"],0)
                     source.set_frame(10.1,sound_valid=sound_valid,track_id=2)
                     provider.poll_once()
                     result=provider.prelock_call(utterance(),vendor_head_search=search)
                     self.assertEqual(result["reason"],"head_search_target_changed")
                     self.assertFalse(result["motion_ready"])
 
-    def test_sufficient_sound_does_not_mask_invalid_or_conflicting_visual_fastpath(self):
+    def test_vendor_head_result_ignores_repository_sound_but_invalid_visual_is_rejected(self):
         provider,_,_,search=self.visual_search_fixture("current_view_visual",sound_valid=True,sound_angle=45.)
         conflict=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
-        self.assertEqual(conflict["reason"],"head_search_sound_direction_mismatch")
-        self.assertFalse(conflict["available"])
+        self.assertTrue(conflict["available"],conflict)
+        self.assertEqual(conflict["direction_source"],"current_view_visual")
+        self.assertEqual(conflict["sound_measurements"],0)
         provider,_,_,search=self.visual_search_fixture("current_view_visual",sound_valid=True)
         search["visual_evidence"]["track_id"]=99
         invalid=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
-        self.assertEqual(invalid["reason"],"head_search_visual_evidence_invalid")
+        self.assertEqual(invalid["reason"],"vendor_head_direction_unavailable")
         self.assertFalse(invalid["available"])
 
     def test_visual_fastpath_rejects_same_track_id_after_tracker_restart(self):

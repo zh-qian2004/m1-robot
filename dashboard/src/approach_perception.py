@@ -986,9 +986,6 @@ class ApproachPerception:
         }
         if self.closed:
             return {**base, "reason": "perception_closed"}
-        records = self._sound_records()
-        if not records:
-            return {**base, "reason": "perception_history_unavailable"}
         if not isinstance(utterance, dict) or event_id is None:
             return {**base, "reason": "captured_utterance_required"}
         start, end = utterance.get("start_captured_mono"), utterance.get("end_captured_mono")
@@ -996,6 +993,22 @@ class ApproachPerception:
                 or end-start > self.max_utterance_seconds or self.clock()-end > self.history_seconds
                 or utterance.get("discontinuity") is not False):
             return {**base, "reason": "utterance_capture_interval_invalid"}
+        # The vendor HeadOnly action already consumed its live microphone
+        # direction. Once its out-of-band result is bound to this call and
+        # passes the existing person/pose evidence checks, use it directly.
+        # A summon receipt never falls back to repository localization and
+        # repository sound observations can never veto this result.
+        vendor_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
+        if vendor_direction is not None:
+            return vendor_direction
+        if vendor_head_search is not None:
+            # Summon operations always carry their owned vendor search receipt.
+            # An invalid receipt is a vendor-search failure; never substitute a
+            # second, independently computed repository acoustic direction.
+            return {**base, "reason": "vendor_head_direction_unavailable"}
+        records = self._sound_records()
+        if not records:
+            return {**base, "reason": "perception_history_unavailable"}
         development = self.config.get("development_direction_binding") or {}
         development_timing = development.get("allow_unverified_timing") is True
         try:
@@ -1068,9 +1081,6 @@ class ApproachPerception:
                 seen.add(key)
                 observations.append(value)
         if len(observations) < self.min_sound_observations:
-            vendor_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
-            if vendor_direction is not None:
-                return vendor_direction
             return {**base,
                     "reason": timing_failures[-1] if timing_failures else "utterance_sound_measurements_insufficient",
                     "sound_measurements": len(observations)}
