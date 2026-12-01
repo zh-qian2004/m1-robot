@@ -201,6 +201,11 @@ class HeadTrackingRosTransport:
                     future, self._remaining(deadline), "Head tracking start acceptance")
                 if not handle.accepted:
                     raise RuntimeError("Vendor rejected head tracking start")
+                # rclpy can wake the synchronous waiter before running the
+                # earlier state callback. Settle the accepted handle in this
+                # path too, otherwise callers can observe accepted=false and
+                # cancel a Full goal that the vendor has already accepted.
+                self._on_start_response(generation, future)
             except Exception as exc:
                 with self._lock:
                     self._abandoned_start = True
@@ -219,6 +224,11 @@ class HeadTrackingRosTransport:
             with self._lock:
                 if generation != self._generation:
                     abandoned = True
+                elif self._start_handle is handle and self._status["owns_session"]:
+                    # Both the rclpy done callback and the synchronous start
+                    # path may settle the same response. Register result and
+                    # cancellation handling exactly once.
+                    return
                 else:
                     self._pending_start = False
                     self._start_response.set()

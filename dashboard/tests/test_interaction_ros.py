@@ -107,6 +107,25 @@ class InteractionTest(unittest.TestCase):
         self.assertFalse(state["target_lock_verified"])
         self.assertFalse(state["supports_target_id"])
 
+    def test_start_acceptance_is_settled_when_waiter_wakes_before_state_callback(self):
+        handle = Handle()
+        future = ReorderedDoneFuture(handle)
+        value = transport()
+        value._action.send_goal_async = lambda goal, **kwargs: future
+
+        state = value.start_interaction()
+
+        self.assertTrue(state["start_accepted"])
+        self.assertTrue(state["owns_session"])
+        self.assertEqual(state["execution_state"], "accepted")
+        self.assertFalse(state["acceptance_outstanding"])
+        # The delayed original callback is idempotent and must not undo the
+        # accepted session or register a second ownership transition.
+        future.callbacks[0](future)
+        settled = value.snapshot()
+        self.assertTrue(settled["start_accepted"])
+        self.assertTrue(settled["owns_session"])
+
     def test_feedback_does_not_prove_physical_completion_or_release_ownership(self):
         value = transport(Handle())
         value.start_interaction()
