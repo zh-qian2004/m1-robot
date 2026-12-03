@@ -174,12 +174,14 @@ class HeadTrackingController:
             visual_probes = {}
             post_stop_correction = None
             visual_centering = None
+            current_view_correction = None
 
             def save_result(result, owned):
                 result["timings"] = {**timings, "total_ms":result["elapsed_ms"]}
                 result["visual_checks"] = {name:probe.diagnostics() for name,probe in visual_probes.items()}
                 result["post_stop_correction"] = post_stop_correction
                 result["visual_centering"] = visual_centering
+                result["current_view_correction"] = current_view_correction
                 with self.lock:
                     self.last_search = copy.deepcopy(result)
                 if owned:
@@ -494,6 +496,42 @@ class HeadTrackingController:
             current_probe = visual_probe(started,"quiet") if idle(initial_status) else None
             current_person = None
 
+            def correct_visible_pitch():
+                # An already visible caller must not be discarded merely
+                # because wake gaze used a different pitch. Retain yaw and
+                # confirm a new calibrated frame before any target binding.
+                nonlocal current_probe, current_view_correction
+                if (current_view_correction is not None or current_probe is None
+                        or not self.head_move or not idle(self.transport.snapshot())):
+                    return
+                pose, now = self.observe(), clock()
+                age = (pose.get("ages") or {}).get("head")
+                yaw, pitch = pose.get("head_yaw"), pose.get("head_pitch")
+                if (not finite(age) or not 0 <= age <= .5 or not finite(yaw)
+                        or not -45 <= yaw <= 45 or not finite(pitch)
+                        or current_probe._pitch_matches(pitch)):
+                    return
+                view = self.search_vision() or {}
+                frame = view.get("result") or {}
+                received = frame.get("received_monotonic")
+                people = [p for p in (frame.get("tracks") or []) if isinstance(p, dict)
+                          and p.get("label") == "person" and p.get("track_state") == "confirmed"
+                          and p.get("missed_frames", 0) == 0]
+                if (view.get("available") is not True or view.get("stale") is True
+                        or not finite(received) or not 0 <= now-received <= .8
+                        or len(people) != 1 or people[0].get("track_id") is None
+                        or not frame.get("tracking_epoch")
+                        or people[0].get("tracking_epoch") != frame["tracking_epoch"]):
+                    return
+                visual_quiet(force=True)
+                yaw = max(-38., min(38., yaw))
+                current_view_correction = {"attempted": True, "target_yaw_deg": yaw,
+                    "target_pitch_deg": self.search_pitch, "reason": "visible_person_pitch_correction",
+                    "sent_mono": clock()}
+                self.head_move(yaw=yaw, pitch=self.search_pitch,
+                    timeout=max(.01, min(2., vendor_deadline-clock())), cancelled=cancelled)
+                current_probe = visual_probe(clock(), "quiet")
+
             # The Agent commonly speaks a short acknowledgement immediately
             # before calling this endpoint.  Do not let that playback become
             # the sound target; require an idle playback tail first.
@@ -509,8 +547,12 @@ class HeadTrackingController:
                     quiet_since = None
                 if not playback and quiet_since is None:
                     quiet_since = now
+                if not playback:
+                    correct_visible_pitch()
                 current_person = current_probe.poll() if current_probe and idle(self.transport.snapshot()) else None
-                if quiet_since is not None and now - quiet_since >= self.release_delay:
+                correction_pending = (current_view_correction is not None and current_person is None
+                    and clock()-current_view_correction["sent_mono"] < 2.)
+                if quiet_since is not None and now - quiet_since >= self.release_delay and not correction_pending:
                     break
                 sleep(min(.1, max(0., vendor_deadline - now)))
             if quiet_since is None or clock() - quiet_since < self.release_delay:

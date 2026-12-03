@@ -258,8 +258,8 @@ async def lifespan(_):
     VISION.start()
     await asyncio.to_thread(HEAD_COMMAND.start)
     HEAD_TRACKING.start()
-    SOUND_LOCALIZATION.start()
-    SOUND_GAZE.start()
+    # Summon direction belongs to the manufacturer's wake/head pipeline.
+    # Do not run the historical SRP localizer proxy or its competing head policy.
     await asyncio.to_thread(APPROACH_ROS.start)
     APPROACH_SESSION.start()
     APPROACH_PERCEPTION.start()

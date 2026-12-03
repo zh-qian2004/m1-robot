@@ -134,7 +134,8 @@ class ApproachController:
                   "head_search": {key: copy.deepcopy(vendor_head_search[key]) for key in (
                       "completed", "person_observed", "reason", "feedback", "stop_confirmed",
                       "head_after", "started_mono", "completed_mono", "elapsed_ms", "evidence_source", "sweep",
-                      "visual_evidence", "vendor_started", "timings", "post_stop_correction", "visual_checks")
+                      "visual_evidence", "vendor_started", "timings", "post_stop_correction", "visual_checks",
+                      "current_view_correction")
                       if isinstance(vendor_head_search, dict) and key in vendor_head_search},
                   "_acquire_retry_deadline": now + retry_seconds,
                   "_last_vehicle_sequence": None,
@@ -272,7 +273,8 @@ class ApproachController:
             reasons.append("not_on_vehicle")
         if business.get("is_lift") not in (None, 0, False):
             reasons.append("robot_lifted")
-        if (scan.get("timestamp_valid") is not True or not fresh(scan.get("age_ms"), self.config.get("sensor_max_age_ms", 700))
+        scan_max_age = self.config.get("scan_max_age_ms", self.config.get("sensor_max_age_ms", 700))
+        if (scan.get("timestamp_valid") is not True or not fresh(scan.get("age_ms"), scan_max_age)
                 or scan.get("valid_count", 0) <= 0):
             reasons.append("scan_unavailable")
         if (not fresh(vehicle.get("received_age_ms"), self.config.get("sensor_max_age_ms", 700))
@@ -627,6 +629,18 @@ class ApproachController:
             op["_last_vehicle_sequence"] = (sensors.get("vehicle") or {}).get("sequence", op["_last_vehicle_sequence"])
         failure = self._safety(sensors)
         if failure:
+            # Keep the triggering inputs: a terminal reason alone cannot
+            # distinguish a lost stream, delayed receipt, or a bad header clock.
+            with self.lock:
+                op["failure_sensors"] = {name: {key: copy.deepcopy(value)
+                    for key, value in (sensors.get(name) or {}).items()
+                    if key in {"sequence", "timestamp_valid", "timestamp_source", "header_stamp_seconds",
+                               "received_mono", "captured_mono", "age_ms", "received_age_ms",
+                               "valid_count", "left_speed_raw", "right_speed_raw", "frame_id"}}
+                    for name in ("scan", "vehicle", "odometry")}
+                op["failure_sensor_limits"] = {
+                    "scan_max_age_ms": self.config.get("scan_max_age_ms", self.config.get("sensor_max_age_ms", 700)),
+                    "sensor_max_age_ms": self.config.get("sensor_max_age_ms", 700)}
             self._request_stop(op, failure[0], "failed")
             return
         elapsed = self.clock() - op["started_mono"]

@@ -767,6 +767,20 @@ class HeadSweepTest(unittest.TestCase):
 
 
 class VisualFastPathTest(unittest.TestCase):
+    def test_visible_person_wrong_pitch_keeps_yaw_and_skips_vendor_search(self):
+        self.f.pose.update(head_yaw=28., head_pitch=20.)
+        self.f.visible_yaw = 28.
+        def move(**kwargs):
+            self.f.move(**kwargs)
+            self.f.pose["head_pitch"] = -28.2
+        self.f.controller.head_move = move
+        result = self.f.search()
+        self.assertTrue(result["person_observed"])
+        self.assertEqual(result["evidence_source"], "current_view_visual")
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual([item[:2] for item in self.f.moves], [(28., 25.)])
+        self.assertGreater(result["visual_evidence"]["received_monotonic"], self.f.moves[0][2])
+
     def setUp(self):
         self.f = HeadSweepTest()
         self.f.setUp()

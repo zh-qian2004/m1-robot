@@ -168,6 +168,19 @@ class DevelopmentPerception(Perception):
 
 
 class ApproachControllerTest(unittest.TestCase):
+    def test_scan_budget_is_separate_and_failure_preserves_triggering_sample(self):
+        self.controller.config["scan_max_age_ms"] = 1000
+        self.running()
+        self.ros.sensors["scan"]["age_ms"] = 850
+        self.assertEqual(self.step()["state"], "approaching")
+        self.ros.sensors["scan"]["age_ms"] = 1001
+        result = self.step()
+        self.assertEqual(result["reason"], "scan_unavailable")
+        self.assertEqual(result["failure_sensors"]["scan"]["age_ms"], 1001)
+        self.assertEqual(result["failure_sensor_limits"]["scan_max_age_ms"], 1000)
+        self.ros.sensors["vehicle"]["received_age_ms"] = 701
+        self.assertIn("vehicle_feedback_unavailable", self.controller._safety(self.ros.sensors))
+
     def setUp(self):
         self.clock = Clock()
         self.ros, self.session, self.motion = Ros(self.clock), Session(), Motion()
