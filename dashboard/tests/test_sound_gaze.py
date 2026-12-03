@@ -16,6 +16,14 @@ class Clock:
 
 
 class SoundGazeTest(unittest.TestCase):
+    def test_vendor_direction_moves_head_from_one_current_event(self):
+        self.sound = {"recent_observation": {
+            "available": True, "observation_id": "vendor-1", "azimuth_deg": 32,
+            "age_ms": 25, "source": "vendor_kw_detect"}}
+        self.controller.tick()
+        self.assertEqual(len(self.moves), 1)
+        self.assertEqual((self.moves[0]["yaw"], self.moves[0]["pitch"]), (12, 25))
+
     def setUp(self):
         self.clock = Clock()
         self.sound = {"recent_observation": {"available": False}}

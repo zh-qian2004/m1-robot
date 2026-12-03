@@ -201,7 +201,7 @@
     }
   },
   "sound_gaze": {
-    "enabled": false,
+    "enabled": true,
     "poll_interval_seconds": 0.1,
     "max_observation_age_ms": 1500,
     "confirm_tolerance_deg": 15,
@@ -210,7 +210,7 @@
     "min_command_interval_seconds": 0.1,
     "target_filter_alpha": 0.35,
     "playback_check_interval_seconds": 0.5,
-    "pitch_command_deg": -25
+    "pitch_command_deg": 25
   },
   "sensors": {
     "lidar": {"label": "2D LiDAR", "topic_key": "lidar", "presence_topic": "/HardwareLidar_topic"},

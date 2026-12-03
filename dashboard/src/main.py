@@ -119,8 +119,20 @@ def _sound_gaze_control_status():
             "head_owner": HEAD_TRACKING.transport.snapshot()}
 
 
+def _vendor_gaze_direction():
+    direction = STORE.audio_source_localization()
+    return {"recent_observation": {
+        "available": direction.get("valid") is True
+            and direction.get("source") == "vendor_kw_detect",
+        "age_ms": direction.get("age_ms"),
+        "azimuth_deg": direction.get("azimuth_deg"),
+        "observation_id": str(direction.get("updated_at")) if direction.get("updated_at") else None,
+        "source": direction.get("source"),
+    }}
+
+
 SOUND_GAZE = SoundGazeController(
-    SOUND_LOCALIZATION.gaze_snapshot, _head_tracking_observation,
+    _vendor_gaze_direction, _head_tracking_observation,
     lambda **kwargs: HEAD_COMMAND.move(**kwargs), HEAD_TRACKING.playback_reader,
     _sound_gaze_control_status, CONFIG.get("sound_gaze", {}),
 )
@@ -258,8 +270,9 @@ async def lifespan(_):
     VISION.start()
     await asyncio.to_thread(HEAD_COMMAND.start)
     HEAD_TRACKING.start()
-    # Summon direction belongs to the manufacturer's wake/head pipeline.
-    # Do not run the historical SRP localizer proxy or its competing head policy.
+    # Keep gaze active from the vendor keyword bearing. The old SRP service
+    # remains off; it must not compete with the manufacturer's direction.
+    SOUND_GAZE.start()
     await asyncio.to_thread(APPROACH_ROS.start)
     APPROACH_SESSION.start()
     APPROACH_PERCEPTION.start()

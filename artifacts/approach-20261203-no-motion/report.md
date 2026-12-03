@@ -17,7 +17,7 @@
 ## 应用层修改
 
 1. 当前视野有新鲜、唯一确认人员时，保留水平朝向，只修正定位所需俯仰。重新确认转头后的人员帧，再走现有视觉居中、LiDAR 关联与 FullPlan。无此证据仍可使用厂家 HeadOnly 及原有有限补扫。
-2. 关闭 `sound_gaze`，Dashboard 不再启动自研定位代理与控头线程。停止实机 localization 服务；`/userdata/audio_service/data/localization.disabled` 阻止启动脚本再次拉起。未删除历史工具代码，但它们不再后台运行或参与当前召唤方向判定。
+2. 停止自研 SRP 定位服务；`/userdata/audio_service/data/localization.disabled` 阻止启动脚本再次拉起。随后按用户指出的持续转头需求，恢复 `sound_gaze` 控头线程，输入改为厂家 `/audio/kw_detect` 方向，俯仰指令改为 +25°。找人和 FullPlan 接管头部时，持续转头让出控制权。
 3. 雷达独立新鲜度上限从默认 700 ms 统一为目标定位的 1000 ms；车辆反馈仍为 700 ms。扫描缺失、无效时间戳与无有效点仍会停止。
 4. 停止前保存 scan/vehicle/odometry 的年龄、时间戳、序列和有效点数等数值，并保存俯仰修正记录。
 
@@ -46,6 +46,6 @@
 
 - 相关 unittest：head_tracking 90 项、approach_person 50 项通过，包含“人员已可见但俯仰不符时保留 yaw、不启动 HeadOnly”和独立雷达超时/故障现场保留回归。
 - 最终库实机原始订阅：470 条 IMU 消息 age=1.897–54.580 ms；43 条深度图 age=38.435–279.520 ms；40 条雷达 age=100.329–193.732 ms。未再观察到 IMU 未来时间戳。
-- Dashboard 健康恢复；`sound_gaze.enabled=false`、轮询与命令计数为零；自研定位进程停止，禁用标记生效。
+- Dashboard 健康恢复；后续修正部署后 `sound_gaze.enabled=true`、轮询持续运行，俯仰指令为 +25°；自研定位进程停止，禁用标记生效。厂家方向事件触发真实转头仍待实测。
 - 未通过伪造新呼叫启动 FullPlan，未宣称已移动、到达 0.3 m 或完成厂家融合点云恢复验证。
 - 本轮应用层文件及库备份均在 `/userdata/developer/dashboard/backups/20261203-current-direction/`。

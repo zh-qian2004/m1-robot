@@ -156,8 +156,9 @@ class SoundGazeController:
                 self.last_observation_id = sound["id"]
                 self.metrics["fresh_observations"] += 1
                 pending = copy.deepcopy(self.pending)
-                if (pending is None or abs(angular_error(
-                        sound["azimuth_deg"], pending["azimuth_deg"])) > self.confirm_tolerance_deg):
+                if (sound.get("source") != "vendor_kw_detect" and
+                        (pending is None or abs(angular_error(
+                        sound["azimuth_deg"], pending["azimuth_deg"])) > self.confirm_tolerance_deg)):
                     self.pending = sound
                     self.tracking_target = None
                     self._set_state("confirming", "waiting_for_consistent_direction")
