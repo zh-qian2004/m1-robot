@@ -27,26 +27,25 @@ M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方�
 
 模块之间主要使用机器人本机的 HTTP/WebSocket 接口通信；硬件采集、显示与运动经厂家接口接入。端侧发布包从本仓库组装，所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。主动靠近的具体调用链见[靠近链说明](docs/architecture/caller-prelock-v2.md)。
 
-## 从哪里开发
+## 如何做功能模块开发
 
-四个模块放在同一仓库，但各自有入口、配置、测试和机器人端进程。按改动归属选择目录：
+这里的“模块”指一项可以独立设计和验证的机器人能力，例如音量控制、声纹、显示或靠近；它可能跨越上面的几个运行服务。开发者应让功能逻辑留在自己的文件里，通过明确的工具和本机 API 与系统连接，而不是把功能直接堆进 Agent 启动文件或 Dashboard 路由文件。
 
-| 要修改的能力 | 代码位置 | 验证位置 |
-| --- | --- | --- |
-| 麦克风、播放、讲话事件、声源或声纹 | `audio_service/src/` | `audio_service/tests/` |
-| 人员检测结果、轨迹或屏幕显示接口 | `vision_service/src/` | `vision_service/tests/` |
-| 状态页、头部/底盘控制或厂家 ROS 2 适配 | `dashboard/src/`、`dashboard/static/` | `dashboard/tests/` |
-| 唤醒、对话、机器人工具或表情编排 | `deploy/audio-agent-edge/bundle/examples/m1-robot/` | `deploy/audio-agent-edge/test/` |
+**新增一项能力的路径：**
 
-端侧 `bundle/server/`、`bundle/shared/` 等目录是随仓库维护的 Qwen Audio Agent 运行时快照。机器人专用逻辑优先放在 `examples/m1-robot/`；确需改运行时时，记录上游来源、修改原因和测试，并维护 `overlays/` 中的发布补丁。服务之间通过本机 API 通信，不把另一个服务的内部 Python/Node 模块当作共享库直接引用。
+1. 定义用户如何触发、输入和结果是什么；涉及设备动作时还要定义权限、超时、取消、停止和失败反馈。先核对厂家是否已有可复用能力。
+2. 如果现有本机 API 足够，在 [`features/`](deploy/audio-agent-edge/bundle/examples/m1-robot/features/index.mjs) 下为 Agent 编写独立功能文件。文件导出工厂函数，返回功能 `id` 和工具的 `name`、`description`、`inputSchema`、`run(args)`；在 `features/index.mjs` 显式注册。注册后，前台语音 Agent 和后台 MCP 都会通过同一入口取得工具定义与处理函数。[音量功能](deploy/audio-agent-edge/bundle/examples/m1-robot/features/volume.mjs)是最小示例。
+3. 如果需要新的传感器或硬件操作，先在对应本机服务中封装厂家接口，再暴露稳定的 HTTP/WebSocket API，由功能模块调用。运动命令仍经 Dashboard 做受控执行和停止；不要让 Agent 工具直接绕过它操作底盘。
+4. 为功能文件及其 API 边界写测试；涉及多个服务时，在同一个 PR 中更新接口两端和测试。最后运行离线发布回放，实机行为另用现场证据验收。
 
-一次模块改动按以下顺序完成：
+| 新能力需要什么 | 主要改动入口 |
+| --- | --- |
+| 调用已有机器人 API 的新语音工具 | `features/<功能>.mjs`、`features/index.mjs`、`deploy/audio-agent-edge/test/` |
+| 新的音频、视觉或运动底层能力 | 对应服务中的独立实现和 API；Agent 功能文件只调用该 API |
+| 新的网页交互 | `dashboard/static/`，通过 Dashboard API 访问机器人状态和动作 |
+| 只调整说话方式或工具使用规则 | `profile/ASSISTANT.md` 与相应的交互测试 |
 
-1. 在自己的分支修改负责该能力的模块及其测试；厂家已有能力时，先接入和验证厂家接口。
-2. 如果 API 发生变化，同一 PR 中更新调用方、服务端和接口测试，例如 Agent 与 Dashboard，或 Dashboard 与音频/视觉服务。
-3. 分别运行受影响模块的测试；涉及多模块交互时再运行 Agent 发布包的离线回放。硬件效果另附实机证据。
-
-[开发指南](docs/development.md)列出具体依赖、命令和代码边界。
+目前这个注册表是**显式注册**，并非把文件放进目录就会自动加载的插件系统；已有部分工具还留在 `robot-tools.mjs`，会逐步按功能迁出。功能模块随所属服务或 Agent 发布包一起部署，尚不能单独热插拔或独立回退。端侧 `bundle/server/`、`bundle/shared/` 等目录是 Qwen Audio Agent 运行时快照；机器人功能优先写在 `examples/m1-robot/`，修改运行时则需说明上游来源和补丁。详细约定见[开发指南](docs/development.md)。
 
 ### 本地快速开始
 

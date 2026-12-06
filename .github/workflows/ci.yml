@@ -24,7 +24,7 @@ jobs:
       - name: Install offline replay dependencies
         run: python -m pip install -r dashboard/config/requirements.txt httpx
       - name: Test M1 Agent behavior
-        run: node --test deploy/audio-agent-edge/test/approach-context.test.mjs deploy/audio-agent-edge/test/approach-intent.test.mjs deploy/audio-agent-edge/test/approach-lifecycle.test.mjs deploy/audio-agent-edge/test/audio-output-preconnect.test.mjs deploy/audio-agent-edge/test/expression-audio-preparing.test.mjs
+        run: node --test deploy/audio-agent-edge/test/approach-context.test.mjs deploy/audio-agent-edge/test/approach-intent.test.mjs deploy/audio-agent-edge/test/approach-lifecycle.test.mjs deploy/audio-agent-edge/test/audio-output-preconnect.test.mjs deploy/audio-agent-edge/test/expression-audio-preparing.test.mjs deploy/audio-agent-edge/test/feature-registry.test.mjs
       - name: Test first activation and rollback
         shell: bash
         run: bash deploy/audio-agent-edge/test/activate-release.test.sh
