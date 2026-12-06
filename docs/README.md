@@ -16,6 +16,7 @@
 
 ## 架构与接口
 
+- [Agent 交互与设计](architecture/agent-design.md)：tool calling 闭环、前后台分工、工具契约与执行反馈。
 - [前半球呼叫者靠近链路](architecture/caller-prelock-v2.md)：呼叫、搜索、厂家目标、FullPlan 和停止。
 - [几何路线只读审计](architecture/geometric-route-audit.md)：历史后备方案，不是当前运动主链路。
 - [控制接口清单](reference/control-interface-inventory.md)、[动作目录](reference/action-catalog.yaml)、[运动控制集成](reference/motion-control-integration.md)。

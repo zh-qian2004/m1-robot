@@ -2,6 +2,8 @@
 
 本页按用户能提出的任务归类，以仓库端侧配置、工具注册和执行实现为依据。核对日期为 2026-12-07。实际运行还依赖机器人状态、厂家服务、模型凭据及配置。
 
+工具如何被模型选择、前后台怎样协作、执行结果如何回到对话，见[Agent 交互与设计](../architecture/agent-design.md)。
+
 实时前台处理对话与直接工具调用，后台 Agent 处理开放任务和绘图。默认启动器为后台接入 `m1-robot` 和 `m1-image` 两个 MCP。相关入口见 [main.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/main.mjs)、[start.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/start.mjs)和[端侧配置](../../deploy/audio-agent-edge/bundle/examples/m1-robot/m1-robot.config.edge.json)。
 
 ## 运动与动作
