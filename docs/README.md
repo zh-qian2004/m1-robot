@@ -6,7 +6,9 @@
 
 | 需求 | 入口 |
 | --- | --- |
+| Agent 有哪些功能、哪些需要额外启用 | [Agent 功能清单](reference/agent-capabilities.md) |
 | 本地环境、代码边界与测试 | [开发与验证](development.md) |
+| 新增 Agent 工具或服务能力 | [扩展 M1 能力](guides/extend-m1.md) |
 | 首次安装、服务顺序、Agent 发布与状态检查 | [机器人部署](deployment/robot.md) |
 | 开源发布前待核事项 | [对外发布检查](open-source-release.md) |
 | 工程与现场任务 | [工程 TODO](../TODO.md)、[现场 TODO](../FIELD_TODO.md) |

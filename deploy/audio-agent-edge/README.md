@@ -1,6 +1,20 @@
 # 端侧语音 Agent
 
-本目录包含 M1 的语音 Agent 接入、屏幕表情/文字交互、声纹工具、动作工具、靠近任务入口，以及端侧发布与守护脚本。`bundle/` 保存随仓库维护的 Qwen Audio Agent 运行时快照和机器人专用文件；来源见 [`SOURCE_PROVENANCE.json`](bundle/SOURCE_PROVENANCE.json)，构建时补丁在 `overlays/`。
+本目录包含 M1 Agent 的语音接入、机器人工具、后台任务接入，以及端侧发布与守护脚本。`bundle/` 保存随仓库维护的 Qwen Audio Agent 运行时快照和机器人专用文件；来源见 [`SOURCE_PROVENANCE.json`](bundle/SOURCE_PROVENANCE.json)，构建时补丁在 `overlays/`。
+
+## Agent 能力
+
+- **运动与动作**：方向移动、身体和手臂动作、连续动作序列、上下底座及回充、靠近呼叫者、停止和急停。
+- **语音交互**：发布包以“你好小麦”唤醒，支持连续对话、打断播报、休眠、音量控制和讲话原文查询。
+- **声源与声纹**：声源方位查询、转头对象选择、按讲话轮次查询身份、姓名绑定和声纹档案管理。身份功能需要音频服务的识别模式和模型。
+- **视觉感知**：人员检测结果、短时轨迹、二维位置及移动方向查询。
+- **屏幕与绘图**：前台文字工具和后台生图、图片展示工具。当前仓库缺表情服务接口及默认字体，屏幕展示还需补齐这些依赖。
+- **任务与日常助理**：网页检索、后台任务、时间、提醒、定时任务和命名清单。
+- **设备状态**：硬件、传感器、运动和任务状态查询。
+
+前台直接调用机器人工具，开放任务交给 Qwen Code 后台。启动器为后台注册 `m1-robot` 和 `m1-image` MCP。默认工具、可选功能与实现位置见[Agent 功能清单](../../docs/reference/agent-capabilities.md)。
+
+新增 Agent 工具和资源时，参考[扩展 M1 能力](../../docs/guides/extend-m1.md)中的接入、测试和打包规则。
 
 ## 本地构建与验证
 
@@ -21,7 +35,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1 -Deploy -Robot root@ROBOT_IP
 ```
 
-`-CheckRemote` 只比较当前包与机器人版本；`-Deploy` 安装新版本并切换，失败时由安装/激活脚本恢复上一版本。该脚本仅发布 Agent；`audio_service`、`vision_service` 和 `dashboard` 独立部署。
+两个命令都会从当前工作区重新构建并回放。正式发布前先提交改动并确认工作区干净；脚本只记录 `sourceDirty`，不会拒绝未提交的改动。
+
+`-CheckRemote` 读取并比较 Agent 清单，需通过输出的 `synchronized` / `differ` 判断是否一致，退出码 0 不代表同版或健康。`-Deploy` 在清单一致时直接返回，否则安装并激活新包。只有激活时启动检查失败，才尝试恢复旧活动版本并重启；共享脚本、配置、运行环境和其他服务不随之恢复。完整边界和手动操作见[版本核对与回退](../../docs/deployment/robot.md#核对版本与回退)。
+
+该脚本仅发布 Agent；`audio_service`、`vision_service` 和 `dashboard` 独立部署。Agent 的启动检查验证 Gateway 和 Qwen 后端就绪，唤醒、视觉和运动功能需另外验收。
 
 机器人端目录为 `/userdata/developer/audio-agent/`。常用状态和启停命令：
 

@@ -89,7 +89,7 @@
 - `/api/approach/prelock` 无效讲话冒烟确认厂家 `/audio_track/follow_polar_control` 可成功启用并由本次请求成功关闭；收尾 `perception_prepared=false`、控制器 `idle`、双轮速度 `0/0`。
 - Dashboard 完整回归：`351 passed, 8 skipped, 31 subtests passed`。
 
-设计说明：[前半球呼叫者预锁 V2](../../architecture/caller-prelock-v2.md)
+设计说明：[前半球呼叫者预锁 V2（历史设计）](../../history/caller-prelock-v2-2026-11-30.md)
 
 ### Agent “过来”入口切换到 V2 预锁
 
@@ -150,7 +150,7 @@
   supervisor `healthy`、Gateway 与 Qwen backend 均为 ready，部署冒烟随后通过。机器人仍在充电桩
   上，尚未做本版本 FullPlan 物理运动；下一步只需一次前左自然呼叫来区分目标入口与规划执行结果。
 
-设计说明：[前半球呼叫者主动靠近 V2](../../architecture/caller-prelock-v2.md)
+设计说明：[前半球呼叫者预锁 V2（历史设计）](../../history/caller-prelock-v2-2026-11-30.md)
 
 ### 前左首次全链实测诊断与入口修复
 

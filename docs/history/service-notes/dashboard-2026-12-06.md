@@ -499,7 +499,7 @@ LiDAR及车辆反馈的采集估计年龄、接收年龄和配置坐标。它使
 搜索现先在原有0.8秒安静等待中核验当前画面，未通过再启动厂家HeadOnly并同时看视觉，必要时有限补扫。
 并行视觉命中后只停止自有goal，再确认同track/epoch的新帧；仍须视觉/LiDAR/polar预锁后才能启动FullPlan。
 诊断输出`evidence_source`及`search_timings`，分别记录安静等待、厂家阶段、停止后视觉复核和补扫耗时；
-原始详情保存在`head_search`。这些内部阶段不逐项播报给用户。见[搜索链路说明](../../architecture/caller-prelock-v2.md)。
+原始详情保存在`head_search`。这些内部阶段不逐项播报给用户。见[搜索链路历史说明](../caller-prelock-v2-2026-11-30.md)。
 
 装车实测发现厂家HeadOnly停止会重置俯仰。并行视觉路径现会在需要时仅恢复一次原候选方向与校准俯仰，
 重新确认同track/epoch；`post_stop_correction`与`visual_checks`保存恢复和视觉条件，不将另一人当作原目标。

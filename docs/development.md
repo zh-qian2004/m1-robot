@@ -17,16 +17,14 @@
 
 ## 无机器人开发环境
 
-推荐 Windows PowerShell、Node.js 22.22.2+、Python 3.10+。从仓库根目录创建虚拟环境，以下命令不会连接机器人：
+使用 Git、Windows PowerShell、`tar.exe`、Node.js 22.22.2 或更新版本以及 Python 3.10–3.12。音频服务使用标准库中的 `audioop`。从仓库根目录在全新虚拟环境中安装依赖：
 
 ```powershell
 python -m venv .test-venv
-.\.test-venv\Scripts\python.exe -m pip install -r dashboard/config/requirements.txt httpx pytest pytest-asyncio
-.\.test-venv\Scripts\python.exe -m pip install -r audio_service/config/requirements.txt
-.\.test-venv\Scripts\python.exe -m pip install -r vision_service/config/requirements.txt
+.\.test-venv\Scripts\python.exe -m pip install -r dashboard/config/requirements.txt -r audio_service/config/requirements.txt -r vision_service/config/requirements.txt numpy
 ```
 
-运行与改动对应的测试：
+运行与改动对应的测试，或运行 `python scripts/run-offline-regression.py` 执行三个 Python 服务和 Dashboard UI 的离线回归，报告保存在 `artifacts/offline-regression-*/`：
 
 ```powershell
 .\.test-venv\Scripts\python.exe -m pytest dashboard/tests
@@ -42,6 +40,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 ```
 
 该命令组装 `bundle/`、应用补丁、核对清单并运行模拟硬件的回放；产物在 `deploy/audio-agent-edge/.sync-work/`。回放可以发现软件接线和停止条件问题，但不证明物理靠近或停止距离。
+
+[当前 GitHub Actions](../.github/workflows/ci.yml)执行文档链接、列出的 Agent 测试、首次激活与回退测试，以及离线构建回放。服务测试和新增工具测试按改动显式运行，PR 中写明命令和结果。
+
+## 新增能力
+
+从[扩展 M1 能力](guides/extend-m1.md)开始。指南包含只读 Agent 工具范例、音频和视觉处理器的接入位置，以及验证新文件进入发布包的方法。
 
 ## 配置、凭据与实验数据
 

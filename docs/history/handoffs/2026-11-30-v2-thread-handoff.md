@@ -8,7 +8,7 @@
 本文用于在销毁当前开发线程后，让新的执行者不依赖聊天上下文即可理解目标、事实状态和过去两天的失败。
 目标和任务列表的规范来源仍是仓库根目录的 [`TODO.md`](../../../TODO.md) 与
 [`FIELD_TODO.md`](../../../FIELD_TODO.md)；厂家优先的预锁/执行设计见
-[`caller-prelock-v2.md`](../../architecture/caller-prelock-v2.md)。本文不覆盖这些文档，而是提供一次诚实的交接快照。
+[几何预锁历史设计](../caller-prelock-v2-2026-11-30.md)。本文不覆盖这些文档，而是提供一次诚实的交接快照。
 
 ## 1. 任务目标
 
@@ -181,7 +181,7 @@ Agent、Dashboard、音频、视觉、厂家 business 与 ROS 中，容易用“
 
 - 工程任务：[`TODO.md`](../../../TODO.md)
 - 现场任务：[`FIELD_TODO.md`](../../../FIELD_TODO.md)
-- 当前架构：[`docs/architecture/caller-prelock-v2.md`](../../architecture/caller-prelock-v2.md)
+- 当时的架构：[几何预锁历史设计](../caller-prelock-v2-2026-11-30.md)
 - 2026-11-29 日志：[`docs/worklogs/2026-11-29/README.md`](../../worklogs/2026-11-29/README.md)
 - 2026-11-30 日志：[`docs/worklogs/2026-11-30/README.md`](../../worklogs/2026-11-30/README.md)
 - Agent 入口：`deploy/audio-agent-edge/`

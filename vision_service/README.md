@@ -8,6 +8,10 @@
 - 视觉时序与人物几何的只读诊断。
 - 为呼叫者搜索提供可见人物线索。
 
+Agent 通过 `m1_get_vision_status` 和 `m1_locate_people` 读取这些结果。人员位置采用二维画面坐标，短时 `track_id` 用于跟踪。当前 M1 Agent 的默认工具未接入摄像头截图、看图问答或 OCR。
+
+当前源码的路由包含视觉结果与处理器管理，尚缺 Agent 屏幕客户端依赖的 `/api/expression`。自动表情、文字和图片显示的接入状态见[Agent 功能清单](../docs/reference/agent-capabilities.md#屏幕与绘图)。
+
 靠近运动的目标由厂家 `/audio_track/polar_target` 提供；本地视觉结果不作为对厂家目标的二次否决。验收范围见[工程 TODO](../TODO.md)，历史算法、话题和实测记录见[原始视觉服务笔记](../docs/history/service-notes/vision-service-2026-12-06.md)。
 
 ## 本地开发
@@ -21,7 +25,7 @@ python -m pytest vision_service/tests
 
 ## 机器人部署
 
-服务目录是 `/userdata/vision_service/`；需要厂家 ROS 2 消息和 Python 环境：
+服务目录是 `/userdata/vision_service/`。先按[机器人部署指南](../docs/deployment/robot.md)准备厂家 ROS 2 消息、Python 环境和脚本执行权限，再运行：
 
 ```sh
 /userdata/vision_service/scripts/run.sh
@@ -29,4 +33,4 @@ python -m pytest vision_service/tests
 /userdata/vision_service/scripts/stop.sh
 ```
 
-首次安装、源代码同步与启动顺序见[机器人部署指南](../docs/deployment/robot.md)。
+通过机器人本机的 `GET http://127.0.0.1:8092/api/health` 查看 ROS 和处理器健康状态。

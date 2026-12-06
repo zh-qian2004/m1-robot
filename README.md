@@ -1,16 +1,22 @@
 # M1 Robot
 
-M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方案。本仓库包含端侧语音 Agent、音频服务、视觉服务、Dashboard，以及开发和部署工具，支持唤醒对话、声纹、屏幕与动作控制、主动靠近等功能。
+M1 Robot 是运行在 M1 机器人上的端侧 Agent，提供语音对话、运动与动作控制、人员定位、声源与声纹交互、绘图和日常助理工具。本仓库包含 Agent 运行时、音频服务、视觉服务、Dashboard，以及开发和部署工具。
+
+唤醒检测和设备接入在机器人上运行，实时对话与后台任务由当前部署配置连接的模型服务处理。
 
 ## 功能
 
-| 模块 | 功能 |
+| 类别 | Agent 提供的能力 |
 | --- | --- |
-| 语音交互 | 本地唤醒与休眠、连续对话、唤醒时预连接音频输出、连接期间显示加载表情 |
-| 音频服务 | 复用厂家 `media_audio` 采集与播放，提供讲话事件、音频流、TTS、声源线索和声纹识别/自动注册 |
-| 屏幕与动作 | 表情、文字与图像显示，Dashboard 状态页，以及受控动作工具 |
-| 声源跟随 | 交互时驱动头部看向声源；声源只用于引导搜索 |
-| 主动靠近 | 绑定本轮呼叫、寻找呼叫者、使用厂家目标启动 FullPlan，并在超时、目标丢失等情况下停止 |
+| 运动与动作 | 前进、后退、左右平移和转向，挥手、弯腰等预编排动作，连续动作序列，上下底座、回充和离桩，呼叫后靠近，停止与急停 |
+| 语音交互 | “你好小麦”本地唤醒、连续对话、打断播报、语音休眠和自动待机，音量调整，查询刚才的讲话原文 |
+| 声源与声纹 | 查询声源方位、自动朝声源转头，按已登记姓名选择转头对象，查询说话人、绑定姓名、管理声纹档案 |
+| 视觉感知 | 查询视觉服务状态，定位视野内的人员，获取短时跟踪编号、二维画面位置和移动方向 |
+| 屏幕与绘图 | 按描述生成图片并保存，提供文字显示、生成图片上屏及重新展示工具。当前仓库的屏幕链路还需补齐表情接口和文字字体 |
+| 任务与日常助理 | 网页搜索和网址阅读，后台任务的启动、进度查询、补充与取消，时间查询、单次或重复提醒、定时任务、购物及待办清单 |
+| 设备状态 | 查询电量、姿态、传感器、故障、底座和充电状态，以及运动、动作序列和靠近任务的执行结果 |
+
+实际动作随 Dashboard 能力表和机器人状态开放。声纹识别需要启用身份模式并部署模型，仓库默认输入模式仅提供讲话时序。主动靠近 V2 的前左、正前、前右实机验收仍待完成。完整工具、启用条件和当前接入缺口见[Agent 功能清单](docs/reference/agent-capabilities.md)。
 
 ## 架构
 
@@ -20,14 +26,14 @@ M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方�
 | --- | --- |
 | [端侧语音 Agent](deploy/audio-agent-edge/README.md) | 管理唤醒、休眠、对话与工具调用；连接语音模型，调用本机服务完成音频输入输出和机器人交互 |
 | [音频服务](audio_service/README.md) | 通过厂家 `media_audio` 接入麦克风和扬声器，向 Agent 与 Dashboard 提供音频流、播放、声源和声纹接口 |
-| [视觉服务](vision_service/README.md) | 接入厂家视觉结果，提供人员检测、短时轨迹、画面叠加和屏幕显示相关接口 |
+| [视觉服务](vision_service/README.md) | 接入厂家视觉结果，提供人员检测、短时轨迹和画面叠加数据 |
 | [Dashboard](dashboard/README.md) | 汇总设备与服务状态，提供网页和受控动作入口；通过本机服务及厂家 ROS 2 接口执行机器人控制 |
 
 模块之间主要使用机器人本机的 HTTP/WebSocket 接口通信；硬件采集、显示与运动经厂家接口接入。端侧发布包从本仓库组装，所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。主动靠近的具体调用链见[靠近链说明](docs/architecture/caller-prelock-v2.md)。
 
 ## 本地验证
 
-推荐 Windows PowerShell、Node.js 22.22.2+ 和 Python 3.10+。从仓库根目录创建虚拟环境，先运行不依赖机器人的 Agent 构建与软件回放：
+使用 Git、Windows PowerShell、`tar.exe`、Node.js 22.22.2 或更新版本以及 Python 3.10–3.12。从仓库根目录创建虚拟环境，运行不依赖机器人的 Agent 构建与软件回放：
 
 ```powershell
 python -m venv .test-venv
@@ -35,18 +41,22 @@ python -m venv .test-venv
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1
 ```
 
-该脚本组装发布包、校验文件哈希并回放模拟的机器人交互，不连接机器人，也不录音或播放音频；产物保存在忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。其他测试和依赖见[开发指南](docs/development.md)。
+该脚本组装发布包、校验文件哈希并回放模拟的机器人交互，不连接机器人，也不录音或播放音频。产物保存在 `deploy/audio-agent-edge/.sync-work/`，终端打印 `Offline approach integration passed` 后可查看回放报告。其他测试和依赖见[开发指南](docs/development.md)。
 
 ## 版本管理与发布
 
-**Git 仓库是源码版本来源，机器人不是开发工作区。**建议从干净提交构建，记录 `git rev-parse HEAD`；凭据、日志、录音、声纹档案和构建产物不进入 Git。机器人上的版本管理因模块而异：
+**源码用 Git 提交追溯，机器人上的四个模块分别部署、分别记录版本。**发布顺序为：提交改动 → 确认 `git status --short` 无输出 → 记录 `git rev-parse HEAD` → 离线验证 → 部署各模块 → 检查健康和功能 → 保存部署记录。跨模块升级时，从同一提交构建需要更新的模块，未更新模块保留其实际版本记录。
 
-| 模块 | 机器人端方式 | 版本识别与回退 |
+注意两种打包方式的区别：Agent 读取**当前工作区文件**，三个 Python 服务通过 `git archive HEAD` 读取**已提交文件**。Agent 脚本允许工作区有改动，只在清单中标记 `sourceDirty=true`；此时仅凭提交号无法重建该包。因此正式发布应先提交改动，再从干净工作区构建。
+
+| 模块 | 打包与部署 | 如何识别当前版本 |
 | --- | --- | --- |
-| 端侧语音 Agent | `sync-edge.ps1` 从本仓库组装发布包，安装到 `/userdata/developer/audio-agent/releases/<发布名>/`，再切换活动版本 | `release-manifest.json` 记录源码提交、工作区是否干净、Qwen 上游提交及逐文件 SHA-256；`run/active-release` 指向活动版本。激活失败会恢复上一版本，也可重新激活仍保留的旧版本 |
-| 音频服务、视觉服务、Dashboard | 从同一个 Git 提交分别用 `git archive HEAD <模块>` 打包，解压到各自固定服务目录并独立启停 | 当前没有自动发布号、活动版本指针或自动回退；部署者需记录所用提交，并在升级前保留可恢复的旧文件与运行配置 |
+| 端侧语音 Agent | `sync-edge.ps1` 组装到独立发布目录，再切换活动版本 | `run/active-release` 保存发布名；对应 `release-manifest.json` 保存源码提交、工作区改动标志和包内容哈希 |
+| 音频服务、视觉服务、Dashboard | 分别用 `git archive HEAD <模块>` 打包，解压到固定服务目录并独立启停 | 暂无自动版本记录；部署者记录各模块所用提交、运行配置与验证结果 |
 
-Agent 发布名包含 UTC 时间、源码提交短哈希和发布内容哈希。`-CheckRemote` 比较**Agent** 本地构建与机器人活动包的提交及内容哈希；它不能检查另外三个服务是否同版。跨模块升级时，按同一提交构建各模块，分别检查服务健康，再记录实际部署的提交。完整步骤和 Agent 手动回退命令见[机器人部署指南](docs/deployment/robot.md)。
+`-CheckRemote` 只比较 Agent 本地构建与远端清单，需阅读输出判断是否一致；它不检查其他模块或服务健康。Agent 激活时启动检查失败，会尝试切回旧包并重启；共享控制脚本、配置、运行环境和其他服务不随之回退。升级前需保存这些内容的可恢复副本，详见[版本核对、回退与部署记录](docs/deployment/robot.md#核对版本与回退)。
+
+这里的“发布”指部署到机器人；脚本不会创建 Git tag 或 GitHub Release。[对外发布检查](docs/open-source-release.md)单独记录开源准备事项。凭据、日志、录音、声纹档案和构建产物不进入 Git。
 
 ## 部署到机器人
 
@@ -62,6 +72,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 ## 文档
 
 - [文档导航](docs/README.md)：开发、部署、架构及接口资料。
+- [Agent 功能清单](docs/reference/agent-capabilities.md)：按运动、语音、视觉等类别列出工具和启用条件。
+- [扩展 M1 能力](docs/guides/extend-m1.md)：从新增只读工具到验证发布包。
 - [实验报告](artifacts/README.md)：按主题索引的诊断与实机证据。
 - [工作日志](docs/worklogs/README.md)：按日期保存的历史记录。
 
