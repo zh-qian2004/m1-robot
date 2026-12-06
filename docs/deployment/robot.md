@@ -95,6 +95,20 @@ bash /userdata/developer/audio-agent/scripts/edge-service.sh start
 
 电脑远程查看 Dashboard：`ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 root@ROBOT_IP`，然后打开 `http://127.0.0.1:8080`。端口转发只影响查看，不替代服务状态检查。
 
+### 核对版本与回退
+
+在开发电脑上用 `git rev-parse HEAD` 记录本次源码提交。`sync-edge.ps1 -CheckRemote -Robot root@ROBOT_IP` 只核对 Agent：它比较本地发布内容哈希、源码提交和工作区是否干净，不代表三个 Python 服务已经同步。机器人上的 Agent 发布包保存在 `/userdata/developer/audio-agent/releases/`；活动版本名写在 `run/active-release`，对应的 `release-manifest.json` 记录源码提交和逐文件哈希。在机器人上查看：
+
+```sh
+base=/userdata/developer/audio-agent
+active=$(cat "$base/run/active-release")
+printf 'active release: %s\n' "$active"
+grep -E '"(sourceCommit|sourceDirty|sourceTreeSha256)"' "$base/releases/$active/release-manifest.json"
+ls -1 "$base/releases"
+```
+
+Agent 激活失败时脚本会恢复原活动版本。需要手动回退且旧版本目录仍在时，在机器人上执行 `bash /userdata/developer/audio-agent/scripts/activate-release.sh <旧发布名>`；该脚本会校验旧包、切换活动版本并检查服务启动。音频、视觉和 Dashboard 目前解压到固定目录，没有自动发布号或自动回退；应在部署记录中注明各服务所用的 Git 提交，升级前保存旧文件和运行配置，回退时恢复旧包并分别重启、检查对应服务。不要用 Agent 的活动版本代替全系统版本。
+
 ## 5. 实机验收范围
 
 在前左、正前、前右分别记录本轮呼叫、厂家 polar、FullPlan 反馈、车轮速度和物理停止距离。配置目标为 0.50 米；未经实机证据，不将离线回放写成 V2 成功。目标丢失时必须独立停止。[当前现场 TODO](../../FIELD_TODO.md)

@@ -27,27 +27,67 @@ M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方�
 
 模块之间主要使用机器人本机的 HTTP/WebSocket 接口通信；硬件采集、显示与运动经厂家接口接入。端侧发布包从本仓库组装，所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。主动靠近的具体调用链见[靠近链说明](docs/architecture/caller-prelock-v2.md)。
 
-## 快速开始
+## 从哪里开发
 
-在 Windows PowerShell、Node.js 22.22.2+ 和 Python 3.10+ 环境中，从仓库根目录运行离线构建与回放：
+四个模块放在同一仓库，但各自有入口、配置、测试和机器人端进程。按改动归属选择目录：
+
+| 要修改的能力 | 代码位置 | 验证位置 |
+| --- | --- | --- |
+| 麦克风、播放、讲话事件、声源或声纹 | `audio_service/src/` | `audio_service/tests/` |
+| 人员检测结果、轨迹或屏幕显示接口 | `vision_service/src/` | `vision_service/tests/` |
+| 状态页、头部/底盘控制或厂家 ROS 2 适配 | `dashboard/src/`、`dashboard/static/` | `dashboard/tests/` |
+| 唤醒、对话、机器人工具或表情编排 | `deploy/audio-agent-edge/bundle/examples/m1-robot/` | `deploy/audio-agent-edge/test/` |
+
+端侧 `bundle/server/`、`bundle/shared/` 等目录是随仓库维护的 Qwen Audio Agent 运行时快照。机器人专用逻辑优先放在 `examples/m1-robot/`；确需改运行时时，记录上游来源、修改原因和测试，并维护 `overlays/` 中的发布补丁。服务之间通过本机 API 通信，不把另一个服务的内部 Python/Node 模块当作共享库直接引用。
+
+一次模块改动按以下顺序完成：
+
+1. 在自己的分支修改负责该能力的模块及其测试；厂家已有能力时，先接入和验证厂家接口。
+2. 如果 API 发生变化，同一 PR 中更新调用方、服务端和接口测试，例如 Agent 与 Dashboard，或 Dashboard 与音频/视觉服务。
+3. 分别运行受影响模块的测试；涉及多模块交互时再运行 Agent 发布包的离线回放。硬件效果另附实机证据。
+
+[开发指南](docs/development.md)列出具体依赖、命令和代码边界。
+
+### 本地快速开始
+
+推荐 Windows PowerShell、Node.js 22.22.2+ 和 Python 3.10+。从仓库根目录创建虚拟环境，先运行不依赖机器人的 Agent 构建与软件回放：
 
 ```powershell
-python -m pip install -r dashboard/config/requirements.txt httpx
+python -m venv .test-venv
+.\.test-venv\Scripts\python.exe -m pip install -r dashboard/config/requirements.txt httpx pytest pytest-asyncio
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1
 ```
 
-该命令只在本地组装发布包、检查文件哈希并回放靠近软件链；不连接机器人、不录音或播放音频。产物写入忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。开发环境、各服务测试和代码边界见 [开发指南](docs/development.md)。
+该脚本组装发布包、校验文件哈希并回放模拟的机器人交互，不连接机器人，也不录音或播放音频；产物保存在忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。开发某个 Python 服务时，再安装其 `config/requirements.txt`，单独运行该服务的测试，例如：
 
-## 部署
+```powershell
+.\.test-venv\Scripts\python.exe -m pip install -r audio_service/config/requirements.txt
+.\.test-venv\Scripts\python.exe -m pytest audio_service/tests
+```
 
-目标设备需具备厂家 ROS 2 中间件、`media_audio`、Python/Node 运行时和仅保存在机器人上的模型凭据。先按 [机器人部署指南](docs/deployment/robot.md) 安装并检查音频服务、视觉服务和 Dashboard，再发布端侧 Agent：
+视觉服务和 Dashboard 分别运行 `vision_service/tests`、`dashboard/tests`；三个测试目录不要合并到同一次 pytest 收集中，以免同名 Python 模块冲突。Agent 的单项测试命令见[开发指南](docs/development.md)。提交 PR 前按[贡献指南](CONTRIBUTING.md)说明改动范围、验证结果和实机证据。
+
+## 版本管理与发布
+
+**Git 仓库是源码版本来源，机器人不是开发工作区。**建议从干净提交构建，记录 `git rev-parse HEAD`；凭据、日志、录音、声纹档案和构建产物不进入 Git。机器人上的版本管理因模块而异：
+
+| 模块 | 机器人端方式 | 版本识别与回退 |
+| --- | --- | --- |
+| 端侧语音 Agent | `sync-edge.ps1` 从本仓库组装发布包，安装到 `/userdata/developer/audio-agent/releases/<发布名>/`，再切换活动版本 | `release-manifest.json` 记录源码提交、工作区是否干净、Qwen 上游提交及逐文件 SHA-256；`run/active-release` 指向活动版本。激活失败会恢复上一版本，也可重新激活仍保留的旧版本 |
+| 音频服务、视觉服务、Dashboard | 从同一个 Git 提交分别用 `git archive HEAD <模块>` 打包，解压到各自固定服务目录并独立启停 | 当前没有自动发布号、活动版本指针或自动回退；部署者需记录所用提交，并在升级前保留可恢复的旧文件与运行配置 |
+
+Agent 发布名包含 UTC 时间、源码提交短哈希和发布内容哈希。`-CheckRemote` 比较**Agent** 本地构建与机器人活动包的提交及内容哈希；它不能检查另外三个服务是否同版。跨模块升级时，按同一提交构建各模块，分别检查服务健康，再记录实际部署的提交。完整步骤和 Agent 手动回退命令见[机器人部署指南](docs/deployment/robot.md)。
+
+## 部署到机器人
+
+目标设备需要厂家 ROS 2 中间件、`media_audio`、Python/Node 运行时及保存在机器人上的模型凭据。先按[机器人部署指南](docs/deployment/robot.md)安装和检查三个 Python 服务，再比较并发布 Agent：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1 -CheckRemote -Robot root@ROBOT_IP
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1 -Deploy -Robot root@ROBOT_IP
 ```
 
-`-CheckRemote` 只比较版本，`-Deploy` 安装并切换 Agent 发布包；该脚本不部署另外三个服务。首次安装、凭据路径、服务启停和回退步骤均在部署指南中。
+`-CheckRemote` 只读比较，`-Deploy` 上传、校验、安装并切换 Agent 发布包；两者都不部署音频服务、视觉服务和 Dashboard。服务目录、首次安装、凭据、启动顺序与健康检查见部署指南。软件回放不代替主动靠近的实机验收。
 
 ## 文档与贡献
 
