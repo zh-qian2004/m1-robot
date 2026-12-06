@@ -3,7 +3,6 @@ import { DashboardError, enabledCommands } from './dashboard-client.mjs'
 import { M1_EMOTIONS } from './expression-bridge.mjs'
 import { ApproachToolContext, approachRequestId } from './approach-context.mjs'
 import { ApproachLifecycle, approachEventPayload, approachFailureMessage } from './approach-lifecycle.mjs'
-import { createM1FeatureRegistry } from './features/index.mjs'
 
 const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
 
@@ -464,7 +463,6 @@ export class M1RobotTools {
     approachLifecycle = null } = {}) {
     if (!dashboard) throw new TypeError('dashboard is required')
     this.dashboard = dashboard
-    this.featureRegistry = createM1FeatureRegistry({ dashboard })
     this.expressions = expressions
     this.speakers = speakers
     this.textDisplay = textDisplay
@@ -583,6 +581,12 @@ export class M1RobotTools {
       tool('m1_emergency_stop', '触发 M1 紧急停止。用于危险、失控、碰撞风险或用户明确要求急停的情况。', {
         type: 'object',
         properties: { reason: { type: 'string', maxLength: 200 } },
+        additionalProperties: false,
+      }),
+      tool('m1_set_volume', '设置 M1 扬声器音量百分比。允许范围为 0–60%；更高音量会被拒绝。', {
+        type: 'object',
+        properties: { percent: { type: 'integer', minimum: 0, maximum: 60 } },
+        required: ['percent'],
         additionalProperties: false,
       }),
     ]
@@ -723,12 +727,7 @@ export class M1RobotTools {
     definitions.push(tool('m1_get_approach_status', '查询靠近指定说话人的本机闭环操作。只在 outcome 确认到达时说明已到达；blocked、needs_target、失败或取消均不能当作到达。', {
       type: 'object', properties: { operation_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
     }))
-    const featureDefinitions = this.featureRegistry.definitions()
-    const existingNames = new Set(definitions.map(definition => definition.name))
-    for (const definition of featureDefinitions) {
-      if (existingNames.has(definition.name)) throw new Error(`duplicate M1 tool: ${definition.name}`)
-    }
-    return [...definitions, ...featureDefinitions]
+    return definitions
   }
 
   async handle(event) {
@@ -765,7 +764,7 @@ export class M1RobotTools {
       else if (name === 'm1_wait_for_motion') output = await this.#waitForMotion(args)
       else if (name === 'm1_stop') output = await this.stopActive('user requested stop')
       else if (name === 'm1_emergency_stop') output = await this.#emergencyStop(args)
-      else if (this.featureRegistry.has(name)) output = await this.featureRegistry.handle(name, args)
+      else if (name === 'm1_set_volume') output = await this.#setVolume(args)
       else if (name === 'm1_show_text' && this.textDisplay) output = await this.textDisplay.show(args)
       else return { status: 'unsupported', error: { code: 'unknown_m1_tool', message: `Unknown M1 tool: ${name}` } }
       if (name === 'm1_approach_caller') console.info(
@@ -1126,6 +1125,21 @@ export class M1RobotTools {
     return { status: target ? 'selected' : 'cleared', speaker_id,
       display_name: target?.display_name ?? null,
       user_message_rule: target ? '确认已设为声源转头对象。' : '确认已清空目标，恢复按有效声源转头。' }
+  }
+
+  async #setVolume(args) {
+    const percent = Number(args.percent)
+    if (!Number.isInteger(percent) || percent < 0) {
+      throw new DashboardError('invalid_volume', '音量必须是 0 到 60 的整数百分比。')
+    }
+    if (percent > 60) {
+      throw new DashboardError(
+        'echo_risk_volume_limit',
+        '请求的音量超过 60%，已拒绝设置。',
+        { detail: { requested_percent: percent, safe_max_percent: 60 } },
+      )
+    }
+    return this.dashboard.setVolume(percent)
   }
 
   async #locatePeople() {

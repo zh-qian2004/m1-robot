@@ -27,27 +27,7 @@ M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方�
 
 模块之间主要使用机器人本机的 HTTP/WebSocket 接口通信；硬件采集、显示与运动经厂家接口接入。端侧发布包从本仓库组装，所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。主动靠近的具体调用链见[靠近链说明](docs/architecture/caller-prelock-v2.md)。
 
-## 如何做功能模块开发
-
-这里的“模块”指一项可以独立设计和验证的机器人能力，例如音量控制、声纹、显示或靠近；它可能跨越上面的几个运行服务。开发者应让功能逻辑留在自己的文件里，通过明确的工具和本机 API 与系统连接，而不是把功能直接堆进 Agent 启动文件或 Dashboard 路由文件。
-
-**新增一项能力的路径：**
-
-1. 定义用户如何触发、输入和结果是什么；涉及设备动作时还要定义权限、超时、取消、停止和失败反馈。先核对厂家是否已有可复用能力。
-2. 如果现有本机 API 足够，在 [`features/`](deploy/audio-agent-edge/bundle/examples/m1-robot/features/index.mjs) 下为 Agent 编写独立功能文件。文件导出工厂函数，返回功能 `id` 和工具的 `name`、`description`、`inputSchema`、`run(args)`；在 `features/index.mjs` 显式注册。注册后，前台语音 Agent 和后台 MCP 都会通过同一入口取得工具定义与处理函数。[音量功能](deploy/audio-agent-edge/bundle/examples/m1-robot/features/volume.mjs)是最小示例。
-3. 如果需要新的传感器或硬件操作，先在对应本机服务中封装厂家接口，再暴露稳定的 HTTP/WebSocket API，由功能模块调用。运动命令仍经 Dashboard 做受控执行和停止；不要让 Agent 工具直接绕过它操作底盘。
-4. 为功能文件及其 API 边界写测试；涉及多个服务时，在同一个 PR 中更新接口两端和测试。最后运行离线发布回放，实机行为另用现场证据验收。
-
-| 新能力需要什么 | 主要改动入口 |
-| --- | --- |
-| 调用已有机器人 API 的新语音工具 | `features/<功能>.mjs`、`features/index.mjs`、`deploy/audio-agent-edge/test/` |
-| 新的音频、视觉或运动底层能力 | 对应服务中的独立实现和 API；Agent 功能文件只调用该 API |
-| 新的网页交互 | `dashboard/static/`，通过 Dashboard API 访问机器人状态和动作 |
-| 只调整说话方式或工具使用规则 | `profile/ASSISTANT.md` 与相应的交互测试 |
-
-目前这个注册表是**显式注册**，并非把文件放进目录就会自动加载的插件系统；已有部分工具还留在 `robot-tools.mjs`，会逐步按功能迁出。功能模块随所属服务或 Agent 发布包一起部署，尚不能单独热插拔或独立回退。端侧 `bundle/server/`、`bundle/shared/` 等目录是 Qwen Audio Agent 运行时快照；机器人功能优先写在 `examples/m1-robot/`，修改运行时则需说明上游来源和补丁。详细约定见[开发指南](docs/development.md)。
-
-### 本地快速开始
+## 本地验证
 
 推荐 Windows PowerShell、Node.js 22.22.2+ 和 Python 3.10+。从仓库根目录创建虚拟环境，先运行不依赖机器人的 Agent 构建与软件回放：
 
@@ -57,14 +37,7 @@ python -m venv .test-venv
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1
 ```
 
-该脚本组装发布包、校验文件哈希并回放模拟的机器人交互，不连接机器人，也不录音或播放音频；产物保存在忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。开发某个 Python 服务时，再安装其 `config/requirements.txt`，单独运行该服务的测试，例如：
-
-```powershell
-.\.test-venv\Scripts\python.exe -m pip install -r audio_service/config/requirements.txt
-.\.test-venv\Scripts\python.exe -m pytest audio_service/tests
-```
-
-视觉服务和 Dashboard 分别运行 `vision_service/tests`、`dashboard/tests`；三个测试目录不要合并到同一次 pytest 收集中，以免同名 Python 模块冲突。Agent 的单项测试命令见[开发指南](docs/development.md)。提交 PR 前按[贡献指南](CONTRIBUTING.md)说明改动范围、验证结果和实机证据。
+该脚本组装发布包、校验文件哈希并回放模拟的机器人交互，不连接机器人，也不录音或播放音频；产物保存在忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。其他测试和依赖见[开发指南](docs/development.md)。
 
 ## 版本管理与发布
 

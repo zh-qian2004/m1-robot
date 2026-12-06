@@ -5,7 +5,7 @@
 ## 从哪里开始
 
 1. 阅读 [README](README.md) 和 [工程 TODO](TODO.md)，选择一个可独立验证的问题。
-2. 在自己的分支围绕一项用户可调用的能力提交小范围改动。新增 Agent 工具从 [`features/`](deploy/audio-agent-edge/bundle/examples/m1-robot/features/index.mjs) 显式注册；需要底层接口时，在音频、视觉或 Dashboard 服务实现并同步接口测试。具体约定见[功能模块开发](docs/development.md#新增一项功能模块)。
+2. 在自己的分支提交小范围改动。机器人专用代码放在 `audio_service/`、`dashboard/`、`vision_service/` 或 `deploy/audio-agent-edge/bundle/examples/m1-robot/`。
 3. `deploy/audio-agent-edge/bundle/server/`、`shared/`、`cli/` 等包含 Qwen Audio Agent 运行时快照。修改这些文件时说明上游来源、为何不能只改 M1 适配层，并更新测试与来源记录。不要同时在两个位置维护同一功能。
 4. 运行 [开发指南中的离线验证命令](docs/development.md)，在 PR 中写明结果。涉及硬件行为的改动还需描述实机验证范围；无法实机验证时明确标注。
 

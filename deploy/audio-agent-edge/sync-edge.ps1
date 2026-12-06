@@ -55,7 +55,6 @@ try {
     }) {
         Copy-File $file.FullName "examples/m1-robot/$($file.Name)"
     }
-    Copy-Tree 'examples/m1-robot/features'
     Copy-File (Join-Path $m1 'm1-robot.config.json') 'examples/m1-robot/m1-robot.config.json'
     Copy-File (Join-Path $m1 'wake-asr-onnxruntime.conf') 'examples/m1-robot/wake-asr-onnxruntime.conf'
     Copy-File (Join-Path $m1 'profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'

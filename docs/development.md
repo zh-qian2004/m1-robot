@@ -15,19 +15,6 @@
 
 运动能力先审计厂家原生实现；FullPlan 为当前第一执行路线，厂家 Navigation 为证据充分后的后备。本地视觉与 2D LiDAR 测距用于只读诊断。[当前工程优先级](../TODO.md)
 
-## 新增一项功能模块
-
-功能模块按**用户可调用的能力**划分，不等于上表中的四个运行服务。例如“设置音量”只需要一个 Agent 工具和已有 Dashboard API；“靠近呼叫者”则跨 Agent、Dashboard 和厂家运动接口。每项功能先明确输入、结果、失败条件以及是否需要取消或停止，再确定在哪些服务中实现。
-
-Agent 工具的扩展入口是 [`features/index.mjs`](../deploy/audio-agent-edge/bundle/examples/m1-robot/features/index.mjs)：
-
-1. 参考 [`volume.mjs`](../deploy/audio-agent-edge/bundle/examples/m1-robot/features/volume.mjs)，在 `features/` 新建一个文件。导出工厂函数，通过参数注入 Dashboard 等依赖，返回功能 `id` 与 `tools` 列表；每个工具把模型可见的 `name`、`description`、JSON `inputSchema` 和实际执行的 `run(args)` 放在一起。处理函数返回可序列化的结构化结果。
-2. 在 `features/index.mjs` 导入并注册该功能。`M1RobotTools` 负责把同一份工具定义交给实时 Agent 和后台 MCP，并把调用分派给对应处理函数；注册表会拒绝重名工具。发布脚本会把整个 `features/` 目录复制进 Agent 发布包。新增文件本身不会自动启用，当前也没有运行时热插拔。
-3. 如果现有 Dashboard、音频或视觉 API 无法完成该能力，在服务端新增独立实现和 API，调用方只依赖公开的请求/响应，不跨进程导入服务内部模块。涉及底盘动作时，安全预检查、有限时长、停止和实际完成确认仍由 Dashboard 及厂家能力处理，不能在工具文件中直接下发 ROS 运动命令。
-4. 为功能模块写 `deploy/audio-agent-edge/test/<功能>.test.mjs`；涉及服务 API 时同时写服务端和调用方测试。将新测试加入 `.github/workflows/ci.yml`，运行受影响服务的测试、Agent 测试和离线发布回放。PR 说明哪些行为只通过了软件验证，哪些有实机证据。
-
-目前只有新抽出的工具使用这套注册表，旧工具仍有一部分集中在 `robot-tools.mjs`。独立功能文件共享 Agent 发布包，不能单独部署或回退。改动 Qwen 运行时快照时，另外记录上游提交、理由和发布补丁；常规机器人功能放在 `examples/m1-robot/`。
-
 ## 无机器人开发环境
 
 推荐 Windows PowerShell、Node.js 22.22.2+、Python 3.10+。从仓库根目录创建虚拟环境，以下命令不会连接机器人：
