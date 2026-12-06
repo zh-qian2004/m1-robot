@@ -1,6 +1,6 @@
 # M1 Robot
 
-M1 机器人的语音交互与主动靠近方案。用户唤醒机器人并发出“过来”指令后，系统结合声源线索与厂家视觉目标寻找呼叫者，调用厂家 FullPlan 控制轮式底座靠近并停止。
+M1 Robot 是运行在 M1 机器人上的语音交互与机器人能力集成方案。本仓库包含端侧语音 Agent、音频服务、视觉服务、Dashboard，以及开发和部署工具，支持唤醒对话、声纹、屏幕与动作控制、主动靠近等功能。
 
 ## 功能
 
@@ -16,14 +16,16 @@ M1 机器人的语音交互与主动靠近方案。用户唤醒机器人并发�
 
 ## 架构
 
-```text
-厂家 media_audio → audio_service → 端侧语音 Agent → Dashboard → 厂家 FullPlan
-厂家视觉极坐标目标 ─────────────────────────────────→ Dashboard
-本地视觉与 2D LiDAR ───────────────────────────────→ 只读诊断
-Dashboard ─────────────────────────────────────────→ 独立停止与车轮停稳确认
-```
+系统在机器人端分为四个模块，底层设备能力由厂家接口提供：
 
-代码分别位于 [`audio_service/`](audio_service/README.md)、[`vision_service/`](vision_service/README.md)、[`dashboard/`](dashboard/README.md) 和 [`deploy/audio-agent-edge/`](deploy/audio-agent-edge/README.md)。端侧发布包从本仓库组装；所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。
+| 模块 | 职责 |
+| --- | --- |
+| [端侧语音 Agent](deploy/audio-agent-edge/README.md) | 管理唤醒、休眠、对话与工具调用；连接语音模型，调用本机服务完成音频输入输出和机器人交互 |
+| [音频服务](audio_service/README.md) | 通过厂家 `media_audio` 接入麦克风和扬声器，向 Agent 与 Dashboard 提供音频流、播放、声源和声纹接口 |
+| [视觉服务](vision_service/README.md) | 接入厂家视觉结果，提供人员检测、短时轨迹、画面叠加和屏幕显示相关接口 |
+| [Dashboard](dashboard/README.md) | 汇总设备与服务状态，提供网页和受控动作入口；通过本机服务及厂家 ROS 2 接口执行机器人控制 |
+
+模块之间主要使用机器人本机的 HTTP/WebSocket 接口通信；硬件采集、显示与运动经厂家接口接入。端侧发布包从本仓库组装，所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。主动靠近的具体调用链见[靠近链说明](docs/architecture/caller-prelock-v2.md)。
 
 ## 快速开始
 
