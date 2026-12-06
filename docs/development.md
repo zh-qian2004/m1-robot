@@ -47,6 +47,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 
 版本库保留可分享的配置默认值；密钥仅放机器人上的 `runtime.env` / `edge-credentials.env`，不提交。日志、录音、视频、声纹档案和构建产物不进入 Git。复现问题时提交经过筛选的报告，注明代码提交、环境、时间、输入范围和实际结果。
 
-改动面向外部贡献时请阅读[贡献指南](../CONTRIBUTING.md)。实机部署与验证见[机器人部署](deployment/robot.md)。
+实机部署与验证见[机器人部署](deployment/robot.md)。
 
 修改 `artifacts/` 下的报告后，运行 `python scripts/generate_artifact_index.py` 更新索引；修改 Markdown 链接后，运行 `python scripts/check_docs_links.py`。CI 会检查本地文档链接。

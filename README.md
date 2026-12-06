@@ -61,12 +61,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 
 `-CheckRemote` 只读比较，`-Deploy` 上传、校验、安装并切换 Agent 发布包；两者都不部署音频服务、视觉服务和 Dashboard。服务目录、首次安装、凭据、启动顺序与健康检查见部署指南。软件回放不代替主动靠近的实机验收。
 
-## 文档与贡献
+## 文档
 
 - [文档导航](docs/README.md)：开发、部署、架构及接口资料。
 - [实验报告](artifacts/README.md)：按主题索引的诊断与实机证据。
 - [工作日志](docs/worklogs/README.md)：按日期保存的历史记录。
-- [贡献指南](CONTRIBUTING.md)：开发流程与 PR 要求。
 
 ## 许可证
 

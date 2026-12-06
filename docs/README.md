@@ -8,7 +8,6 @@
 | --- | --- |
 | 本地环境、代码边界与测试 | [开发与验证](development.md) |
 | 首次安装、服务顺序、Agent 发布与状态检查 | [机器人部署](deployment/robot.md) |
-| 贡献流程 | [CONTRIBUTING](../CONTRIBUTING.md) |
 | 开源发布前待核事项 | [对外发布检查](open-source-release.md) |
 | 工程与现场任务 | [工程 TODO](../TODO.md)、[现场 TODO](../FIELD_TODO.md) |
 | 视频演示流程 | [演示交互剧本](guides/demo-interaction-script.md) |
