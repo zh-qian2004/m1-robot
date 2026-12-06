@@ -788,7 +788,7 @@ actions:
     confirmed_on_hardware: false
     dashboard_enabled: false
     evidence:
-      - "D:/projects/m1-robot/control-interface-inventory.md 第 3.3/3.5 节与第 6 节禁止清单"
+      - "docs/reference/control-interface-inventory.md 第 3.3/3.5 节与第 6 节禁止清单"
       - "BipedMotionCmd.msg gait 枚举 8/9/10/11/14/16 对应上下小车/爬起/跨步/调腿长"
     blockers:
       - 除非获得厂商完整协议与专门授权，永久禁止

@@ -107,6 +107,11 @@ export class DashboardClient {
   }
   state() { return this.currentState() }
   soundLocalization() { return this.request('/api/audio/source-localization') }
+  setSoundGazeTarget(speakerId) {
+    return this.request('/api/audio/sound-gaze/target', {
+      method: 'PUT', body: { speaker_id: speakerId },
+    })
+  }
   approachPerson(payload) {
     return this.request('/api/approach/start', {
       method: 'POST', body: payload, timeoutMs: Math.max(this.timeoutMs, 23_000),

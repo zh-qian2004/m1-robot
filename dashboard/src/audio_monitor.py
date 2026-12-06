@@ -3,7 +3,7 @@
 Dashboard 不再订阅 ROS ``/audio/capture_pcm``，也不再自行解析 PCM：
 
 * 电平：轮询 ``audio_service`` 的 ``GET /api/audio/level``（默认 10 Hz）
-* PCM：通过 WebSocket 连接 ``audio_service /ws/audio/input``（20 ms / 640 字节帧）
+* PCM：有下游客户端时，通过 WebSocket 连接 ``audio_service /ws/audio/input``（20 ms / 640 字节帧）
 
 对外仍保留原有 ``snapshot()`` / ``packet_after()`` 接口，因此
 ``GET /api/audio/level`` 与 ``WS /ws/audio/pcm`` 的调用方（Agent、前端）无需改动。
@@ -42,6 +42,8 @@ class AudioMonitor:
         self.on_activity = on_activity
 
         self.lock = threading.Lock()
+        self.stream_condition = threading.Condition(self.lock)
+        self.stream_generation = 0
         self.stop_event = threading.Event()
         self._threads = []
         self._started = False
@@ -77,6 +79,8 @@ class AudioMonitor:
     def stop(self):
         self._started = False
         self.stop_event.set()
+        with self.stream_condition:
+            self.stream_condition.notify_all()
         for thread in self._threads:
             thread.join(timeout=3)
         self._threads = []
@@ -135,19 +139,31 @@ class AudioMonitor:
 
     def _ws_loop(self):
         backoff = self.reconnect_min
-        while not self.stop_event.is_set():
+        while True:
+            with self.stream_condition:
+                self.stream_condition.wait_for(lambda: self.stream_clients or self.stop_event.is_set())
+                if self.stop_event.is_set():
+                    return
+                generation = self.stream_generation
+            error = None
             try:
                 with self.ws_connect(self.ws_url, open_timeout=2, close_timeout=1) as connection:
-                    self._set_ws_state(True, None)
+                    with self.lock:
+                        if not self._stream_wanted(generation):
+                            continue
+                        self._set_ws_state(True, None)
                     backoff = self.reconnect_min
-                    self._consume_ws(connection)
+                    self._consume_ws(connection, generation)
             except Exception as exc:
-                exhausted = self.stop_event.is_set()
-                self._set_ws_state(False, f"{type(exc).__name__}: {exc}")
-                if exhausted:
-                    return
+                error = f"{type(exc).__name__}: {exc}"
+            with self.stream_condition:
+                wanted = self._stream_wanted(generation)
+                self._set_ws_state(False, error if wanted else None)
+                if not wanted:
+                    backoff = self.reconnect_min
+                    continue
                 self.reconnects += 1
-                self.stop_event.wait(backoff)
+                self.stream_condition.wait_for(lambda: not self._stream_wanted(generation), timeout=backoff)
                 backoff = min(self.reconnect_max, backoff * 2)
 
     @property
@@ -159,18 +175,27 @@ class AudioMonitor:
             base = "ws://" + base[len("http://"):]
         return f"{base}{self.ws_path}"
 
-    def _consume_ws(self, connection):
-        while not self.stop_event.is_set():
+    def _stream_wanted(self, generation):
+        return (not self.stop_event.is_set() and self.stream_clients > 0
+                and self.stream_generation == generation)
+
+    def _consume_ws(self, connection, generation):
+        while True:
+            with self.lock:
+                if not self._stream_wanted(generation):
+                    return
             try:
-                message = connection.recv(timeout=1.0)
+                message = connection.recv(timeout=0.25)
             except TimeoutError:
                 continue
-            self._handle_ws_message(message)
+            self._handle_ws_message(message, generation)
 
-    def _handle_ws_message(self, message):
+    def _handle_ws_message(self, message, generation=None):
         if isinstance(message, (bytes, bytearray, memoryview)):
             data = bytes(message)
             with self.lock:
+                if generation is not None and not self._stream_wanted(generation):
+                    return
                 meta = dict(self.ws_meta or {})
                 self.latest_sequence += 1
                 self.latest_packet = data
@@ -185,9 +210,14 @@ class AudioMonitor:
         if not isinstance(payload, dict):
             return
         kind = payload.get("type")
-        if kind == "audio_start":
-            with self.lock:
+        with self.lock:
+            if generation is not None and not self._stream_wanted(generation):
+                return
+            if kind == "audio_start":
                 self.ws_meta = payload
+            elif kind == "audio_stats":
+                self.ws_stats = payload
+        if kind == "audio_start":
             LOG.info(
                 "audio_service PCM 流已连接 stream=%s %s Hz/%dch frame=%sms",
                 payload.get("stream_id"),
@@ -195,16 +225,12 @@ class AudioMonitor:
                 int(payload.get("channels") or 1),
                 payload.get("frame_ms"),
             )
-        elif kind == "audio_stats":
-            with self.lock:
-                self.ws_stats = payload
 
     def _set_ws_state(self, connected, error):
-        with self.lock:
-            if connected != self.ws_connected:
-                LOG.info("audio_service PCM 流 %s", "connected" if connected else "disconnected")
-            self.ws_connected = connected
-            self.ws_error = error
+        if connected != self.ws_connected:
+            LOG.info("audio_service PCM 流 %s", "connected" if connected else "disconnected")
+        self.ws_connected = connected
+        self.ws_error = error
 
     # ---- 对外快照 -------------------------------------------------
     def snapshot(self):
@@ -320,12 +346,24 @@ class AudioMonitor:
         }
 
     def stream_connected(self):
-        with self.lock:
+        with self.stream_condition:
             self.stream_clients += 1
+            if self.stream_clients == 1:
+                self.stream_condition.notify_all()
 
     def stream_disconnected(self):
-        with self.lock:
-            self.stream_clients = max(0, self.stream_clients - 1)
+        with self.stream_condition:
+            if not self.stream_clients:
+                return
+            self.stream_clients -= 1
+            if self.stream_clients == 0:
+                self.stream_generation += 1
+                self.ws_meta = None
+                self.ws_stats = {}
+                self.latest_packet = None
+                self.latest_packet_meta = None
+                self.latest_packet_at = None
+                self.stream_condition.notify_all()
 
     def packet_after(self, sequence):
         """只返回最新 20 ms / 640 字节帧，慢客户端不会产生背压。"""

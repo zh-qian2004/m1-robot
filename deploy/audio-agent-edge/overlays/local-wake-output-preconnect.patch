@@ -1,0 +1,10 @@
+diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
+--- a/examples/m1-robot/main.mjs
++++ b/examples/m1-robot/main.mjs
+@@ -113,4 +113,4 @@
+ const wakeWord = new M1WakeWord({
+-  onSleep: () => { expressions.setSleeping(true); output.cancel('voice_sleep') },
+-  onWake: () => { expressions.setSleeping(false); robotTools.resetActionContext() },
++  onSleep: () => { expressions.setSleeping(true); output.cancel('voice_sleep'); output.releasePreconnect('sleep') },
++  onWake: () => { expressions.setSleeping(false); robotTools.resetActionContext(); void output.preconnect('wake') },
+   onCommandIntent: event => {

@@ -252,6 +252,13 @@ export const config = {
   realtimeEndpoint: realtimeFrontend.active.endpoint,
   realtimeModel: realtimeFrontend.active.model,
   realtimeVoice: realtimeFrontend.active.voice,
+  realtimeTurnDetection: String(
+    process.env.QWEN_AUDIO_REALTIME_TURN_DETECTION || '',
+  ).trim(),
+  realtimeInputLanguage: String(process.env.QWEN_AUDIO_REALTIME_INPUT_LANGUAGE || '').trim().toLowerCase(),
+  realtimeHistoryMaxAgeMs: numberSetting(
+    process.env.QWEN_AUDIO_REALTIME_HISTORY_MAX_AGE_MS, 0, { min: 0, max: 86_400_000 },
+  ),
   webSearchProvider: webSearch.provider,
   webSearchMcpUrl: webSearch.mcpUrl,
   webSearchMcpToken: webSearch.mcpToken,
@@ -280,6 +287,9 @@ export const config = {
   personalOwnerId: process.env.QWEN_AUDIO_AGENT_PERSONAL_OWNER_ID || 'user_personal',
   memoryProvider: normalizeMemoryProviderSelection(
     process.env.QWEN_AUDIO_MEMORY_PROVIDER,
+  ),
+  memoryContextEnabled: featureEnabled(
+    process.env.QWEN_AUDIO_MEMORY_CONTEXT_ENABLED,
   ),
   voiceMemStateDirectory: process.env.VOICEMEM_STATE_DIR
     ? resolve(root, process.env.VOICEMEM_STATE_DIR)

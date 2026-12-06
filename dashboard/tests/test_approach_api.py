@@ -79,6 +79,19 @@ class ApproachApiTest(unittest.TestCase):
         self.assertEqual(json.loads(response.body)['error']['code'], 'not_on_vehicle')
         self.head.yield_head.assert_not_called()
 
+    def test_fixed_goal_without_navigation_returns_before_head_search(self):
+        self.payload.fixed_goal = True
+        self.ros.status.return_value = {'ready': False, 'blocking_reasons': ['map_pose_unavailable']}
+
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+
+        self.assertEqual(response.status_code, 409)
+        body = json.loads(response.body)
+        self.assertEqual(body['reason'], 'fixed_goal_navigation_unavailable')
+        self.assertEqual(body['blocking_reasons'], ['map_pose_unavailable'])
+        self.head.search_once.assert_not_called()
+        self.approach.start.assert_not_called()
+
     def test_distance_range_matches_native_stop_hold_capability(self):
         self.assertIsNone(self.payload.stop_distance_m)
         for distance in (.29, 2.1):
@@ -110,6 +123,19 @@ class ApproachApiTest(unittest.TestCase):
         self.assertEqual(
             self.approach.start.call_args.kwargs['vendor_head_search'],
             self.head.search_once.return_value)
+
+    def test_current_view_goes_straight_to_fullplan_acquisition(self):
+        self.ros.sensor_snapshot.return_value = {
+            'business': {'is_on_car': 1, 'is_on_charger': 0, 'is_charging': 0}}
+        self.approach.start.return_value = {'accepted': True, 'state': 'acquiring'}
+        self.payload.utterance['selection_mode'] = 'current_view'
+
+        response = asyncio.run(main.approach_start(self.payload, self.request))
+
+        self.assertEqual(response.status_code, 202)
+        self.head.search_once.assert_not_called()
+        self.approach.start.assert_called_once()
+        self.assertIsNone(self.approach.start.call_args.kwargs['vendor_head_search'])
 
     def test_stop_epoch_changed_during_head_search_prevents_fullplan_start(self):
         self.ros.sensor_snapshot.return_value = {
@@ -206,12 +232,21 @@ class ApproachApiTest(unittest.TestCase):
         result = asyncio.run(main.approach_sensors(10, 12.5))
         self.assertFalse(result['fresh_stop']['confirmed'])
         self.ros.sensor_snapshot.assert_called_once_with(include_histories=False)
+        self.ros.collect_camera_source_header.assert_not_called()
         self.ros.fresh_stopped.assert_called_once_with(10, since_mono=12.5)
         self.motion.stop.assert_not_called()
 
     def test_sensor_histories_require_explicit_opt_in(self):
         asyncio.run(main.approach_sensors(include_histories=True))
         self.ros.sensor_snapshot.assert_called_once_with(include_histories=True)
+        self.ros.collect_camera_source_header.assert_not_called()
+
+    def test_camera_header_diagnostic_requires_explicit_opt_in(self):
+        self.ros.collect_camera_source_header.return_value = False
+        result = asyncio.run(main.approach_sensors(include_camera_headers=True))
+        self.ros.collect_camera_source_header.assert_called_once_with()
+        self.ros.sensor_snapshot.assert_called_once_with(include_histories=False)
+        self.assertIs(result['camera_source_header_fresh'], False)
 
     def test_resolve_call_is_read_only_and_bypasses_motion_preflight(self):
         payload = main.ApproachResolveRequest(utterance={'session_id': 'session-a', 'turn_id': 'turn-a'})
@@ -270,6 +305,20 @@ class ApproachApiTest(unittest.TestCase):
         self.assertFalse(body['movement_started'])
         self.native.prepare_perception.assert_not_called()
         self.perception.prelock_call.assert_not_called()
+
+    def test_calibration_sample_collects_camera_headers(self):
+        self.ros.collect_camera_source_header.return_value = True
+        self.ros.sensor_snapshot.return_value = {'camera_source_header': {'sequence': 5}}
+        with mock.patch.object(main, 'VISION') as vision, mock.patch.object(main, 'SOUND_LOCALIZATION'), \
+             mock.patch.object(main, '_speech_capture_timing', return_value={}):
+            vision.latest_tracks.return_value = (200, {'result': {}})
+            vision._call.return_value = (200, {})
+            result = asyncio.run(main.approach_calibration_sample())
+
+        self.ros.collect_camera_source_header.assert_called_once_with()
+        self.ros.sensor_snapshot.assert_called_once_with(include_transforms=False, include_histories=False)
+        self.assertIs(result['camera_source_header_fresh'], True)
+        self.assertEqual(result['sensors']['camera_source_header']['sequence'], 5)
 
     def test_calibration_sample_compaction_removes_histories_but_keeps_current_evidence(self):
         sensors = {

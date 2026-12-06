@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from audio_agent_status import AudioAgentStatus
 from audio_monitor import AudioMonitor
+from approach_head_follow import ApproachHeadFollow
 from approach_person import ApproachController, ApproachError
 from approach_perception import ApproachPerception, bind_vision_capture_header
 from approach_route import audit_geometric_route
@@ -98,11 +99,16 @@ HEAD_TRACKING = HeadTrackingController(
 
 APPROACH_CONFIG = CONFIG.get("person_approach", {})
 APPROACH_ROS = ApproachRosTransport(APPROACH_CONFIG.get("ros", {}))
-APPROACH_SESSION = VendorInteractionSessionTransport()
+VISUAL_HEAD_CONFIG = APPROACH_CONFIG.get("visual_head_follow") or {}
+APPROACH_SESSION = VendorInteractionSessionTransport(
+    follow_observer=(lambda data: APPROACH_HEAD_FOLLOW.observe(data))
+    if VISUAL_HEAD_CONFIG.get("enabled") is True else None,
+)
 APPROACH_PERCEPTION = ApproachPerception(
     VISION, SOUND_LOCALIZATION, APPROACH_ROS, STORE.audio_visual_target,
     profile_path=ROOT / APPROACH_CONFIG.get("calibration_path", "data/approach-calibration.json"),
     config=APPROACH_CONFIG,
+    motion_target_provider=APPROACH_SESSION.polar_target,
 )
 APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
 BASE_CONTROL_LOCK = threading.RLock()
@@ -115,31 +121,39 @@ HEAD_COMMAND = HeadCommand(
 
 
 def _sound_gaze_control_status():
-    return {"approach_active": APPROACH.snapshot().get("active", False),
-            "head_owner": HEAD_TRACKING.transport.snapshot()}
-
-
-def _vendor_gaze_direction():
-    direction = STORE.audio_source_localization()
-    return {"recent_observation": {
-        "available": direction.get("valid") is True
-            and direction.get("source") == "vendor_kw_detect",
-        "age_ms": direction.get("age_ms"),
-        "azimuth_deg": direction.get("azimuth_deg"),
-        "observation_id": str(direction.get("updated_at")) if direction.get("updated_at") else None,
-        "source": direction.get("source"),
-    }}
+    return {"approach_state": APPROACH.snapshot().get("state"),
+            "head_owner": HEAD_TRACKING.transport.snapshot(),
+            "fullplan_owner": APPROACH_SESSION.snapshot()}
 
 
 SOUND_GAZE = SoundGazeController(
-    _vendor_gaze_direction, _head_tracking_observation,
+    SOUND_LOCALIZATION.gaze_snapshot, _head_tracking_observation,
     lambda **kwargs: HEAD_COMMAND.move(**kwargs), HEAD_TRACKING.playback_reader,
     _sound_gaze_control_status, CONFIG.get("sound_gaze", {}),
+    preference_path=ROOT / "data" / "sound_gaze.json",
 )
 BASE_CONTROL_EPOCH = 0
 BASE_STOP_INFLIGHT = 0
 STATE_BROADCAST_CONDITION = asyncio.Condition()
 STATE_BROADCAST_VERSION = 0
+
+
+def _approach_head_context():
+    if BASE_STOP_INFLIGHT or MOTION.motion.emergency["active"] or MOTION.motion.is_busy():
+        return None
+    context = APPROACH.head_follow_context()
+    if context is not None:
+        owner = HEAD_TRACKING.transport.snapshot()
+        if owner.get("owns_session") or owner.get("pending_start"):
+            return None
+    return context
+
+
+APPROACH_HEAD_FOLLOW = (
+    ApproachHeadFollow(_approach_head_context, APPROACH_ROS.head_sample, HEAD_COMMAND.move,
+                       pitch_feedback_offset_deg=VISUAL_HEAD_CONFIG["pitch_feedback_offset_deg"])
+    if VISUAL_HEAD_CONFIG.get("enabled") is True else None
+)
 STATE_BROADCAST_JSON = None
 STATE_CLIENT_COUNT = 0
 
@@ -164,9 +178,12 @@ def _search_cancelled(epoch):
 
 def _search_head(epoch):
     _check_base_gate(epoch)
-    SOUND_GAZE.yield_head(19)
-    return HEAD_TRACKING.search_once(timeout=18, vendor_timeout=6,
-        cancelled=lambda: _search_cancelled(epoch))
+    token = SOUND_GAZE.yield_head(19)
+    try:
+        return HEAD_TRACKING.search_once(timeout=18, vendor_timeout=6,
+            cancelled=lambda: _search_cancelled(epoch))
+    finally:
+        SOUND_GAZE.release_head(token)
 
 
 class ApproachRequest(BaseModel):
@@ -175,6 +192,7 @@ class ApproachRequest(BaseModel):
     stop_distance_m: float | None = Field(default=None, ge=0.3, le=2.0)
     client_request_id: str | None = Field(default=None, max_length=200)
     reason: str | None = Field(default=None, max_length=200)
+    fixed_goal: bool = APPROACH_CONFIG.get("fixed_goal") is True
 
 
 class ApproachResolveRequest(BaseModel):
@@ -221,6 +239,10 @@ class MotionSimpleRequest(BaseModel):
     client_request_id: str | None = None
 
 
+class SoundGazeTargetRequest(BaseModel):
+    speaker_id: str | None = Field(max_length=200)
+
+
 class TTSRequest(BaseModel):
     text: str
     speed: int | None = None
@@ -260,6 +282,25 @@ class SoundCalibrationRequest(BaseModel):
     duration_seconds: float = Field(default=4, ge=1, le=15)
 
 
+async def _sound_gaze_speaker_events():
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import WebSocketException
+
+    while True:
+        try:
+            async with connect("ws://127.0.0.1:8093/ws/speakers/events", open_timeout=3, proxy=None) as stream:
+                async for raw in stream:
+                    event = json.loads(raw)
+                    if isinstance(event, dict) and event.get("type") == "speaker.identity.localized_candidate":
+                        try:
+                            await asyncio.to_thread(SOUND_GAZE.observe_speaker, event)
+                        except Exception:
+                            LOG.exception("target speaker gaze failed")
+        except (OSError, asyncio.TimeoutError, ValueError, WebSocketException):
+            pass
+        await asyncio.sleep(1)
+
+
 @asynccontextmanager
 async def lifespan(_):
     SYSTEM.start()
@@ -270,21 +311,29 @@ async def lifespan(_):
     VISION.start()
     await asyncio.to_thread(HEAD_COMMAND.start)
     HEAD_TRACKING.start()
-    # Keep gaze active from the vendor keyword bearing. The old SRP service
-    # remains off; it must not compete with the manufacturer's direction.
+    SOUND_LOCALIZATION.start()
     SOUND_GAZE.start()
     await asyncio.to_thread(APPROACH_ROS.start)
+    if APPROACH_HEAD_FOLLOW is not None:
+        APPROACH_HEAD_FOLLOW.start()
     APPROACH_SESSION.start()
     APPROACH_PERCEPTION.start()
+    speaker_events_task = asyncio.create_task(_sound_gaze_speaker_events(), name="dashboard-speaker-gaze")
     state_broadcast_task = asyncio.create_task(_state_broadcast_loop(), name="dashboard-state-broadcast")
     LOG.info("Dashboard started on %s:%d (motion control enabled)", CONFIG["host"], CONFIG["port"])
     try:
         yield
     finally:
+        speaker_events_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await speaker_events_task
         state_broadcast_task.cancel()
         with suppress(asyncio.CancelledError):
             await state_broadcast_task
-        await asyncio.to_thread(APPROACH.close)
+        if APPROACH_HEAD_FOLLOW is not None:
+            await asyncio.gather(asyncio.to_thread(APPROACH_HEAD_FOLLOW.close), asyncio.to_thread(APPROACH.close))
+        else:
+            await asyncio.to_thread(APPROACH.close)
         await asyncio.to_thread(APPROACH_SESSION.close)
         APPROACH_PERCEPTION.close()
         await asyncio.to_thread(APPROACH_ROS.close)
@@ -646,6 +695,7 @@ async def approach_preflight():
     return {"controller": APPROACH.snapshot(), "perception": APPROACH_PERCEPTION.status(),
             "sensors": await asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_histories=False),
             "ros": await asyncio.to_thread(APPROACH_ROS.status), "native_session": APPROACH_SESSION.snapshot(),
+            "visual_head_follow": APPROACH_HEAD_FOLLOW.snapshot() if APPROACH_HEAD_FOLLOW else None,
             "motion": MOTION.status()}
 
 
@@ -697,14 +747,15 @@ async def approach_route_audit_for_call(payload: ApproachRouteAuditRequest):
 
 @app.get("/api/approach/sensors")
 async def approach_sensors(minpoststopseq: int | None = None, since_mono: float | None = None,
-                           include_histories: bool = False):
-    # Current sensor state is the safe/default diagnostic contract.  Bounded
-    # histories are large and are only required by calibration tooling, which
-    # opts in explicitly through /api/approach/calibration/sample.
+                           include_histories: bool = False, include_camera_headers: bool = False):
+    if include_camera_headers:
+        camera_header_fresh = await asyncio.to_thread(APPROACH_ROS.collect_camera_source_header)
     sensors = await asyncio.to_thread(
         APPROACH_ROS.sensor_snapshot, include_histories=include_histories
     )
     payload = {"server_mono": time.monotonic(), "sensors": sensors}
+    if include_camera_headers:
+        payload["camera_source_header_fresh"] = camera_header_fresh
     if minpoststopseq is not None or since_mono is not None:
         payload["fresh_stop"] = APPROACH_ROS.fresh_stopped(minpoststopseq, since_mono=since_mono)
     return payload
@@ -726,16 +777,14 @@ async def approach_prepare_calibration(payload: ApproachPreparationRequest):
 async def approach_calibration_sample():
     if APPROACH.snapshot().get("active"):
         return JSONResponse(status_code=409, content={"error": {"code": "approach_busy", "message": "接近任务执行期间不能开始联合采样。"}})
-    tracks, source, sensors, speech_timing, sound = await asyncio.gather(
+    tracks, source, camera_header_fresh, speech_timing, sound = await asyncio.gather(
         asyncio.to_thread(VISION.latest_tracks),
         asyncio.to_thread(VISION._call, "GET", "/api/vision/debug/source/latest"),
-        # The bounded camera header history is needed briefly to bind the
-        # detector's frame_seq to its exact capture header.  Compaction below
-        # removes that history from the response.
-        asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=True),
+        asyncio.to_thread(APPROACH_ROS.collect_camera_source_header),
         asyncio.to_thread(_speech_capture_timing),
         asyncio.to_thread(SOUND_LOCALIZATION.snapshot),
     )
+    sensors = await asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
     bound_vision = bind_vision_capture_header(tracks[1], sensors)
     sensors = _compact_approach_calibration_sensors(sensors)
     return {"server_mono": time.monotonic(), "server_time_ms": time.time()*1000,
@@ -744,6 +793,7 @@ async def approach_calibration_sample():
             "sound": _compact_approach_calibration_sound(sound),
             "native_target": STORE.audio_visual_target(),
             "speech_capture_timing": speech_timing,
+            "camera_source_header_fresh": camera_header_fresh,
             "sensors": sensors, "calibration_role": "joint_sensor_evidence", "pcm_recorded": False}
 
 
@@ -815,37 +865,40 @@ def _start_approach(payload, actor, control_epoch=None, vendor_head_search=None)
             raise ApproachError("emergency_active", "机器人急停仍处于激活状态。")
         if command and command.get("phase") not in ("completed", "timed_out", "state_mismatch", "cancelled", "failed", "vendor_rejected", "connection_failed"):
             raise ApproachError("motion_busy", "已有运动任务正在执行。")
-        # Yield the HeadOnly session before native FullPlan acquires head/base.
-        # Wheel/charging checks run first, so an unready cart has no side effects.
+        # Release persistent HeadOnly before FullPlan. Sound gaze continues
+        # during caller acquisition and yields when FullPlan actually starts.
         sensors = APPROACH_ROS.sensor_snapshot(include_transforms=False, include_histories=False)
         business = sensors.get("business", {})
         if (business.get("is_on_car") in (1, True)
                 and business.get("is_on_charger") in (0, False)
                 and business.get("is_charging") in (0, False)):
             HEAD_TRACKING.yield_head(30)
-            SOUND_GAZE.yield_head(30)
         _check_base_gate(control_epoch)
         return APPROACH.start(
             payload.utterance, payload.stop_distance_m, payload.client_request_id,
-            payload.reason, actor, vendor_head_search=vendor_head_search)
+            payload.reason, actor, vendor_head_search=vendor_head_search, fixed_goal=payload.fixed_goal)
 
 
 @app.post("/api/approach/start")
 async def approach_start(payload: ApproachRequest, request: Request):
     try:
         control_epoch = _base_epoch()
-        # Search with the vendor's HeadOnly action before FullPlan, but only
-        # when the cart is currently eligible to move.  This runs outside the
-        # base-control lock so a concurrent Stop can invalidate the epoch and
-        # prevent FullPlan from starting after the bounded search finishes.
-        sensors = await asyncio.to_thread(
-            APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
-        business = sensors.get("business") or {}
+        if payload.fixed_goal:
+            navigation = await asyncio.to_thread(APPROACH_ROS.status)
+            if navigation.get("ready") is not True:
+                return JSONResponse(status_code=409, content={"accepted": False, "started": False,
+                    "reason": "fixed_goal_navigation_unavailable",
+                    "blocking_reasons": navigation.get("blocking_reasons", []),
+                    "error": {"code": "fixed_goal_navigation_unavailable", "message": "厂家固定点导航未就绪。"}})
         head_search = None
-        if (business.get("is_on_car") in (1, True)
-                and business.get("is_on_charger") in (0, False)
-                and business.get("is_charging") in (0, False)):
-            head_search = await asyncio.to_thread(_search_head, control_epoch)
+        if payload.utterance.get("selection_mode") != "current_view":
+            sensors = await asyncio.to_thread(
+                APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
+            business = sensors.get("business") or {}
+            if (business.get("is_on_car") in (1, True)
+                    and business.get("is_on_charger") in (0, False)
+                    and business.get("is_charging") in (0, False)):
+                head_search = await asyncio.to_thread(_search_head, control_epoch)
         result = await asyncio.to_thread(
             _start_approach, payload, _actor(request), control_epoch, head_search)
         if result.get("accepted") is not True:
@@ -955,6 +1008,48 @@ async def head_tracking_status():
 @app.get("/api/audio/sound-gaze")
 async def sound_gaze_status():
     return SOUND_GAZE.snapshot()
+
+
+def _sound_gaze_speaker_profiles():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:8093/api/speakers", timeout=.7) as response:
+        payload = json.load(response)
+    return [{"speaker_id": item["speaker_id"], "display_name": item["display_name"]}
+            for item in payload["items"]]
+
+
+@app.get("/api/audio/sound-gaze/target")
+async def sound_gaze_target():
+    try:
+        profiles = await asyncio.to_thread(_sound_gaze_speaker_profiles)
+    except (OSError, ValueError, KeyError, TypeError):
+        profiles = None
+    return {"speaker_id": SOUND_GAZE.snapshot()["target_speaker_id"],
+            "profiles": profiles or [], "profiles_available": profiles is not None}
+
+
+@app.put("/api/audio/sound-gaze/target")
+async def set_sound_gaze_target(payload: SoundGazeTargetRequest):
+    speaker_id = (payload.speaker_id or "").strip() or None
+    if speaker_id is not None:
+        try:
+            profiles = await asyncio.to_thread(_sound_gaze_speaker_profiles)
+        except (OSError, ValueError, KeyError, TypeError):
+            return JSONResponse(status_code=503, content={
+                "error": {"code": "speaker_profiles_unavailable", "message": "声纹档案暂时无法读取。"},
+            })
+        if not any(profile["speaker_id"] == speaker_id for profile in profiles):
+            return JSONResponse(status_code=404, content={
+                "error": {"code": "speaker_not_found", "message": "这个声纹档案已不存在，请刷新列表。"},
+            })
+    try:
+        status = await asyncio.to_thread(SOUND_GAZE.set_target_speaker, speaker_id)
+    except OSError:
+        LOG.exception("could not save sound gaze speaker target")
+        return JSONResponse(status_code=503, content={
+            "error": {"code": "target_save_failed", "message": "保存转头目标失败。"},
+        })
+    return {"speaker_id": status["target_speaker_id"]}
 
 
 @app.post("/api/audio/head-tracking")
@@ -1075,10 +1170,16 @@ async def websocket_audio_pcm(websocket: WebSocket):
     """Agent-facing PCM stream, now proxied from audio_service's 20 ms frames."""
     await websocket.accept()
     AUDIO.stream_connected()
+
+    async def wait_for_disconnect():
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    disconnected = asyncio.create_task(wait_for_disconnect())
     sequence = 0
     metadata_sent_for = None
     try:
-        while True:
+        while not disconnected.done():
             snapshot = AUDIO.snapshot()
             if not snapshot.get("proxy", {}).get("service_online"):
                 # 先判在线再取缓存帧：避免离线时把上一段音频当成实时流下发
@@ -1119,6 +1220,8 @@ async def websocket_audio_pcm(websocket: WebSocket):
         return
     finally:
         AUDIO.stream_disconnected()
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
 
 
 @app.get("/api/motion/capabilities")

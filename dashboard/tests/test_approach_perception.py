@@ -150,7 +150,7 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["call_event_id"],call_event_id(captured))
         self.assertAlmostEqual(result["azimuth_deg"],35.)
         self.assertEqual(result["sector"],"left")
-        self.assertEqual(result["vendor_head_aim"]["action"],"AudioLocationHeadControl")
+        self.assertIsNone(result["vendor_head_aim"]["action"])
         self.assertAlmostEqual(result["vendor_head_aim"]["expected_yaw_deg"],35.)
         self.assertFalse(result["vendor_head_aim"]["commanded_by_repository"])
         self.assertFalse(result["movement_requested"])
@@ -233,7 +233,7 @@ class ApproachPerceptionTest(unittest.TestCase):
                 self.assertEqual(direction["vendor_head_aim"]["commanded_by_repository"],
                                  source_name=="vendor_concurrent_visual")
                 self.assertEqual(direction["vendor_head_aim"]["action"],
-                                 None if source_name=="current_view_visual" else "AudioLocationHeadControl")
+                                 None if source_name=="current_view_visual" else "/start_to_control_head")
                 result=provider.prelock_call(utterance(),vendor_head_search=search)
                 self.assertEqual(result["status"],"locked",result)
                 self.assertTrue(result["native_target_lock_verified"],result)
@@ -301,6 +301,22 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["reason"],"utterance_sound_measurements_insufficient")
         self.assertFalse(result["motion_ready"])
 
+    def test_current_view_call_uses_internal_visual_evidence_without_audio_capture(self):
+        provider, _, _, search = self.visual_search_fixture("current_view_visual")
+        command = {"session_id": "session-1", "turn_id": "turn-1", "selection_mode": "current_view"}
+        direction = provider.resolve_sound_direction(command, vendor_head_search=search)
+        self.assertTrue(direction["available"], direction)
+        self.assertEqual(direction["search_target_identity"]["track_id"], 1)
+        self.assertEqual(direction["sound_measurements"], 0)
+        result = provider.prelock_call(command, vendor_head_search=search)
+        self.assertEqual(result["status"], "locked", result)
+        self.assertEqual(result["target"]["track_id"], 1)
+        self.assertFalse(provider.resolve_sound_direction({**command, "vendor_head_search": search})["available"])
+        acoustic = {"session_id": "session-1", "turn_id": "turn-1"}
+        self.assertEqual(provider.resolve_sound_direction(acoustic)["reason"], "utterance_capture_interval_invalid")
+        search["visual_evidence"]["track_id"] = 99
+        self.assertFalse(provider.resolve_sound_direction(command, vendor_head_search=search)["available"])
+
     def test_visual_fastpath_identity_remains_bound_with_sufficient_sound(self):
         for sound_valid in (False,True):
             for source_name in ("current_view_visual","vendor_concurrent_visual"):
@@ -329,6 +345,53 @@ class ApproachPerceptionTest(unittest.TestCase):
         invalid=provider.resolve_sound_direction(utterance(),vendor_head_search=search)
         self.assertEqual(invalid["reason"],"vendor_head_direction_unavailable")
         self.assertFalse(invalid["available"])
+
+    def test_current_view_uses_lidar_position_even_when_vendor_polar_is_available(self):
+        provider, _, _, search = self.visual_search_fixture("current_view_visual")
+        search["visual_evidence"]["person_selection"] = "image_center"
+        provider.profile["fusion_config"]["range_association_profile"]["lidar_bearing_sign"] = 1
+        provider.config["development_motion"] = {
+            "enabled": True, "allow_fullplan_target_acquisition_probe": True,
+            "allow_unique_track_reassociation": True,
+        }
+        provider.config["development_native_target"] = {
+            "enabled": True, "evidence_id": "synthetic-polar", "angle_unit": "degrees",
+            "angle_sign": 1, "angle_offset_deg": 0., "distance_unit": "m",
+            "frame": "base_link", "latency_bound_ms": 100.,
+            "bearing_tolerance_deg": 15., "distance_tolerance_m": .5,
+        }
+        for record in provider.history:
+            record["native"]["raw"]["distance"] = 2.05
+            people = record["vision"]["result"]["tracks"]
+            people.append({**people[0], "track_id": 2,
+                           "bbox_normalized": {"x1": .1, "y1": .3, "x2": .2, "y2": .7}})
+        direction = provider.resolve_sound_direction(utterance(), vendor_head_search=search)
+        self.assertEqual(direction["search_target_identity"]["track_id"], 1)
+        polar = provider._fast_vendor_polar_lock(provider.history[-1], direction=direction,
+                                                 identity=direction["search_target_identity"])
+        self.assertTrue(polar["available"], polar)
+        result = provider.prelock_call(utterance(), vendor_head_search=search)
+        self.assertTrue(result["motion_ready"], result)
+        self.assertEqual(result["target"]["range_scope"], "current_visual_lidar_fullplan_probe")
+        self.assertNotEqual(result["target"]["distance_m"], 2.05)
+        self.assertEqual(result["target"]["track_id"], 1)
+        self.assertEqual(result["lock_context"]["person_selection"], "image_center")
+        latest = copy.deepcopy(provider.history[-1])
+        latest["vision"]["result"]["tracks"].pop(0)
+        lost = provider._fullplan_probe_lock(latest, lock_context=result["lock_context"], now=provider.clock())
+        self.assertEqual(lost["reason"], "locked_target_lost")
+
+        for record in provider.history:
+            record["native"]["raw"]["distance"] = 3.0
+        result = provider.prelock_call(utterance(), vendor_head_search=search)
+        self.assertFalse(result["motion_ready"], result)
+        self.assertEqual(result["reason"], "native_target_geometric_mismatch")
+
+        for record in provider.history:
+            record["sensors"]["scan"]["timestamp_valid"] = False
+        result = provider.prelock_call(utterance(), vendor_head_search=search)
+        self.assertFalse(result["motion_ready"], result)
+        self.assertEqual(result["reason"], "scan_unavailable")
 
     def test_visual_fastpath_rejects_same_track_id_after_tracker_restart(self):
         for sound_valid in (False,True):
@@ -628,6 +691,21 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertEqual(result["lock_context"]["mode"],
                          "fullplan_target_acquisition_probe")
 
+        current_call = {"session_id": "session-a", "turn_id": "current", "selection_mode": "current_view"}
+        newest = provider.history[-1]
+        newest["sensors"]["head"].pop("pitch_deg")
+        current = provider.prelock_call(current_call)
+        self.assertTrue(current["available"], current)
+        self.assertEqual(current["lock_context"]["mode"], "current_view_fullplan")
+        self.assertTrue(current["fullplan_probe_start"])
+
+        newest["vision"]["result"]["tracks"][0]["track_id"] = 2
+        refreshed = provider.prelock_call(current_call)
+        self.assertTrue(refreshed["available"], refreshed)
+        self.assertEqual(refreshed["target"]["track_id"], 2)
+        self.assertEqual(provider.track(current["lock_context"], development=True)["reason"], "locked_target_lost")
+        newest["vision"]["result"]["tracks"][0]["track_id"] = 1
+
         wall=copy.deepcopy(provider._records()[-1])
         wall["sensors"]["scan"]["ranges"]=[2.]*len(wall["sensors"]["scan"]["ranges"])
         strict_wall=provider._fullplan_probe_lock(
@@ -635,6 +713,9 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertFalse(strict_wall["available"],strict_wall)
         self.assertEqual(strict_wall["reason"],"surface_extends_beyond_person_box")
         provider.config["development_motion"]["allow_relaxed_visual_lidar_probe"]=True
+        unconfirmed_wall = provider._fullplan_probe_lock(wall, current_view=True, now=clock())
+        self.assertFalse(unconfirmed_wall["available"], unconfirmed_wall)
+        self.assertTrue(unconfirmed_wall["person_observed"])
         relaxed_wall=provider._fullplan_probe_lock(
             wall,direction=direction,now=clock())
         self.assertTrue(relaxed_wall["available"],relaxed_wall)
@@ -915,6 +996,41 @@ class ApproachPerceptionTest(unittest.TestCase):
         self.assertTrue(result["native_target_lock_verified"],result)
         self.assertAlmostEqual(result["native_target_evidence"]["mapped_bearing_deg"],0.)
         self.assertEqual(result["native_target_evidence"]["mapped_distance_m"],2.)
+
+    def test_head_relative_polar_uses_yaw_at_target_receipt_in_both_paths(self):
+        profile = make_profile()
+        mapping = profile["native_target_mapping"]
+        mapping.update(angle_reference="head", head_yaw_zero_deg=.3)
+        provider, source, _ = self.build(profile)
+        provider.config["development_native_target"] = {**mapping, "enabled": True,
+                                                        "latency_bound_ms": 20.}
+        source.set_frame(10., native_angle=5.)
+        source.native["age_ms"] = 30.
+        source.sensors["head"]["yaw_deg"] = 0.3  # New yaw, after the polar message.
+        source.sensors["head_history"] = [{"yaw_deg": 25.3, "received_mono": 9.95}]
+        provider.poll_once()
+        record = provider.history[-1]
+        target = {"track_id": 1, "epoch": "epoch-a", "bearing_deg": 30.,
+                  "distance_m": 2., "observation_mono": 9.96}
+
+        matched, evidence = provider._native_match(
+            record, target, record["vision"], profile["transforms"], 10.)
+        self.assertTrue(matched, evidence)
+        self.assertAlmostEqual(evidence["mapped_bearing_deg"], 30.)
+        self.assertAlmostEqual(evidence["head_yaw_deg"], 25.)
+
+        lock = provider._fast_vendor_polar_lock(record, direction={"azimuth_deg": 30.})
+        self.assertTrue(lock["available"], lock)
+        self.assertAlmostEqual(lock["target"]["position_base_m"]["y"], 1.)
+
+        matched, evidence = provider._native_match(
+            record, {**target, "bearing_deg": 0.}, record["vision"], profile["transforms"], 10.)
+        self.assertFalse(matched)
+        self.assertEqual(evidence["reason"], "native_target_geometric_mismatch")
+
+        record["sensors"]["head_history"] = []
+        lock = provider._fast_vendor_polar_lock(record, direction={"azimuth_deg": 30.})
+        self.assertEqual(lock["reason"], "head_yaw_frame_unavailable")
 
     def test_non_pcm_history_whitelists_metadata_and_timing_source_binding_is_checked(self):
         provider,source,_=self.build()

@@ -29,8 +29,7 @@
       "M1_WAKE_WORD_ENABLED": "1",
       "M1_WAKE_WORD_PYTHON": "/userdata/audio_service/.venv/bin/python",
       "M1_WAKE_WORD_THRESHOLD": "0.15",
-      "M1_WAKE_WORD_IDLE_MS": "60000",
-      "M1_WAKE_ASR_MODEL_DIR": "/userdata/developer/audio-agent/data/cache/models/wake-asr/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+      "M1_WAKE_WORD_IDLE_MS": "60000"
     }
   }
 }

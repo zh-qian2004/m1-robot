@@ -7,7 +7,7 @@
 - **机器人**: Buildroot 2022.08, AArch64, 内核 6.1.83-DR-PL5.1_V1.1.0 (2026-10-16 构建)
 - **ROS 环境**: ROS 2 Humble, `ROS_DOMAIN_ID=0`, `ROS_LOCALHOST_ONLY=1`, RMW = FastDDS (`rmw_fastrtps_cpp`)
 - **固件版本线索**: 内核版本串 `DR-PL5.1_V1.1.0`；busybox 2026-09-03 构建；应用层版本文件未找到（见待验证）
-- **原始枚举数据**: [ros2-topics.txt](artifacts/control-interface-inventory/ros2-topics.txt)、[ros2-services-actions-nodes.txt](artifacts/control-interface-inventory/ros2-services-actions-nodes.txt)
+- **原始枚举数据**: `artifacts/control-interface-inventory/ros2-topics.txt`、`artifacts/control-interface-inventory/ros2-services-actions-nodes.txt`（本地原始证据，未随仓库发布）
 
 ---
 

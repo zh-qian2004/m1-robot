@@ -27,18 +27,30 @@ export class ApproachToolContext {
     this.maxAgeMs = maxAgeMs
     this.pending = new Map()
     this.turnId = ''
+    this.turnUpdatedAt = null
   }
 
-  clear() { this.pending.clear(); this.turnId = '' }
+  clear() {
+    this.pending.clear()
+    this.turnId = ''
+    this.turnUpdatedAt = null
+  }
 
   observe(event = {}, metadata = {}) {
     if (metadata.replayed) return
-    if (event.type === 'turn.started') this.turnId = String(event.turnId || '')
+    if (event.type === 'turn.started') {
+      this.turnId = String(event.turnId || '')
+      this.turnUpdatedAt = this.now()
+    }
+    if (event.type === 'transcript.final' && event.role === 'user' && event.turnId === this.turnId) {
+      this.turnUpdatedAt = this.now()
+    }
     if (event.type !== 'tool.call'
       || !['m1_approach_person', 'm1_approach_caller'].includes(event.name)
       || !event.callId) return
     if (event.status !== 'received') { this.pending.delete(event.callId); return }
     if (!event.turnId) return
+    if (event.turnId === this.turnId) this.turnUpdatedAt = this.now()
     this.pending.set(event.callId, { callId: event.callId, turnId: event.turnId,
       argumentsKey: argumentsKey(event.arguments), receivedAt: this.now() })
     while (this.pending.size > 32) this.pending.delete(this.pending.keys().next().value)
@@ -54,6 +66,16 @@ export class ApproachToolContext {
     const matches = [...this.pending.values()].filter(item => item.argumentsKey === key && this.isCurrent(item))
     for (const item of matches) this.pending.delete(item.callId)
     return matches.length === 1 ? matches[0] : null
+  }
+
+  currentViewUtterance(turnId, sessionId) {
+    const now = this.now()
+    if (!sessionId || !turnId || turnId !== this.turnId || !Number.isFinite(this.turnUpdatedAt)
+      || now < this.turnUpdatedAt || now - this.turnUpdatedAt > this.maxAgeMs) return null
+    return {
+      session_id: sessionId, turn_id: turnId, selection_mode: 'current_view',
+      command_received_time_ms: this.turnUpdatedAt,
+    }
   }
 }
 

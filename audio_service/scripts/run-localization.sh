@@ -10,7 +10,7 @@ ENTRY="$ROOT/src/localization_main.py"
 PORT=8095
 CONSOLE_LOG="$ROOT/logs/localization_console.log"
 
-if [[ "${AUDIO_LOCALIZATION_DISABLED:-0}" == 1 || -f "$ROOT/data/localization.disabled" || ! -f "$CONFIG" ]]; then
+if [[ "${AUDIO_LOCALIZATION_DISABLED:-0}" == 1 || ! -f "$CONFIG" ]]; then
   echo "sound_localization disabled or configuration absent; skipped"
   exit 0
 fi

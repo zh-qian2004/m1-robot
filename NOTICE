@@ -1,0 +1,4 @@
+m1-robot includes portions of qwen-audio-agent, Copyright 2026 qwen-audio-agent contributors.
+The Qwen Audio Agent runtime snapshot and its attribution notices are in
+deploy/audio-agent-edge/bundle/NOTICE and THIRD_PARTY_NOTICES.md.
+The edge release includes these notices alongside the bundled source.

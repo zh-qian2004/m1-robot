@@ -29,10 +29,25 @@ for (const marker of ['publishApproachEvent:', 'GatewayClientProtocolEvent.CLIEN
   'robotTools.closeApproachObservation()', 'robotTools.observeGatewayEvent(event, metadata)',
   'speakers.observeGatewayEvent(event)', 'approachIntent.observe(event, metadata)',
   'approachIntent.close()', 'robotTools.resetActionContext()',
+  "void output.preconnect('wake')", "output.releasePreconnect('sleep')",
+  'expressions.observeComponentStatus(status)',
   'python: config.wakeWordPython', 'enabled: config.wakeWordEnabled']) {
   if (!m1Main.includes(marker)) throw new Error(`M1 approach lifecycle is not wired in the release: ${marker}`)
 }
 const approachIntent = await readReleaseFile('examples/m1-robot/approach-intent.mjs')
+const audioBridge = await readReleaseFile('examples/m1-robot/audio-service-bridge.mjs')
+const expressionBridge = await readReleaseFile('examples/m1-robot/expression-bridge.mjs')
+if (!expressionBridge.includes('observeComponentStatus(status = {})')
+  || !expressionBridge.includes('minimumMs: 1_000')) {
+  throw new Error('M1 loading expression is not present in the release')
+}
+if (!audioBridge.includes("preconnect(reason = 'wake')")
+  || !audioBridge.includes("socket.send(JSON.stringify({ type: 'output_prepare', reason }))")
+  || !audioBridge.includes('releasePreconnect(reason = \'sleep\')')
+  || !audioBridge.includes("void this.preconnect('next_response')")
+  || !audioBridge.includes('onPcm = null')) {
+  throw new Error('M1 output preconnect and KWS audio feed are not present in the release')
+}
 if (!approachIntent.includes('approachCallerForTurn')
   || !approachIntent.includes('isExplicitApproachIntent')) {
   throw new Error('Deterministic caller-approach intent fallback is not present in the release')
@@ -91,10 +106,7 @@ if (!config.wakeWordEnabled || !config.wakeWordPython) {
   throw new Error('Edge release must enable the configured native wake runtime')
 }
 if (config.wakeWordAsrModelRoot) {
-  const providerConfig = await readReleaseFile('examples/m1-robot/wake-asr-onnxruntime.conf')
-  if (!providerConfig.split(/\r?\n/).some(line => line.trim() && !line.trim().startsWith('#'))) {
-    throw new Error('Configured native wake ASR provider file is empty')
-  }
+  throw new Error('Edge release must not enable the SenseVoice wake ASR fallback')
 }
 const packageJson = JSON.parse(await readReleaseFile('package.json'))
 const packageLock = JSON.parse(await readReleaseFile('package-lock.json'))
@@ -114,4 +126,4 @@ if (!(wake.runtime instanceof NativeWakeWordRuntime)) {
 console.log(JSON.stringify({ release: manifest.release, commit: manifest.sourceCommit,
   dirty: manifest.sourceDirty, files: manifest.files.length, tree,
   wake: { enabled: wake.enabled, runtime: wake.runtime.constructor.name,
-    asrConfigured: Boolean(config.wakeWordAsrModelRoot), workerStarted: false } }))
+    asrConfigured: false, workerStarted: false } }))

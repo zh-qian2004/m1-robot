@@ -10,6 +10,8 @@ import time
 import uuid
 from collections import OrderedDict, deque
 
+from approach_perception import call_event_id
+
 
 TERMINAL = frozenset({"blocked", "arrived", "cancelled", "failed", "stop_unconfirmed"})
 
@@ -37,6 +39,8 @@ ApproachControlError = ApproachError
 class ApproachController:
     def __init__(self, perception, session, ros, motion, config=None, *, clock=time.monotonic, auto_run=True):
         self.perception, self.session, self.ros, self.motion = perception, session, ros, motion
+        self._motion_ros_online = getattr(ros, "motion_ros_online", None) or (
+            lambda: ros.status().get("ros_online") is True)
         self.config, self.clock, self.auto_run = config or {}, clock, auto_run
         self.lock, self.action_lock, self.tick_lock = threading.RLock(), threading.RLock(), threading.Lock()
         self.operations, self.requests = OrderedDict(), {}
@@ -58,6 +62,9 @@ class ApproachController:
     def _development_motion(self):
         value = self.config.get("development_motion") or {}
         return value if value.get("enabled") is True else None
+
+    def _uses_vendor_target(self):
+        return (self._development_motion() or {}).get("perception_mode") == "vendor_polar"
 
     def _track_perception(self, lock_context):
         lock_context = copy.deepcopy(lock_context)
@@ -92,15 +99,23 @@ class ApproachController:
                 "mismatch_reasons": reasons, "evidence_scope": "configuration_only"}
 
     def start(self, utterance, stop_distance_m=None, client_request_id=None, reason=None, actor="unknown",
-              *, vendor_head_search=None):
+              *, vendor_head_search=None, fixed_goal=False):
         if not isinstance(utterance, dict) or not utterance:
             raise ApproachError("utterance_required", "A captured utterance or explicit target context is required", 422)
         if stop_distance_m is None:
             stop_distance_m = self.config.get("stop_distance_m", 1.2)
         if not finite(stop_distance_m) or not .3 <= stop_distance_m <= 2:
             raise ApproachError("invalid_stop_distance", "Stop distance must be within 0.3 to 2.0 metres", 422)
+        if fixed_goal and not self._uses_vendor_target():
+            raise ApproachError("fixed_goal_requires_vendor_target", "Fixed goal requires the factory caller target", 422)
+        if self._uses_vendor_target():
+            vendor_distance = (self.config.get("arrival_contract") or {}).get("vendor_stop_hold_distance_m")
+            if not fixed_goal and stop_distance_m != vendor_distance:
+                raise ApproachError("vendor_stop_distance_fixed", "FullPlan uses its configured stop distance", 422)
+            if call_event_id(utterance) is None:
+                raise ApproachError("captured_utterance_required", "A captured call identity is required", 422)
         request_id = str(client_request_id or uuid.uuid4())
-        fingerprint = hashlib.sha256(json.dumps({"utterance": utterance, "distance": stop_distance_m},
+        fingerprint = hashlib.sha256(json.dumps({"utterance": utterance, "distance": stop_distance_m, "fixed_goal": fixed_goal},
             sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
         with self.lock:
             if request_id in self.requests:
@@ -117,6 +132,7 @@ class ApproachController:
             retry_seconds = max(0., min(15., float(self.config.get("acquisition_retry_seconds", 8.))))
             op = {"operation_id": identifier, "client_request_id": request_id, "state": "acquiring",
                   "accepted": False, "started": False, "completion_confirmed": False,
+                  "person_observed": False, "native_start_accepted": False,
                   "physical_stop_confirmed": False, "reason": None, "actor": str(actor),
                   "request_reason": str(reason or "approach requested"), "stop_distance_m": float(stop_distance_m),
                   "range_tolerance_m": float(self.config.get("range_tolerance_m", .2)),
@@ -141,7 +157,7 @@ class ApproachController:
                   "_last_vehicle_sequence": None,
                   "acquire_retries": 0, "last_acquire_retry_reason": None,
                   "preparation_stop_state": "not_requested",
-                  "_odom": None, "_desired_terminal": None}
+                  "_odom": None, "_desired_terminal": None, "goal_mode": "fixed" if fixed_goal else "follow"}
             self.operations[identifier] = op
             self.current_id = identifier
             self.requests[request_id] = (identifier, fingerprint)
@@ -156,6 +172,7 @@ class ApproachController:
             failure = self._safety(sensors)
             if failure:
                 with self.lock:
+                    self._record_failed_sensors(op, sensors)
                     op["blocking_reasons"] = failure
                     self._finish(op, "blocked", failure[0])
                 return self.snapshot(identifier)
@@ -180,8 +197,15 @@ class ApproachController:
                     op["perception_status"] = copy.deepcopy(perception_status)
                     self._finish(op, "blocked", missing[0])
                 return self.snapshot(identifier)
-            odom = self._odom(sensors)
-            speed = self._travel_speed_bound()
+            if fixed_goal:
+                navigation = self.ros.status()
+                if navigation.get("ready") is not True:
+                    with self.lock:
+                        op["blocking_reasons"] = navigation.get("blocking_reasons", [])
+                        self._finish(op, "blocked", "fixed_goal_navigation_unavailable")
+                    return self.snapshot(identifier)
+            odom = self._operation_odometry(op, sensors)
+            speed = None if fixed_goal else self._travel_speed_bound()
             if odom is None and speed is None:
                 with self.lock:
                     self._finish(op, "blocked", "travel_limit_evidence_unavailable")
@@ -198,7 +222,9 @@ class ApproachController:
                 op["motion_profile_evidence"] = copy.deepcopy(self.config.get("motion_profile_evidence"))
                 op["execution_scope"] = (development or {}).get("scope", "verified")
                 op["perception_mode"] = (development or {}).get("perception_mode", "strict")
-                op["backend"] = (development or {}).get("backend", "vendor_fullplan")
+                op["backend"] = "vendor_fixed_navigation" if fixed_goal else (development or {}).get("backend", "vendor_fullplan")
+                if self._uses_vendor_target():
+                    op["call_event_id"] = call_event_id(utterance)
                 op["accepted"] = True
         except Exception as error:
             with self.lock:
@@ -214,6 +240,7 @@ class ApproachController:
             identifier = operation_id or self.current_id
             if identifier is None:
                 return {"state": "idle", "active": False, "started": False, "completion_confirmed": False,
+                        "perception_mode": (self._development_motion() or {}).get("perception_mode", "strict"),
                         "arrival_contract": self.arrival_contract(),
                         "travel_limit_fallback_verified": self._verified_speed() is not None,
                         "travel_limit_fallback_available": self._travel_speed_bound() is not None,
@@ -229,6 +256,14 @@ class ApproachController:
             result["travel_limit_fallback_available"] = self._travel_speed_bound() is not None
             result.setdefault("motion_profile_evidence", copy.deepcopy(self.config.get("motion_profile_evidence")))
             return result
+
+    def head_follow_context(self):
+        with self.lock:
+            op = self.operations.get(self.current_id)
+            if (self.closed or op is None or not op["accepted"] or not self._uses_vendor_target()
+                    or op["state"] not in ("acquiring", "warming", "starting", "approaching")):
+                return None
+            return op["operation_id"], op["created_mono"], op["state"]
 
     def _event(self, op, name, **fields):
         op["updated_mono"] = self.clock()
@@ -262,7 +297,7 @@ class ApproachController:
 
     def _safety(self, sensors):
         reasons = []
-        if self.ros.status().get("ros_online") is not True:
+        if not self._motion_ros_online():
             reasons.append("ros_unavailable")
         business, scan, vehicle = (sensors.get(key, {}) for key in ("business", "scan", "vehicle"))
         if not fresh(business.get("received_age_ms"), self.config.get("business_max_age_ms", 3000)):
@@ -273,8 +308,8 @@ class ApproachController:
             reasons.append("not_on_vehicle")
         if business.get("is_lift") not in (None, 0, False):
             reasons.append("robot_lifted")
-        scan_max_age = self.config.get("scan_max_age_ms", self.config.get("sensor_max_age_ms", 700))
-        if (scan.get("timestamp_valid") is not True or not fresh(scan.get("age_ms"), scan_max_age)
+        if not self._uses_vendor_target() and (scan.get("timestamp_valid") is not True
+                or not fresh(scan.get("age_ms"), self.config.get("sensor_max_age_ms", 700))
                 or scan.get("valid_count", 0) <= 0):
             reasons.append("scan_unavailable")
         if (not fresh(vehicle.get("received_age_ms"), self.config.get("sensor_max_age_ms", 700))
@@ -285,14 +320,66 @@ class ApproachController:
             reasons.append("vehicle_fault_unverified")
         return reasons
 
-    def _odom(self, sensors):
+    def _odom(self, sensors, *, since_mono=None):
         item = sensors.get("odometry") or sensors.get("odom") or {}
         position = item.get("position")
-        if (item.get("timestamp_valid") is not True or not fresh(item.get("age_ms"), self.config.get("sensor_max_age_ms", 700))
+        received = item.get("received_mono")
+        vendor_odom = self._uses_vendor_target() and item.get("topic") == "/audio_track/odom_combined"
+        if vendor_odom and (since_mono is None or not finite(received) or received < since_mono):
+            return None
+        # The embedded FullPlan odometer publishes a zero header stamp. Use
+        # monotonic receipt time for this live stream without inventing a stamp.
+        unstamped_vendor_odom = vendor_odom and item.get("header_stamp_seconds") == 0
+        age = item.get("received_age_ms" if unstamped_vendor_odom else "age_ms")
+        if ((item.get("timestamp_valid") is not True and not unstamped_vendor_odom)
+                or not fresh(age, self.config.get("sensor_max_age_ms", 700))
                 or not item.get("frame_id") or not isinstance(item.get("sequence"), int)
                 or not isinstance(position, (list, tuple)) or len(position) < 2 or not all(finite(x) for x in position[:2])):
             return None
-        return {"position": tuple(position[:2]), "frame_id": item["frame_id"], "sequence": item["sequence"]}
+        return {"position": tuple(position[:2]), "frame_id": item["frame_id"], "sequence": item["sequence"],
+                "vendor_received_mono": received if vendor_odom else None}
+
+    def _travel_upper_bound(self, op, now):
+        speed = op.get("_speed_bound")
+        covered = op.get("_vendor_odom_travel_bound_m")
+        if covered is not None:
+            return covered + max(0., now - op["_vendor_odom_sample_mono"]) * (speed or 0.)
+        return max(0., now - op["started_mono"]) * speed if speed is not None else op["distance_travelled_m"]
+
+    def _operation_odometry(self, op, sensors):
+        if op["goal_mode"] == "fixed":
+            pose = sensors.get("pose") or {}
+            return self._odom({"odometry": pose}) if pose.get("frame_id") == "map" else None
+        return self._odom(sensors, since_mono=op.get("started_mono"))
+
+    def _freeze_navigation_goal(self, op, sensors):
+        pose, target = sensors.get("pose") or {}, op["target"]
+        vehicle = sensors.get("vehicle") or {}
+        if vehicle.get("left_speed_raw") != 0 or vehicle.get("right_speed_raw") != 0:
+            raise ValueError("fixed_goal_base_moving")
+        odom = self._operation_odometry(op, sensors)
+        track_id, track_mono = self.session.follow_identity()
+        received = target.get("received_mono")
+        if (odom is None or not finite(received) or track_id is None or not finite(track_mono)
+                or track_mono < op["created_mono"] or abs(track_mono - received) > .3
+                or not finite(pose.get("received_mono")) or abs(pose["received_mono"] - received) > .3):
+            raise ValueError("fixed_goal_sample_unavailable")
+        bearing = self.perception.fixed_goal_bearing(target, self.ros.head_sample(at_or_before=received))
+        if not -90 < bearing < 90:
+            raise ValueError("fixed_goal_outside_front_hemisphere")
+        qx, qy, qz, qw = pose["quaternion"]
+        yaw = math.atan2(2 * (qw*qz + qx*qy), 1 - 2 * (qy*qy + qz*qz)) + math.radians(bearing)
+        direction = math.cos(yaw), math.sin(yaw)
+        x, y = odom["position"]
+        distance = target["distance_m"]
+        travel = max(0., distance - op["stop_distance_m"])
+        goal = {"frame_id": "map", "x": x + travel*direction[0], "y": y + travel*direction[1], "yaw": yaw}
+        op["fixed_person"] = {"track_id": track_id, "x": x + distance*direction[0], "y": y + distance*direction[1],
+                              "frame_id": "map"}
+        op["fixed_goal"] = goal
+        op["_odom"] = odom
+        self._event(op, "fixed_goal_locked", track_id=track_id)
+        return travel > 0
 
     def _external_full_business(self, sensors):
         # Before our start request, a fresh active business state belongs to an existing Full session.
@@ -303,14 +390,22 @@ class ApproachController:
 
     def _target(self, op, observation, acquire=False):
         development = self._development_motion() or {}
+        current_view = (op.get("utterance") or {}).get("selection_mode") == "current_view"
         if not isinstance(observation, dict) or observation.get("available") is not True:
-            if (not acquire and op.get("_fullplan_probe")
+            if (not current_view and not acquire and op.get("_fullplan_probe")
                     and finite(op.get("_native_target_deadline"))
                     and self.clock() < op["_native_target_deadline"]):
                 return None
             return (observation or {}).get("reason", "target_unavailable") if isinstance(observation, dict) else "target_unavailable"
+        if self._uses_vendor_target():
+            op["person_observed"] = True
+            op["target"] = copy.deepcopy(observation["target"])
+            return None
         if observation.get("target_lock_verified") is not True:
             return "speaker_target_lock_unverified"
+        op["person_observed"] = True
+        if current_view and observation.get("native_target_lock_verified") is True:
+            op["native_target_lock_confirmed"] = True
         if observation.get("native_target_lock_verified") is not True:
             probe_requested = (observation.get("fullplan_probe_start") is True
                                and isinstance(self._development_motion(), dict)
@@ -321,11 +416,13 @@ class ApproachController:
                 probe = True
                 op["_fullplan_probe"] = True
                 op["fullplan_probe_start"] = True
-            elif (not acquire and op.get("_fullplan_probe")
-                  and ((finite(op.get("_native_target_deadline"))
-                        and self.clock() < op["_native_target_deadline"])
-                       or development.get("allow_visual_lidar_runtime_lock") is True)):
-                probe = True
+            elif not acquire:
+                deadline = op.get("_native_target_deadline")
+                in_startup = op.get("_fullplan_probe") and finite(deadline) and self.clock() < deadline
+                previously_matched = (op.get("native_target_lock_confirmed") if current_view
+                                      else op.get("_fullplan_probe"))
+                probe = in_startup or (previously_matched
+                                       and development.get("allow_visual_lidar_runtime_lock") is True)
             if probe:
                 pass
             else:
@@ -442,6 +539,8 @@ class ApproachController:
         if preflight:
             if self._retry_acquisition(op, preflight):
                 return
+            with self.lock:
+                self._record_failed_sensors(op, initial_sensors)
             self._block(op, preflight[0])
             return
         if self._external_full_business(initial_sensors):
@@ -457,10 +556,16 @@ class ApproachController:
         if not self._prepare(op):
             return
         development = self._development_motion()
-        observation = (self.perception.prelock_call(
-                           copy.deepcopy(op["utterance"]),
-                           vendor_head_search=copy.deepcopy(op["_vendor_head_search"]))
-                       if development else self.perception.acquire(copy.deepcopy(op["utterance"])))
+        vendor_target = self._uses_vendor_target()
+        fixed_goal = op["goal_mode"] == "fixed"
+        needs_motion = True
+        if vendor_target:
+            observation = self.perception.vendor_target(since_mono=op["created_mono"])
+        elif development:
+            observation = self.perception.prelock_call(
+                copy.deepcopy(op["utterance"]), vendor_head_search=copy.deepcopy(op["_vendor_head_search"]))
+        else:
+            observation = self.perception.acquire(copy.deepcopy(op["utterance"]))
         sensors = self._sensor_snapshot()
         preflight = self._safety(sensors)
         native_before = self.session.snapshot()
@@ -468,6 +573,8 @@ class ApproachController:
             if op["state"] != "acquiring":
                 return
             diagnostic = observation if isinstance(observation, dict) else {}
+            if diagnostic.get("person_observed") is True:
+                op["person_observed"] = True
             op["call_event_id"] = diagnostic.get("call_event_id", op.get("call_event_id"))
             op["prelock_diagnostics"] = {key: copy.deepcopy(diagnostic[key]) for key in (
                 "status", "reason", "blocking_reasons", "direction", "native_target_evidence")
@@ -480,12 +587,24 @@ class ApproachController:
                 failure = "native_session_busy"
             else:
                 failure = self._target(op, observation, acquire=True)
-            if not failure and op["target"]["distance_m"] < self.config.get("minimum_clearance_m", .65):
+            if not failure and fixed_goal:
+                try:
+                    needs_motion = self._freeze_navigation_goal(op, sensors)
+                except ValueError as error:
+                    failure = str(error)
+            if (not failure and not vendor_target
+                    and op["target"]["distance_m"] < self.config.get("minimum_clearance_m", .65)):
                 failure = "target_too_close"
         if failure:
             if self._retry_acquisition(op, [failure]):
                 return
+            if preflight:
+                with self.lock:
+                    self._record_failed_sensors(op, sensors)
             self._block(op, failure)
+            return
+        if not needs_motion:
+            self._request_stop(op, "already_within_stop_distance", "arrived")
             return
         with self.action_lock:
             with self.lock:
@@ -494,19 +613,24 @@ class ApproachController:
                 op["state"], op["_session_attempted"] = "starting", True
                 op["_start_inflight"] = True
                 op["started_mono"] = self.clock()
+                op["_start_vehicle_sequence"] = (sensors.get("vehicle") or {}).get("sequence")
             error = None
             try:
-                result = self.session.start_interaction(timeout=2)
+                if fixed_goal:
+                    goal = self.ros.navigate(op["fixed_goal"], timeout=2, owner_id=op["operation_id"])
+                    result = {"session_id": goal["id"], "start_accepted": goal["accepted"]}
+                else:
+                    result = self.session.start_interaction(timeout=2)
             except Exception as failure:
                 result, error = {}, failure
             try:
-                status = self.session.snapshot()
+                status = {} if fixed_goal else self.session.snapshot()
             except Exception as failure:
                 status, error = {}, error or failure
             with self.lock:
                 op["session_id"] = (result or {}).get("session_id") or status.get("session_id")
                 accepted = (result or {}).get("start_accepted", status.get("start_accepted")) is True
-                op["started"] = accepted
+                op["native_start_accepted"] = accepted
                 op["_start_inflight"] = False
                 cancelled = op["_cancel_requested"] or op["state"] == "stopping"
                 if error:
@@ -532,12 +656,17 @@ class ApproachController:
         retryable = {"scan_unavailable", "lidar_stale", "vision_stale", "head_pose_stale",
                      "sensor_time_mismatch", "range_history_unavailable",
                      "fresh_post_aim_observation_unavailable", "head_pose_window_uncovered",
-                     "fullplan_probe_observation_stale",
+                     "fullplan_probe_observation_stale", "fixed_goal_sample_unavailable", "head_yaw_frame_unavailable",
                      # The vendor producer is enabled immediately before
                      # prelock and may need several detector frames before a
                      # finite polar target appears. Keep it owned and the base
                      # stationary within the existing bounded deadline.
                      "native_target_unavailable"}
+        if op["utterance"].get("selection_mode") == "current_view":
+            retryable.update({"current_view_person_unavailable", "head_yaw_frame_unavailable",
+                              "insufficient_lidar_support", "native_target_time_mismatch"})
+        if self._uses_vendor_target():
+            retryable.add("native_target_time_mismatch")
         reasons = [str(reason) for reason in reasons if reason]
         if not reasons or any(reason not in retryable for reason in reasons):
             return False
@@ -558,7 +687,8 @@ class ApproachController:
                 return True
         status_method = getattr(self.perception, "status", None)
         profile = status_method() if callable(status_method) else {}
-        if profile.get("profile_error") or (profile.get("missing_calibration") and not self._development_motion()):
+        if not self._uses_vendor_target() and (profile.get("profile_error")
+                or (profile.get("missing_calibration") and not self._development_motion())):
             return True  # acquire supplies the precise calibration failure without warming unused perception.
         with self.lock:
             if op["state"] != "acquiring":
@@ -623,31 +753,44 @@ class ApproachController:
             if op["state"] in ("acquiring", "warming"):
                 self._finish(op, "blocked", reason)
 
+    def _record_failed_sensors(self, op, sensors):
+        # Capture the exact sample that blocked the operation. A later poll
+        # cannot distinguish a dropped scan from a stale header.
+        fields = {"sequence", "timestamp_valid", "timestamp_source", "header_stamp_seconds",
+                  "received_mono", "captured_mono", "age_ms", "received_age_ms", "valid_count",
+                  "left_speed_raw", "right_speed_raw", "frame_id"}
+        op["failure_sensors"] = {name: {key: copy.deepcopy(value)
+            for key, value in (sensors.get(name) or {}).items() if key in fields}
+            for name in ("scan", "vehicle", "odometry")}
+        max_age_ms = self.config.get("sensor_max_age_ms", 700)
+        op["failure_sensor_limits"] = {"scan_max_age_ms": max_age_ms, "sensor_max_age_ms": max_age_ms}
+
     def _approaching(self, op):
         sensors = self._sensor_snapshot()
         with self.lock:
             op["_last_vehicle_sequence"] = (sensors.get("vehicle") or {}).get("sequence", op["_last_vehicle_sequence"])
         failure = self._safety(sensors)
         if failure:
-            # Keep the triggering inputs: a terminal reason alone cannot
-            # distinguish a lost stream, delayed receipt, or a bad header clock.
             with self.lock:
-                op["failure_sensors"] = {name: {key: copy.deepcopy(value)
-                    for key, value in (sensors.get(name) or {}).items()
-                    if key in {"sequence", "timestamp_valid", "timestamp_source", "header_stamp_seconds",
-                               "received_mono", "captured_mono", "age_ms", "received_age_ms",
-                               "valid_count", "left_speed_raw", "right_speed_raw", "frame_id"}}
-                    for name in ("scan", "vehicle", "odometry")}
-                op["failure_sensor_limits"] = {
-                    "scan_max_age_ms": self.config.get("scan_max_age_ms", self.config.get("sensor_max_age_ms", 700)),
-                    "sensor_max_age_ms": self.config.get("sensor_max_age_ms", 700)}
+                self._record_failed_sensors(op, sensors)
             self._request_stop(op, failure[0], "failed")
             return
-        elapsed = self.clock() - op["started_mono"]
+        vehicle = sensors["vehicle"]
+        received = vehicle.get("received_mono")
+        with self.lock:
+            if (not op["started"] and vehicle["sequence"] > op["_start_vehicle_sequence"]
+                    and finite(received) and received >= op["started_mono"]
+                    and any(vehicle[key] != 0 for key in ("left_speed_raw", "right_speed_raw"))):
+                op["started"] = True
+                self._event(op, "wheel_motion_observed", vehicle_sequence=vehicle["sequence"])
+        now = self.clock()
+        elapsed = now - op["started_mono"]
         if elapsed > self.config.get("max_duration_seconds", 20):
-            self._request_stop(op, "approach_timeout", "failed")
+            reason = ("approach_timeout" if op["started"] else
+                      "fixed_goal_no_wheel_motion" if op["goal_mode"] == "fixed" else "fullplan_no_wheel_motion")
+            self._request_stop(op, reason, "failed")
             return
-        odom = self._odom(sensors)
+        odom = self._operation_odometry(op, sensors)
         allow_time_bound = (self._development_motion() or {}).get(
             "allow_time_bound_without_odom") is True and op.get("_speed_bound") is not None
         if (odom is None and (op["_odom"] is not None
@@ -658,11 +801,19 @@ class ApproachController:
             with self.lock:
                 if not op.get("_odom_fallback_reported"):
                     op["_odom_fallback_reported"] = True
-                    op["distance_travelled_scope"] = "vendor configured speed multiplied by elapsed FullPlan time"
+                    if "_vendor_odom_travel_bound_m" not in op:
+                        op["distance_travelled_scope"] = "vendor configured speed multiplied by elapsed FullPlan time"
                     self._event(op, "odometry_time_bound_fallback")
         with self.lock:
             if odom is not None:
                 previous = op["_odom"]
+                vendor_received = odom["vendor_received_mono"]
+                speed = op.get("_speed_bound") or 0.
+                if vendor_received is not None and "_vendor_odom_travel_bound_m" not in op:
+                    previous = None
+                    op["_vendor_odom_travel_bound_m"] = (vendor_received - op["started_mono"]) * speed
+                    op["travel_limit_method"] = "vendor_odometry_with_time_bound_for_gaps"
+                    op["distance_travelled_scope"] = "factory odometry samples observed while approaching"
                 if previous and odom["frame_id"] != previous["frame_id"]:
                     self._request_stop(op, "odometry_frame_changed", "failed")
                     return
@@ -672,23 +823,22 @@ class ApproachController:
                         self._request_stop(op, "odometry_discontinuity", "failed")
                         return
                     op["distance_travelled_m"] += distance
+                    if vendor_received is not None:
+                        receipt_gap = vendor_received - op["_vendor_odom_sample_mono"]
+                        if receipt_gap * 1000 > self.config.get("sensor_max_age_ms", 700):
+                            distance = max(distance, receipt_gap * speed)
+                        op["_vendor_odom_travel_bound_m"] += distance
+                if vendor_received is not None:
+                    op["_vendor_odom_sample_mono"] = vendor_received
                 op["_odom"] = odom
-            speed = op.get("_speed_bound")
-            op["travel_upper_bound_m"] = elapsed * speed if speed is not None else op["distance_travelled_m"]
+            op["travel_upper_bound_m"] = self._travel_upper_bound(op, now)
         if max(op["distance_travelled_m"], op["travel_upper_bound_m"]) >= self.config.get("max_distance_m", 2):
             self._request_stop(op, "approach_distance_limit", "failed")
             return
-        observation = self._track_perception(op["_lock_context"])
-        with self.lock:
-            if op["state"] != "approaching":
-                return
-            target_failure = self._target(op, observation)
-        if target_failure:
-            self._request_stop(op, target_failure, "failed")
+        if op["goal_mode"] == "fixed":
+            self._watch_fixed_goal(op)
             return
-        if op["target"]["distance_m"] < self.config.get("minimum_clearance_m", .65):
-            self._request_stop(op, "target_too_close", "failed", emergency=True)
-            return
+        vendor_target = self._uses_vendor_target()
         native = self.session.snapshot()
         if native.get("session_id") != op["session_id"]:
             self._request_stop(op, "native_session_changed", "failed")
@@ -700,10 +850,50 @@ class ApproachController:
             op["native_feedback"] = feedback
         if feedback == 12 or native.get("execution_state") == "target_not_found":
             self._request_stop(op, "native_target_not_found", "failed")
-        elif feedback == 11 or self._in_range(op):
+            return
+        if vendor_target and feedback == 11:
             self._request_stop(op, "arrival_candidate", "arrived")
-        elif native.get("last_error") or native.get("execution_state") == "error":
+            return
+        if native.get("last_error") or native.get("execution_state") == "error":
             self._request_stop(op, "native_session_error", "failed")
+            return
+        observation = (self.perception.vendor_target(since_mono=op["created_mono"])
+                       if vendor_target else self._track_perception(op["_lock_context"]))
+        with self.lock:
+            if op["state"] != "approaching":
+                return
+            target_failure = self._target(op, observation)
+            # FullPlan restarts the visual producer during startup. Its initial
+            # gap can outlast the running target timeout while the wheels are still.
+            if (vendor_target and target_failure in ("native_target_time_mismatch", "native_target_unavailable")
+                    and elapsed < 2.0 and not op["started"]
+                    and vehicle["left_speed_raw"] == vehicle["right_speed_raw"] == 0):
+                return
+            if target_failure and isinstance(observation, dict) and observation.get("native_target_evidence"):
+                op["native_target_evidence"] = copy.deepcopy(observation["native_target_evidence"])
+        if target_failure:
+            self._request_stop(op, target_failure, "failed")
+            return
+        if not vendor_target:
+            if op["target"]["distance_m"] < self.config.get("minimum_clearance_m", .65):
+                self._request_stop(op, "target_too_close", "failed", emergency=True)
+            elif feedback == 11 or self._in_range(op):
+                self._request_stop(op, "arrival_candidate", "arrived")
+
+    def _watch_fixed_goal(self, op):
+        goal = self.ros.navigation_snapshot(op["operation_id"])
+        if goal is None or goal["id"] != op["session_id"] or goal["state"] in ("aborted", "canceled", "failed", "rejected"):
+            self._request_stop(op, "fixed_goal_navigation_failed", "failed")
+            return
+        if goal["state"] == "succeeded":
+            self._request_stop(op, "arrival_candidate", "arrived")
+            return
+        identifier, received = self.session.follow_identity()
+        age = (self.clock() - received) * 1000 if finite(received) else None
+        if identifier is None or not fresh(age, self.config.get("target_max_age_ms", 700)):
+            self._request_stop(op, "fixed_goal_target_lost", "failed")
+        elif identifier != op["fixed_person"]["track_id"]:
+            self._request_stop(op, "fixed_goal_target_changed", "failed")
 
     def _request_stop(self, op, reason, desired, emergency=False, force=False):
         with self.lock:
@@ -726,7 +916,9 @@ class ApproachController:
         jobs = [("motion", lambda: self.motion.stop(reason=f"approach {op['operation_id']}: {reason}",
                  actor="approach-controller", client_request_id=f"approach-stop-{op['operation_id']}-{generation}"))]
         if op["_session_attempted"]:
-            jobs.append(("native", lambda: self.session.stop_interaction(timeout=2)))
+            stop_native = (lambda: self.ros.cancel(owner_id=op["operation_id"])) if op["goal_mode"] == "fixed" else (
+                lambda: self.session.stop_interaction(timeout=2))
+            jobs.append(("native", stop_native))
         dispatched = []
         for kind, callback in jobs:
             event = threading.Event()
@@ -779,10 +971,14 @@ class ApproachController:
                 op["errors"].append(str(error))
 
     def _settle(self, op):
-        if op["_desired_terminal"] == "arrived":
+        vendor_target = self._uses_vendor_target()
+        fixed_goal = op["goal_mode"] == "fixed"
+        if op["_desired_terminal"] == "arrived" and not vendor_target:
+            sensors = None
             try:
-                preflight = self._safety(self._sensor_snapshot())
-                observation = self._track_perception(op["_lock_context"])
+                sensors = self._sensor_snapshot()
+                preflight = self._safety(sensors)
+                observation = None if preflight else self._track_perception(op["_lock_context"])
             except Exception as error:
                 preflight, observation = ["provider_error"], None
                 with self.lock:
@@ -790,17 +986,23 @@ class ApproachController:
             with self.lock:
                 failure = preflight[0] if preflight else self._target(op, observation)
                 if failure and op["_desired_terminal"] == "arrived":
+                    if preflight and sensors is not None and preflight[0] != "provider_error":
+                        self._record_failed_sensors(op, sensors)
                     op["_desired_terminal"], op["reason"] = "failed", failure
-        try:
-            native = self.session.snapshot()
-        except Exception as error:
-            native = {}
-            with self.lock:
-                op["errors"].append(str(error))
-        same_session = native.get("session_id") == op.get("session_id")
-        session_stopped = not op["_session_attempted"] or (same_session and native.get("stop_confirmed") is True
-                           and native.get("active") is not True and native.get("pending_start") is not True
-                           and native.get("acceptance_outstanding") is not True and native.get("cleanup_pending") is not True)
+        if fixed_goal:
+            goal = self.ros.navigation_snapshot(op["operation_id"])
+            session_stopped = goal is None or goal["state"] in ("succeeded", "aborted", "canceled", "rejected", "failed")
+        else:
+            try:
+                native = self.session.snapshot()
+            except Exception as error:
+                native = {}
+                with self.lock:
+                    op["errors"].append(str(error))
+            same_session = native.get("session_id") == op.get("session_id")
+            session_stopped = not op["_session_attempted"] or (same_session and native.get("stop_confirmed") is True
+                               and native.get("active") is not True and native.get("pending_start") is not True
+                               and native.get("acceptance_outstanding") is not True and native.get("cleanup_pending") is not True)
         try:
             physical = self.ros.fresh_stopped(op["stop_baseline_sequence"], since_mono=op["stop_requested_mono"])
         except Exception as error:
@@ -816,16 +1018,19 @@ class ApproachController:
                 thread = threading.Thread(target=self._release_preparation, args=(op,), daemon=True,
                                           name="m1-approach-preparation-release")
                 thread.start()
+        physically_stopped = physical.get("confirmed") is True and physical.get("stopped") is True
+        fixed_arrived = fixed_goal and op["_desired_terminal"] == "arrived" and op["_session_attempted"]
+        final_pose = (self._operation_odometry(op, self._sensor_snapshot())
+                      if fixed_arrived and session_stopped and physically_stopped else None)
         with self.lock:
             op["stop_observation"], op["native_stop_confirmed"] = copy.deepcopy(physical), session_stopped
-            physically_stopped = physical.get("confirmed") is True and physical.get("stopped") is True
             op["physical_stop_confirmed"] = physically_stopped
             if session_stopped and physically_stopped:
                 op.setdefault("_motion_stopped_mono", self.clock())
             speed = op.get("_speed_bound")
             if speed is not None and "started_mono" in op:
                 end = op.get("_motion_stopped_mono", self.clock())
-                op["travel_upper_bound_m"] = max(op["travel_upper_bound_m"], max(0, end-op["started_mono"])*speed)
+                op["travel_upper_bound_m"] = max(op["travel_upper_bound_m"], self._travel_upper_bound(op, end))
             budget_unconfirmed = (not (session_stopped and physically_stopped)
                                   and op["travel_upper_bound_m"] >= self.config.get("max_distance_m", 2))
             stop_io_finished = (op.get("native_stop_state") in ("acknowledged", "not_started", "failed")
@@ -834,7 +1039,15 @@ class ApproachController:
                                 and not op["_start_inflight"] and not op["_preparation_inflight"])
             if session_stopped and physically_stopped and stop_io_finished:
                 desired = op["_desired_terminal"]
-                if desired != "arrived" or self._range_stable(op):
+                if fixed_goal and desired == "arrived" and op["_session_attempted"]:
+                    if final_pose is not None:
+                        goal, person = op["fixed_goal"], op["fixed_person"]
+                        op["fixed_goal_error_m"] = math.dist(final_pose["position"], (goal["x"], goal["y"]))
+                        op["fixed_goal_stop_distance_m"] = math.dist(final_pose["position"], (person["x"], person["y"]))
+                        if op["fixed_goal_error_m"] <= op["range_tolerance_m"]:
+                            self._finish(op, "arrived", None)
+                            return
+                elif desired != "arrived" or vendor_target or self._range_stable(op):
                     self._finish(op, desired, None if desired == "arrived" else op["reason"])
                     return
             timed_out = self.clock() - op["stop_requested_mono"] > self.config.get("stop_timeout_seconds", 4)

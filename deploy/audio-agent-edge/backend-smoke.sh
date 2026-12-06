@@ -10,7 +10,7 @@ set -a
 if [[ ${EDGE_BACKEND_KEY_SOURCE:-backend} == realtime ]]; then
   # shellcheck disable=SC1091
   source <(tr -d '\r' < "$base/config/edge-credentials.env")
-  export OPENAI_API_KEY="$QWEN_AUDIO_REALTIME_API_KEY"
+  export OPENAI_API_KEY="${QWEN_AUDIO_AGENT_BACKEND_API_KEY:-$QWEN_AUDIO_REALTIME_API_KEY}"
 else
   # shellcheck disable=SC1091
   source <(tr -d '\r' < "$base/config/backend-credentials.env")

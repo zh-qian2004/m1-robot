@@ -5,11 +5,14 @@ import asyncio
 import audioop
 import logging
 import struct
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import Any, Dict, Optional
 
+from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
 from playback_arbiter import PRIORITY_REALTIME, PlaybackArbiter, PlaybackLease
@@ -74,6 +77,30 @@ class Pcm24kMonoTo48kStereo:
         return result
 
 
+class _PlaybackBuffer:
+    """Byte-bounded handoff from the WebSocket receiver to the PCM worker."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.condition = threading.Condition()
+        self.stopped = threading.Event()
+        self.space = asyncio.Event()
+        self.waiting_for_space = False
+        self.chunks: deque[bytes] = deque()
+        self.ended = False
+
+    def finish(self) -> None:
+        with self.condition:
+            self.ended = True
+            self.condition.notify()
+
+    def cancel(self) -> None:
+        self.stopped.set()
+        with self.condition:
+            self.condition.notify_all()
+        self.space.set()
+
+
 class RealtimeOutputService:
     VERSION = "1.4.0"
 
@@ -105,6 +132,10 @@ class RealtimeOutputService:
         buffer_chunk_capacity = max(1, self.buffer_limit_bytes // max(self.chunk_bytes, 1))
         self.startup_buffer_chunks = min(requested_startup_chunks, buffer_chunk_capacity)
         self.start_timeout = max(0.1, float(output.get("start_timeout_seconds", 5.0)))
+        self.prepare_timeout = max(
+            self.start_timeout,
+            float(output.get("prepare_timeout_seconds", 60.0)),
+        )
         self.drain_seconds = max(0.0, float(output.get("playback_drain_seconds", queue.get("playback_drain_seconds", 0.4))))
         self._active: Optional[Dict[str, Any]] = None
         self._active_lock = asyncio.Lock()
@@ -140,9 +171,8 @@ class RealtimeOutputService:
         active = self._active
         if active is not None:
             active["cancel"].set()
-            async with active["buffer_condition"]:
-                active["buffer_condition"].notify_all()
-        self._publish_executor.shutdown(wait=False, cancel_futures=True)
+            active["buffer"].cancel()
+        await asyncio.to_thread(self._publish_executor.shutdown, wait=True, cancel_futures=True)
         if self.echo_reference is not None:
             self.echo_reference.close()
 
@@ -167,10 +197,7 @@ class RealtimeOutputService:
                 return {"ok": True, "accepted": False, "reason": "response_mismatch"}
             active["cancel_reason"] = cancel_reason
             active["cancel"].set()
-            condition: asyncio.Condition = active["buffer_condition"]
-
-        async with condition:
-            condition.notify_all()
+            active["buffer"].cancel()
         LOG.info(
             "实时输出收到独立取消 stream=%s response=%s reason=%s",
             active["stream_id"], active["response_id"], cancel_reason,
@@ -189,7 +216,20 @@ class RealtimeOutputService:
         active: Optional[Dict[str, Any]] = None
         try:
             start_message = await asyncio.wait_for(websocket.receive(), timeout=self.start_timeout)
+            if self._is_prepare(start_message):
+                await websocket.send_json({
+                    "type": "output_prepared",
+                    "prepare_timeout_seconds": self.prepare_timeout,
+                })
+                start_message = await asyncio.wait_for(
+                    websocket.receive(), timeout=self.prepare_timeout,
+                )
+            start_received_at_ms = round(time.time() * 1000)
             metadata = self._parse_start(start_message)
+            LOG.info(
+                "output_start_received stream=%s response=%s received_at_ms=%d",
+                metadata["stream_id"], metadata["response_id"], start_received_at_ms,
+            )
             async with self._active_lock:
                 if self._active is not None:
                     raise ServiceError(
@@ -241,87 +281,49 @@ class RealtimeOutputService:
         finally:
             if active is not None:
                 active["cancel"].set()
-            await self.arbiter.release(lease, "stream_released")
-            async with self._active_lock:
-                if self._active is active:
-                    self._active = None
+            with CancelScope(shield=True):
+                await self.arbiter.release(lease, "stream_released")
+                async with self._active_lock:
+                    if self._active is active:
+                        self._active = None
 
     async def _run_stream(self, websocket: WebSocket, active: Dict[str, Any], lease: PlaybackLease) -> None:
-        queue: asyncio.Queue = asyncio.Queue()
-        receiver = asyncio.create_task(self._receive_loop(websocket, active, queue), name=f"output-rx-{active['stream_id']}")
-        player = asyncio.create_task(self._play_loop(websocket, active, queue, lease), name=f"output-play-{active['stream_id']}")
+        buffer: _PlaybackBuffer = active["buffer"]
+        receiver = asyncio.create_task(self._receive_loop(websocket, active, buffer), name=f"output-rx-{active['stream_id']}")
+        player = asyncio.create_task(self._play_loop(websocket, active, buffer, lease), name=f"output-play-{active['stream_id']}")
         preempt = asyncio.create_task(lease.cancel_event.wait(), name=f"output-preempt-{active['stream_id']}")
-        done, _ = await asyncio.wait((receiver, player, preempt), return_when=asyncio.FIRST_COMPLETED)
-
-        if preempt in done and lease.cancel_event.is_set():
+        tasks = (receiver, player, preempt)
+        reason = None
+        disconnected = False
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if preempt not in done and receiver in done:
+                try:
+                    outcome, reason = receiver.result()
+                except WebSocketDisconnect:
+                    outcome, reason = "disconnected", "websocket_disconnected"
+                disconnected = outcome == "disconnected"
+                if outcome == "ended":
+                    done, _ = await asyncio.wait((player, preempt), return_when=asyncio.FIRST_COMPLETED)
+            if player in done and preempt not in done:
+                player.result()
+            if lease.cancel_event.is_set():
+                reason = reason or lease.cancel_reason or "preempted"
+            elif active["cancel"].is_set():
+                reason = reason or active.get("cancel_reason") or "cancelled"
+        finally:
             active["cancel"].set()
-            receiver.cancel()
-            player.cancel()
-            await asyncio.gather(receiver, return_exceptions=True)
-            await asyncio.gather(player, return_exceptions=True)
-            await self._cancel_active(active, lease.cancel_reason or "preempted", send=websocket)
-            return
+            buffer.cancel()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
-        if receiver in done:
-            try:
-                receiver_result = receiver.result()
-            except WebSocketDisconnect:
-                receiver_result = ("disconnected", "websocket_disconnected")
-            except Exception:
-                active["cancel"].set()
-                player.cancel()
-                await asyncio.gather(player, return_exceptions=True)
-                preempt.cancel()
-                await asyncio.gather(preempt, return_exceptions=True)
-                raise
-            if receiver_result[0] != "ended":
-                active["cancel"].set()
-                player.cancel()
-                await asyncio.gather(player, return_exceptions=True)
-                if receiver_result[0] == "disconnected":
-                    await self._cancel_active(active, receiver_result[1], send=None)
-                else:
-                    await self._cancel_active(active, receiver_result[1], send=websocket)
-                preempt.cancel()
-                await asyncio.gather(preempt, return_exceptions=True)
-                return
-            drain_done, _ = await asyncio.wait((player, preempt), return_when=asyncio.FIRST_COMPLETED)
-            if preempt in drain_done and lease.cancel_event.is_set():
-                active["cancel"].set()
-                player.cancel()
-                await asyncio.gather(player, return_exceptions=True)
-                await self._cancel_active(active, lease.cancel_reason or "preempted", send=websocket)
-                return
-            await player
-            if lease.cancel_event.is_set() and active["phase"] != "ended":
-                await self._cancel_active(active, lease.cancel_reason or "preempted", send=websocket)
-                return
-            preempt.cancel()
-            await asyncio.gather(preempt, return_exceptions=True)
-            return
+        if reason:
+            await self._cancel_active(active, reason, send=None if disconnected else websocket)
 
-        if player in done:
-            try:
-                await player
-            except Exception:
-                active["cancel"].set()
-                receiver.cancel()
-                await asyncio.gather(receiver, return_exceptions=True)
-                preempt.cancel()
-                await asyncio.gather(preempt, return_exceptions=True)
-                raise
-            receiver.cancel()
-            await asyncio.gather(receiver, return_exceptions=True)
-            preempt.cancel()
-            await asyncio.gather(preempt, return_exceptions=True)
-            if active["cancel"].is_set() and active["phase"] not in ("cancelled", "ended"):
-                await self._cancel_active(
-                    active,
-                    active.get("cancel_reason") or "cancelled",
-                    send=websocket,
-                )
-
-    async def _receive_loop(self, websocket: WebSocket, active: Dict[str, Any], queue: asyncio.Queue):
+    async def _receive_loop(self, websocket: WebSocket, active: Dict[str, Any], buffer: _PlaybackBuffer):
         converter = Pcm24kMonoTo48kStereo()
         pending = bytearray()
         started = time.monotonic()
@@ -363,7 +365,7 @@ class RealtimeOutputService:
                 while len(pending) >= self.chunk_bytes:
                     chunk = bytes(pending[: self.chunk_bytes])
                     del pending[: self.chunk_bytes]
-                    await self._queue_chunk(queue, active, chunk)
+                    await self._queue_chunk(buffer, active, chunk)
                 active["converter_buffered_bytes"] = converter.buffered_input_bytes
                 active["pending_conversion_bytes"] = len(pending)
                 continue
@@ -377,11 +379,11 @@ class RealtimeOutputService:
                 self.counters["converted_bytes"] += len(converted)
                 pending.extend(converted)
                 if pending:
-                    await self._queue_chunk(queue, active, bytes(pending))
+                    await self._queue_chunk(buffer, active, bytes(pending))
                     pending.clear()
                 active["converter_buffered_bytes"] = 0
                 active["pending_conversion_bytes"] = 0
-                await queue.put(None)
+                buffer.finish()
                 return ("ended", None)
             if event_type == "audio_cancel":
                 return ("cancelled", str(event.get("reason") or "audio_cancel"))
@@ -392,7 +394,7 @@ class RealtimeOutputService:
                 {"type": event_type},
             )
 
-    async def _queue_chunk(self, queue: asyncio.Queue, active: Dict[str, Any], chunk: bytes) -> None:
+    async def _queue_chunk(self, buffer: _PlaybackBuffer, active: Dict[str, Any], chunk: bytes) -> None:
         if len(chunk) > self.buffer_limit_bytes:
             raise ServiceError(
                 "output_chunk_too_large",
@@ -401,144 +403,156 @@ class RealtimeOutputService:
                 {"buffer_limit_bytes": self.buffer_limit_bytes, "chunk_bytes": len(chunk)},
             )
 
-        condition: asyncio.Condition = active["buffer_condition"]
         waited = False
-        async with condition:
-            while active["buffered_bytes"] + len(chunk) > self.buffer_limit_bytes:
-                if active["cancel"].is_set():
+        while True:
+            with buffer.condition:
+                if buffer.stopped.is_set():
+                    return
+                projected = active["buffered_bytes"] + len(chunk)
+                if projected <= self.buffer_limit_bytes:
+                    active["buffered_bytes"] = projected
+                    active["buffer_peak_bytes"] = max(active["buffer_peak_bytes"], projected)
+                    buffer.chunks.append(chunk)
+                    buffer.condition.notify()
                     return
                 if not waited:
                     waited = True
                     active["backpressure_waits"] += 1
                     self.counters["backpressure_waits"] += 1
-                await condition.wait()
-            if active["cancel"].is_set():
-                return
-            projected = active["buffered_bytes"] + len(chunk)
-            active["buffered_bytes"] = projected
-            active["buffer_peak_bytes"] = max(active["buffer_peak_bytes"], projected)
-        await queue.put(chunk)
+                buffer.space.clear()
+                buffer.waiting_for_space = True
+            await buffer.space.wait()
 
-    async def _play_loop(self, websocket: WebSocket, active: Dict[str, Any], queue: asyncio.Queue, lease: PlaybackLease) -> None:
-        prefetched = []
-        stream_ended = False
-        while len(prefetched) < self.startup_buffer_chunks:
-            chunk = await queue.get()
-            if chunk is None:
-                stream_ended = True
-                break
-            prefetched.append(chunk)
-        active["startup_buffered_chunks"] = len(prefetched)
-        active["startup_buffered_ms"] = round(
-            sum(len(chunk) for chunk in prefetched) / (48000 * 4) * 1000.0,
-            1,
+    async def _play_loop(
+        self, websocket: WebSocket, active: Dict[str, Any], buffer: _PlaybackBuffer, lease: PlaybackLease,
+    ) -> None:
+        started = buffer.loop.create_future()
+        worker = buffer.loop.run_in_executor(
+            self._publish_executor, self._publish_stream, active, buffer, started, time.monotonic(),
         )
-
-        packet_index = 0
-        media_start: Optional[float] = None
-        reference_start_ns: Optional[int] = None
-        while True:
-            if prefetched:
-                chunk = prefetched.pop(0)
-            elif stream_ended:
-                break
-            else:
-                chunk = await queue.get()
-                if chunk is None:
-                    stream_ended = True
-                    break
-            async with active["buffer_condition"]:
-                active["buffered_bytes"] = max(0, active["buffered_bytes"] - len(chunk))
-                active["buffer_condition"].notify_all()
-            if active["cancel"].is_set() or lease.cancel_event.is_set():
+        completed = False
+        try:
+            done, _ = await asyncio.wait((started, worker), return_when=asyncio.FIRST_COMPLETED)
+            if started in done:
+                payload = started.result()
+                active["phase"] = "playing"
+                lease.metadata["phase"] = "playing"
+                active["playback_started_at"] = payload["ts"]
+                self.counters["started"] += 1
+                self._remember("started", active)
+                await websocket.send_json(payload)
+            await asyncio.shield(worker)
+            if buffer.stopped.is_set() or lease.cancel_event.is_set():
                 return
-            duration = len(chunk) / (48000 * 4)
-            if media_start is None:
-                media_start = time.monotonic()
-            target = media_start + max(0, packet_index - self.lead_chunks) * (self.chunk_ms / 1000.0)
-            if not await self._sleep_until(target, active["cancel"], lease.cancel_event):
-                return
-            if active["cancel"].is_set() or lease.cancel_event.is_set():
-                return
-            schedule_late_ms = max(0.0, (time.monotonic() - target) * 1000.0)
-            active["schedule_late_ms_max"] = max(active["schedule_late_ms_max"], schedule_late_ms)
-            self.counters["schedule_late_ms_max"] = max(
-                self.counters["schedule_late_ms_max"], schedule_late_ms,
+            active["phase"] = "draining"
+            active["drain_seconds"] = self.drain_seconds
+            lease.metadata["phase"] = "draining"
+            completed = await self._sleep_cancelable(
+                self.drain_seconds, active["cancel"], lease.cancel_event,
             )
-            if packet_index > self.lead_chunks and schedule_late_ms > self.chunk_ms * 0.5:
-                active["schedule_late_events"] += 1
-                self.counters["schedule_late_events"] += 1
-            # rclpy serialisation and the cross-domain speaker bridge can block
-            # under robot load. A dedicated single-worker executor prevents
-            # PCM pacing from competing with conversion and other to_thread
-            # work while preserving publish order.
-            publish_started = time.monotonic()
+        finally:
+            buffer.cancel()
+            # A cancelled asyncio task cannot stop a running ROS publish. Keep the
+            # speaker lease until the worker is out of that call.
+            with CancelScope(shield=True):
+                await asyncio.gather(asyncio.shield(worker), return_exceptions=True)
+            if active["reference_active"]:
+                self.echo_reference.end(active["stream_id"])
+
+        if completed:
+            active["phase"] = "ended"
+            active["playback_ended_at"] = time.time()
+            self.counters["completed"] += 1
+            self._remember("ended", active)
+            await self._send_event(websocket, "playback_ended", active)
+            LOG.info(
+                "实时输出完成 stream=%s recv=%d converted=%d published=%d packets=%d",
+                active["stream_id"], active["received_bytes"], active["converted_bytes"],
+                active["published_bytes"], active["published_packets"],
+            )
+
+    def _publish_stream(
+        self, active: Dict[str, Any], buffer: _PlaybackBuffer, started: asyncio.Future, queued_at: float,
+    ) -> None:
+        self._record_timing(active, "publish_worker_wait", (time.monotonic() - queued_at) * 1000)
+        with buffer.condition:
+            buffer.condition.wait_for(
+                lambda: buffer.stopped.is_set() or buffer.ended
+                or len(buffer.chunks) >= self.startup_buffer_chunks,
+            )
+            if buffer.stopped.is_set():
+                return
+            startup_count = min(len(buffer.chunks), self.startup_buffer_chunks)
+            startup_bytes = sum(map(len, islice(buffer.chunks, startup_count)))
+        active["startup_buffered_chunks"] = startup_count
+        active["startup_buffered_ms"] = round(startup_bytes / (48000 * 4) * 1000.0, 1)
+
+        cadence = self.chunk_ms / 1000.0
+        media_start = None
+        reference_start_ns = None
+        while True:
+            with buffer.condition:
+                buffer.condition.wait_for(lambda: buffer.stopped.is_set() or buffer.chunks or buffer.ended)
+                if buffer.stopped.is_set() or not buffer.chunks:
+                    return
+                chunk = buffer.chunks.popleft()
+                active["buffered_bytes"] -= len(chunk)
+                if buffer.waiting_for_space:
+                    buffer.waiting_for_space = False
+                    buffer.loop.call_soon_threadsafe(buffer.space.set)
+
+            index = active["published_packets"]
+            now = time.monotonic()
+            if media_start is None:
+                media_start = now
+            target = media_start + max(0, index - self.lead_chunks) * cadence
+            if buffer.stopped.wait(max(0.0, target - now)):
+                return
+
+            publishing_at = time.monotonic()
+            lateness = max(0.0, publishing_at - target)
+            late_ms = lateness * 1000
+            for stats in (active, self.counters):
+                stats["schedule_late_ms_max"] = max(stats["schedule_late_ms_max"], late_ms)
+                if index > self.lead_chunks and lateness > cadence * 0.5:
+                    stats["schedule_late_events"] += 1
+            if lateness >= cadence:
+                # Resume at real-time speed after a gap, instead of sending a burst
+                # to catch up with deadlines that have already passed.
+                media_start += lateness
+                if reference_start_ns is not None:
+                    reference_start_ns += int(lateness * 1_000_000_000)
             if reference_start_ns is None:
                 reference_start_ns = time.monotonic_ns()
                 if self.echo_reference is not None:
                     self.echo_reference.begin(active["stream_id"])
+                    active["reference_active"] = True
             reference_timestamp_ns = reference_start_ns + int(
                 active["published_audio_seconds"] * 1_000_000_000
             )
-            loop = asyncio.get_running_loop()
-            worker_wait_ms, ros_publish_ms = await loop.run_in_executor(
-                self._publish_executor, self._timed_publish, chunk, time.monotonic(),
-            )
+            ros_started = time.monotonic()
+            self.publisher.publish_chunk(chunk)
             echo_started = time.monotonic()
-            if self.echo_reference is not None:
+            if self.echo_reference is not None and not buffer.stopped.is_set():
                 self.echo_reference.publish_48k_stereo(chunk, reference_timestamp_ns)
-            echo_reference_ms = (time.monotonic() - echo_started) * 1000.0
-            for name, elapsed_ms in (
-                ("publish_worker_wait", worker_wait_ms),
-                ("ros_publish", ros_publish_ms),
-                ("echo_reference", echo_reference_ms),
-            ):
-                for stats in (active, self.counters):
-                    stats[f"{name}_ms_total"] = stats.get(f"{name}_ms_total", 0.0) + elapsed_ms
-                    stats[f"{name}_ms_max"] = max(stats.get(f"{name}_ms_max", 0.0), elapsed_ms)
-            publish_call_ms = (time.monotonic() - publish_started) * 1000.0
-            active["publish_calls"] += 1
-            active["publish_call_ms_total"] += publish_call_ms
-            active["publish_call_ms_max"] = max(active["publish_call_ms_max"], publish_call_ms)
-            self.counters["publish_calls"] += 1
-            self.counters["publish_call_ms_total"] += publish_call_ms
-            self.counters["publish_call_ms_max"] = max(
-                self.counters["publish_call_ms_max"], publish_call_ms,
-            )
-            active["published_packets"] += 1
-            active["published_bytes"] += len(chunk)
-            active["published_audio_seconds"] += duration
-            self.counters["published_packets"] += 1
-            self.counters["published_bytes"] += len(chunk)
-            packet_index += 1
-            if active["phase"] != "playing":
-                active["phase"] = "playing"
-                lease.metadata["phase"] = "playing"
-                active["playback_started_at"] = time.time()
-                self.counters["started"] += 1
-                self._remember("started", active)
-                await self._send_event(websocket, "playback_started", active)
+            finished = time.monotonic()
+            self._record_timing(active, "ros_publish", (echo_started - ros_started) * 1000)
+            self._record_timing(active, "echo_reference", (finished - echo_started) * 1000)
+            self._record_timing(active, "publish_call", (finished - publishing_at) * 1000)
+            for stats in (active, self.counters):
+                stats["publish_calls"] += 1
+                stats["published_packets"] += 1
+                stats["published_bytes"] += len(chunk)
+            active["published_audio_seconds"] += len(chunk) / (48000 * 4)
+            if index == 0:
+                payload = self._event_payload("playback_started", active)
+                payload["phase"] = "playing"
+                buffer.loop.call_soon_threadsafe(started.set_result, payload)
 
-        if active["cancel"].is_set() or lease.cancel_event.is_set():
-            return
-        active["phase"] = "draining"
-        active["drain_seconds"] = self.drain_seconds
-        lease.metadata["phase"] = "draining"
-        lease.metadata["drain_seconds"] = self.drain_seconds
-        if not await self._sleep_cancelable(self.drain_seconds, active["cancel"], lease.cancel_event):
-            return
-        active["phase"] = "ended"
-        active["playback_ended_at"] = time.time()
-        if self.echo_reference is not None:
-            self.echo_reference.end(active["stream_id"])
-        self.counters["completed"] += 1
-        self._remember("ended", active)
-        await self._send_event(websocket, "playback_ended", active)
-        LOG.info(
-            "实时输出完成 stream=%s recv=%d converted=%d published=%d packets=%d",
-            active["stream_id"], active["received_bytes"], active["converted_bytes"],
-            active["published_bytes"], active["published_packets"],
-        )
+    def _record_timing(self, active: Dict[str, Any], name: str, elapsed_ms: float) -> None:
+        for stats in (active, self.counters):
+            stats[f"{name}_ms_total"] += elapsed_ms
+            stats[f"{name}_ms_max"] = max(stats[f"{name}_ms_max"], elapsed_ms)
 
     async def _cancel_active(self, active: Dict[str, Any], reason: str, send: Optional[WebSocket]) -> None:
         if active["phase"] in ("cancelled", "ended"):
@@ -548,18 +562,11 @@ class RealtimeOutputService:
         active["cancel_reason"] = reason
         active["cancelled_at"] = time.time()
         active["buffered_bytes"] = 0
-        if self.echo_reference is not None:
-            self.echo_reference.end(active.get("stream_id"))
         self.counters["cancelled"] += 1
         self._remember("cancelled", active)
         if send is not None:
             await self._send_event(send, "playback_cancelled", active, {"reason": reason})
         LOG.info("实时输出取消 stream=%s reason=%s", active["stream_id"], reason)
-
-    def _timed_publish(self, chunk: bytes, queued_at: float) -> tuple[float, float]:
-        started = time.monotonic()
-        self.publisher.publish_chunk(chunk)
-        return ((started - queued_at) * 1000.0, (time.monotonic() - started) * 1000.0)
 
     def status(self) -> Dict[str, Any]:
         active = self._public_active(self._active) if self._active is not None else None
@@ -582,6 +589,7 @@ class RealtimeOutputService:
                 "max_stream_seconds": self.max_stream_seconds,
                 "buffer_limit_bytes": self.buffer_limit_bytes,
                 "start_timeout_seconds": self.start_timeout,
+                "prepare_timeout_seconds": self.prepare_timeout,
             },
             "stats": dict(self.counters),
             "recent_events": list(self._recent),
@@ -617,6 +625,13 @@ class RealtimeOutputService:
             raise ServiceError("invalid_response_id", "response_id 不能为空且不能超过 256 字符", 400)
         return {**expected, "stream_id": stream_id, "response_id": response_id}
 
+    def _is_prepare(self, message: Dict[str, Any]) -> bool:
+        if message.get("type") == "websocket.disconnect":
+            raise WebSocketDisconnect()
+        if message.get("text") is None or message.get("bytes") is not None:
+            return False
+        return self._parse_json(message["text"]).get("type") == "output_prepare"
+
     @staticmethod
     def _parse_json(text: str) -> Dict[str, Any]:
         import json
@@ -651,7 +666,11 @@ class RealtimeOutputService:
             "publish_call_ms_max": 0.0,
             "schedule_late_events": 0,
             "schedule_late_ms_max": 0.0,
-            "buffer_condition": asyncio.Condition(),
+            "buffer": _PlaybackBuffer(),
+            "reference_active": False,
+            **{f"{stage}_ms_{stat}": 0.0
+               for stage in ("publish_worker_wait", "ros_publish", "echo_reference")
+               for stat in ("total", "max")},
             "converter_buffered_bytes": 0,
             "pending_conversion_bytes": 0,
             "drain_seconds": 0.0,
@@ -660,7 +679,14 @@ class RealtimeOutputService:
         }
 
     async def _send_event(self, websocket: WebSocket, event_type: str, active: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> None:
-        payload = {
+        payload = self._event_payload(event_type, active)
+        if extra:
+            payload.update(extra)
+        await websocket.send_json(payload)
+
+    @staticmethod
+    def _event_payload(event_type: str, active: Dict[str, Any]) -> Dict[str, Any]:
+        return {
             "type": event_type,
             "stream_id": active.get("stream_id"),
             "response_id": active.get("response_id"),
@@ -672,9 +698,6 @@ class RealtimeOutputService:
             "buffered_bytes": active.get("buffered_bytes", 0),
             "ts": round(time.time(), 3),
         }
-        if extra:
-            payload.update(extra)
-        await websocket.send_json(payload)
 
     async def _safe_error(self, websocket: WebSocket, exc: ServiceError, active: Optional[Dict[str, Any]] = None) -> None:
         try:
@@ -688,9 +711,6 @@ class RealtimeOutputService:
             })
         except (RuntimeError, WebSocketDisconnect):
             pass
-
-    async def _sleep_until(self, target: float, *events: asyncio.Event) -> bool:
-        return await self._sleep_cancelable(max(0.0, target - time.monotonic()), *events)
 
     @staticmethod
     async def _sleep_cancelable(seconds: float, *events: asyncio.Event) -> bool:
@@ -727,7 +747,7 @@ class RealtimeOutputService:
 
     @staticmethod
     def _public_active(active: Dict[str, Any]) -> Dict[str, Any]:
-        hidden = {"cancel", "lease", "buffer_condition"}
+        hidden = {"cancel", "lease", "buffer", "reference_active"}
         result = {key: value for key, value in active.items() if key not in hidden}
         for key, value in list(result.items()):
             if isinstance(value, float):

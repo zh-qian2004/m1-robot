@@ -828,8 +828,54 @@ function stopAudioServices() {
   if (audioServicesView.timer) { clearInterval(audioServicesView.timer); audioServicesView.timer = null; }
 }
 
+let savedSoundGazeSpeaker = null;
+let soundGazeTargetLoaded = false;
+
+async function updateSoundGazeTarget(save = false) {
+  const select = $("sound-gaze-speaker");
+  const refresh = $("sound-gaze-speaker-refresh");
+  if (!select || !refresh || refresh.disabled) return;
+  const speakerId = select.value || null;
+  const options = save ? {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ speaker_id: speakerId }),
+  } : { cache: "no-store" };
+  select.disabled = refresh.disabled = true;
+  text("sound-gaze-speaker-status", save ? "正在保存目标" : "正在读取声纹档案");
+  try {
+    const response = await fetch("/api/audio/sound-gaze/target", options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.message || "转头设置暂不可用");
+    savedSoundGazeSpeaker = data.speaker_id;
+    soundGazeTargetLoaded = true;
+    if (!save) {
+      select.replaceChildren(new Option("任意有效声源", ""));
+      for (const profile of data.profiles) {
+        select.add(new Option(profile.display_name || profile.speaker_id, profile.speaker_id));
+      }
+      if (savedSoundGazeSpeaker && !data.profiles.some(profile => profile.speaker_id === savedSoundGazeSpeaker)) {
+        select.add(new Option("已保存目标暂不可查", savedSoundGazeSpeaker));
+      }
+    }
+    select.value = savedSoundGazeSpeaker || "";
+    text("sound-gaze-speaker-status", data.profiles_available === false
+      ? "声纹档案暂时离线"
+      : (savedSoundGazeSpeaker ? "只响应选中的说话人" : "按有效声源转头"));
+  } catch (error) {
+    select.value = savedSoundGazeSpeaker || "";
+    text("sound-gaze-speaker-status", error.message);
+  } finally {
+    refresh.disabled = false;
+    select.disabled = !soundGazeTargetLoaded;
+  }
+}
+
 function initAudioServiceControls() {
   $("audio-service-refresh")?.addEventListener("click", refreshAudioServices);
+  $("sound-gaze-speaker")?.addEventListener("change", () => updateSoundGazeTarget(true));
+  $("sound-gaze-speaker-refresh")?.addEventListener("click", () => updateSoundGazeTarget());
+  updateSoundGazeTarget();
   $("head-tracking-toggle")?.addEventListener("click", () => updateHeadTracking(
     "/api/audio/head-tracking", { enabled: headTrackingView.data?.enabled !== true },
   ));

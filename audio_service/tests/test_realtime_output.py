@@ -151,6 +151,27 @@ def test_websocket_normal_start_pcm_end_and_event_order():
     assert output.status()["phase"] == "idle"
 
 
+def test_output_prepare_keeps_connection_idle_until_audio_start():
+    app, output, publisher, _arbiter = make_output_app()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/audio/output") as ws:
+            ws.send_json({"type": "output_prepare"})
+            prepared = ws.receive_json()
+            assert prepared["type"] == "output_prepared"
+            assert prepared["prepare_timeout_seconds"] == 60.0
+            assert output.status()["phase"] == "idle"
+            assert output.status()["arbiter"]["idle"] is True
+
+            ws.send_json(start_event())
+            assert ws.receive_json()["type"] == "output_ready"
+            ws.send_bytes(pcm_samples(1200))
+            ws.send_json({"type": "audio_end"})
+            assert ws.receive_json()["type"] == "playback_started"
+            assert ws.receive_json()["type"] == "playback_ended"
+
+    assert sum(publisher.packets) == 1200 * 8
+
+
 def test_burst_input_applies_backpressure_instead_of_overflow():
     config = base_config(output={
         "buffer_limit_bytes": 7680,
@@ -225,6 +246,61 @@ def test_realtime_output_prefetches_lead_and_uses_dedicated_publish_thread():
     assert status["format"]["publish_lead_chunks"] == 3
     assert status["format"]["startup_buffer_chunks"] == 4
     assert status["stats"]["publish_calls"] == len(publisher.publish_times)
+
+
+async def test_buffered_playback_continues_while_the_websocket_loop_is_stalled():
+    class BufferedPublisher(FakePublisher):
+        def __init__(self):
+            super().__init__()
+            self.four_chunks = threading.Event()
+
+        def publish_chunk(self, chunk):
+            result = super().publish_chunk(chunk)
+            if len(self.packets) >= 4:
+                self.four_chunks.set()
+            return result
+
+    class StalledWebSocket:
+        def __init__(self):
+            self.messages = iter((
+                {"text": json.dumps(start_event())},
+                {"bytes": pcm_samples(2880)},
+                {"text": '{"type":"audio_end"}'},
+            ))
+            self.events = []
+            self.continued_during_stall = False
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            return next(self.messages)
+
+        async def send_json(self, event):
+            self.events.append(event)
+            if event["type"] == "playback_started":
+                self.continued_during_stall = publisher.four_chunks.wait(1)
+
+    publisher = BufferedPublisher()
+    publisher.start()
+    config = base_config(output={
+        "chunk_ms": 20,
+        "publish_lead_chunks": 0,
+        "startup_buffer_chunks": 4,
+        "playback_drain_seconds": 0,
+    })
+    output = RealtimeOutputService(config, publisher, PlaybackArbiter(config["playback"]))
+    ws = StalledWebSocket()
+    try:
+        await asyncio.wait_for(output.handle(ws), timeout=3)
+    finally:
+        await output.stop()
+        publisher.stop()
+
+    assert ws.continued_during_stall
+    assert [event["type"] for event in ws.events] == ["output_ready", "playback_started", "playback_ended"]
+    assert ws.events[1]["published_packets"] == 1
+    assert sum(publisher.packets) == 2880 * 8
 
 
 @pytest.mark.parametrize(

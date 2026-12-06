@@ -5,7 +5,8 @@ from approach_replay_bridge import ReplayBridge
 
 
 class ApproachReplayBridgeTest(unittest.TestCase):
-    def run_scenario(self, scenario, **kwargs):
+    def run_scenario(self, scenario, *, current_view=False, **kwargs):
+        kwargs.setdefault("perception_mode", "post_vendor_head_aim_prelock")
         bridge = ReplayBridge(scenario=scenario, **kwargs)
         self.addCleanup(bridge.close)
         utterance = {
@@ -14,6 +15,10 @@ class ApproachReplayBridgeTest(unittest.TestCase):
             "discontinuity": False, "timing_source": "ros_arrival_rechunked",
             "audio_rechunk_uncertainty_ms": 20.,
         }
+        if current_view:
+            utterance = {"session_id": "integration-session", "turn_id": "integration-turn",
+                         "selection_mode": "current_view"}
+            bridge.head_pitch_override = 20.8
         status, result = bridge.request("POST", "/api/approach/start", {
             "utterance": utterance, "client_request_id": "integration-call",
             "reason": "offline replay, simulated hardware",
@@ -28,6 +33,25 @@ class ApproachReplayBridgeTest(unittest.TestCase):
         self.assertFalse(result.get("active"), result)
         return bridge, result
 
+    def test_current_view_with_raised_head_approaches_and_reports_wheel_motion(self):
+        _, result = self.run_scenario("arrival", current_view=True, bearing_deg=30.)
+        self.assertEqual(result["state"], "arrived", result)
+        self.assertEqual(result["head_search"], {})
+        self.assertTrue(result["native_start_accepted"])
+        self.assertTrue(result["started"])
+        self.assertTrue(result["physical_stop_confirmed"])
+
+    def test_shipped_caller_route_uses_native_target_and_native_arrival(self):
+        for bearing in (-30., 0., 30.):
+            with self.subTest(bearing=bearing):
+                bridge, result = self.run_scenario("arrival", current_view=True,
+                                                   perception_mode=None, bearing_deg=bearing)
+                self.assertEqual(result["perception_mode"], "vendor_polar")
+                self.assertEqual(result["state"], "arrived", result)
+                self.assertEqual(result["target"]["source"], "/audio_track/polar_target")
+                self.assertEqual(result["native_feedback"], 11)
+                self.assertTrue(result["physical_stop_confirmed"])
+
     def test_positive_software_chain_uses_real_fusion_and_confirms_both_stops(self):
         for bearing in (25., 0., -25.):
             with self.subTest(bearing=bearing):
@@ -36,9 +60,9 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 self.assertTrue(result["completion_confirmed"])
                 self.assertTrue(result["physical_stop_confirmed"])
                 self.assertTrue(result["native_stop_confirmed"])
-                self.assertAlmostEqual(result["stop_distance_m"], .3)
-                self.assertGreaterEqual(result["target"]["distance_m"], .25)
-                self.assertLessEqual(result["target"]["distance_m"], .35)
+                self.assertAlmostEqual(result["stop_distance_m"], .5)
+                self.assertGreaterEqual(result["target"]["distance_m"], .45)
+                self.assertLessEqual(result["target"]["distance_m"], .55)
                 self.assertAlmostEqual(result["target"]["bearing_deg"], bearing, delta=.5)
                 self.assertTrue(result["native_target_evidence"]["verified"])
                 self.assertTrue(any(x["action"] == "FullPlan.start" for x in bridge.session.calls))
@@ -50,7 +74,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
     def test_head_not_found_does_not_start_fullplan(self):
         bridge, result = self.run_scenario("head_not_found")
         self.assertEqual(result["state"], "blocked", result)
-        self.assertEqual(result["reason"], "utterance_sound_measurements_insufficient")
+        self.assertEqual(result["reason"], "vendor_head_direction_unavailable")
         self.assertFalse(result["head_search"]["person_observed"])
         self.assertEqual(result["head_search"]["feedback"], 6)
         self.assertTrue(result["call_event_id"].startswith("call-"))
@@ -81,8 +105,8 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                     self.assertTrue(result["completion_confirmed"])
                     self.assertTrue(result["physical_stop_confirmed"])
                     self.assertTrue(result["native_stop_confirmed"])
-                    self.assertAlmostEqual(result["stop_distance_m"], .3)
-                    self.assertAlmostEqual(result["target"]["distance_m"], .3, delta=.05)
+                    self.assertAlmostEqual(result["stop_distance_m"], .5)
+                    self.assertAlmostEqual(result["target"]["distance_m"], .5, delta=.05)
                     self.assertAlmostEqual(result["target"]["bearing_deg"], bearing, delta=.5)
                     self.assertTrue(result["native_target_evidence"]["verified"])
                     report = bridge.report()
@@ -129,7 +153,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
                 bridge, result = self.run_scenario("vendor_concurrent_visual_stop_reset", bearing_deg=bearing)
                 self.assertEqual(result["state"], "arrived", result)
                 self.assertTrue(result["completion_confirmed"] and result["native_target_evidence"]["verified"])
-                self.assertAlmostEqual(result["target"]["distance_m"], .3, delta=.05)
+                self.assertAlmostEqual(result["target"]["distance_m"], .5, delta=.05)
                 replay = bridge.report()["search_replays"][0]
                 search = replay["result"]
                 correction = search["post_stop_correction"]
@@ -191,7 +215,8 @@ class ApproachReplayBridgeTest(unittest.TestCase):
     def test_target_loss_after_start_stops_without_claiming_arrival(self):
         bridge, result = self.run_scenario("target_lost")
         self.assertEqual(result["state"], "failed", result)
-        self.assertTrue(result["started"])
+        self.assertTrue(result["native_start_accepted"])
+        self.assertFalse(result["started"])
         self.assertFalse(result["completion_confirmed"])
         self.assertTrue(result["physical_stop_confirmed"])
         self.assertTrue(result["native_stop_confirmed"])
@@ -209,7 +234,8 @@ class ApproachReplayBridgeTest(unittest.TestCase):
     def test_delayed_head_window_selection_never_masks_latest_target_loss(self):
         bridge, result = self.run_scenario("zero_latency_target_lost")
         self.assertEqual(result["state"], "failed", result)
-        self.assertTrue(result["started"])
+        self.assertTrue(result["native_start_accepted"])
+        self.assertFalse(result["started"])
         self.assertFalse(result["completion_confirmed"])
         self.assertTrue(result["physical_stop_confirmed"])
         self.assertTrue(result["native_stop_confirmed"])
@@ -224,7 +250,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
         self.assertEqual(status, 403)
 
     def test_deferred_head_coverage_does_not_hide_new_native_target_mismatch(self):
-        bridge = ReplayBridge(scenario="zero_latency_receipts")
+        bridge = ReplayBridge(scenario="zero_latency_receipts", perception_mode="post_vendor_head_aim_prelock")
         self.addCleanup(bridge.close)
         status, result = bridge.request("POST", "/api/approach/start", {
             "utterance": {"session_id": "integration", "turn_id": "native-mismatch",
@@ -234,7 +260,7 @@ class ApproachReplayBridgeTest(unittest.TestCase):
         self.assertEqual(status, 202)
         for _ in range(20):
             _, result = bridge.request("GET", "/api/approach/status")
-            if result["started"]:
+            if result["native_start_accepted"]:
                 break
         self.assertEqual(result["state"], "approaching", result)
         original = bridge.sources.frame

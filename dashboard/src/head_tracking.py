@@ -10,7 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from head_search import BoundedHeadSweep, CurrentViewObserver, HeadSearchCancelled, finite
+from head_search import BoundedHeadSweep, CurrentViewObserver, HeadSearchCancelled, finite, visible_people
 
 LOG = logging.getLogger("dashboard.head_tracking")
 TERMINAL = {"completed", "timed_out", "vendor_rejected", "connection_failed",
@@ -139,7 +139,8 @@ class HeadTrackingController:
                 self.transport.pause(True)
                 self._set_state("paused", "other_head_command")
 
-    def search_once(self, timeout=15, *, vendor_timeout=6, cancelled=None):
+    def search_once(self, timeout=15, *, vendor_timeout=6, cancelled=None,
+                    current_view_only=False):
         """Check the current view, observe during HeadOnly, then sweep if needed.
 
         Current-view observation overlaps the existing quiet-playback wait.
@@ -155,6 +156,8 @@ class HeadTrackingController:
 
         The timeout includes playback quiet time, vendor stop and sweep recovery.
         A borrowed session is observed but never stopped or replaced by a sweep.
+        ``current_view_only`` only observes a stable fresh camera frame. It
+        never acquires HeadOnly, sweeps, or submits a head correction.
         ``cancelled`` must be a nonblocking ownership/Stop generation check;
         the injected head_move also checks it atomically with command submission.
         """
@@ -193,12 +196,14 @@ class HeadTrackingController:
                         and status.get("stop_confirmed") is not False and not any(status.get(key) for key in
                             ("active","pending_start","owns_session","full_tracking_active")))
 
-            def visual_probe(after, phase):
+            def visual_probe(after, phase, *, selected_identity=None):
                 if not callable(self.search_vision) or self.search_feedback_pitch is None:
                     return None
                 probe = CurrentViewObserver(self.observe,self.search_vision,clock,after_mono=after,
-                    feedback_pitch=self.search_feedback_pitch,
-                    feedback_pitch_tolerance_deg=self.search_feedback_pitch_tolerance_deg)
+                    feedback_pitch=None if current_view_only and phase == "quiet"
+                                   else self.search_feedback_pitch,
+                    feedback_pitch_tolerance_deg=self.search_feedback_pitch_tolerance_deg,
+                    prefer_center=phase == "quiet", selected_identity=selected_identity)
                 visual_probes[phase] = probe
                 return probe
 
@@ -217,11 +222,12 @@ class HeadTrackingController:
                 blocked = self._blocked(observation)
                 if blocked:
                     raise RuntimeError(f"Head search blocked: {blocked}")
-                command = observation.get("command") or {}
-                if command.get("controls_head") and command.get("phase") not in TERMINAL:
-                    raise RuntimeError("Another command owns head control")
-                if self.transport.snapshot().get("full_tracking_active"):
-                    raise RuntimeError("Vendor Full tracking owns head control")
+                if not current_view_only:
+                    command = observation.get("command") or {}
+                    if command.get("controls_head") and command.get("phase") not in TERMINAL:
+                        raise RuntimeError("Another command owns head control")
+                    if self.transport.snapshot().get("full_tracking_active"):
+                        raise RuntimeError("Vendor Full tracking owns head control")
 
             def calibrated_aim(evidence):
                 value = self.visual_aim(evidence)
@@ -354,7 +360,9 @@ class HeadTrackingController:
                             phase = ("centering" if correction_index == 0 else
                                      "centering_retry" if correction_index == 1 else
                                      f"centering_retry_{correction_index}")
-                            probe = visual_probe(clock(), phase)
+                            selected_identity = ((evidence["track_id"], evidence["tracking_epoch"])
+                                if evidence.get("person_selection") == "image_center" else None)
+                            probe = visual_probe(clock(), phase, selected_identity=selected_identity)
                             if probe is None:
                                 raise RuntimeError("Visual centering observation unavailable")
                             candidate = None
@@ -489,12 +497,17 @@ class HeadTrackingController:
             guard()
 
             initial_status = self.transport.snapshot()
-            if initial_status.get("last_error"):
-                raise RuntimeError(str(initial_status["last_error"]))
-            if initial_status.get("active") and not initial_status.get("owns_session"):
-                raise RuntimeError("External HeadOnly session owns head control")
-            current_probe = visual_probe(started,"quiet") if idle(initial_status) else None
+            if not current_view_only:
+                if initial_status.get("last_error"):
+                    raise RuntimeError(str(initial_status["last_error"]))
+                if initial_status.get("active") and not initial_status.get("owns_session"):
+                    raise RuntimeError("External HeadOnly session owns head control")
+            current_probe = visual_probe(started,"quiet") if current_view_only or idle(initial_status) else None
             current_person = None
+            current_view_deadline = (min(vendor_deadline,
+                started+self.release_delay+current_probe.settle_seconds+.8)
+                if current_view_only and current_probe else None)
+            current_view_settled_at = None
 
             def correct_visible_pitch():
                 # An already visible caller must not be discarded merely
@@ -514,14 +527,10 @@ class HeadTrackingController:
                 view = self.search_vision() or {}
                 frame = view.get("result") or {}
                 received = frame.get("received_monotonic")
-                people = [p for p in (frame.get("tracks") or []) if isinstance(p, dict)
-                          and p.get("label") == "person" and p.get("track_state") == "confirmed"
-                          and p.get("missed_frames", 0) == 0]
                 if (view.get("available") is not True or view.get("stale") is True
                         or not finite(received) or not 0 <= now-received <= .8
-                        or len(people) != 1 or people[0].get("track_id") is None
                         or not frame.get("tracking_epoch")
-                        or people[0].get("tracking_epoch") != frame["tracking_epoch"]):
+                        or current_probe._pick_person(visible_people(frame), frame["tracking_epoch"]) is None):
                     return
                 visual_quiet(force=True)
                 yaw = max(-38., min(38., yaw))
@@ -547,12 +556,23 @@ class HeadTrackingController:
                     quiet_since = None
                 if not playback and quiet_since is None:
                     quiet_since = now
-                if not playback:
+                if not playback and not current_view_only:
                     correct_visible_pitch()
-                current_person = current_probe.poll() if current_probe and idle(self.transport.snapshot()) else None
+                current_person = (current_probe.poll() if current_probe and
+                    (current_view_only or idle(self.transport.snapshot())) else None)
+                if (current_view_only and current_probe and current_probe.settled is not None
+                        and current_view_settled_at is None):
+                    current_view_settled_at = current_probe.settled["head_settled_mono"]
+                    # The playback quiet timer may already be expiring when the
+                    # head first becomes stable. Give the detector one complete
+                    # freshness window to publish a post-settle frame.
+                    current_view_deadline = min(vendor_deadline, current_view_settled_at+.8)
                 correction_pending = (current_view_correction is not None and current_person is None
                     and clock()-current_view_correction["sent_mono"] < 2.)
-                if quiet_since is not None and now - quiet_since >= self.release_delay and not correction_pending:
+                current_view_pending = (current_view_only and current_person is None
+                    and current_view_deadline is not None and now < current_view_deadline)
+                if (quiet_since is not None and now - quiet_since >= self.release_delay
+                        and not correction_pending and not current_view_pending):
                     break
                 sleep(min(.1, max(0., vendor_deadline - now)))
             if quiet_since is None or clock() - quiet_since < self.release_delay:
@@ -561,7 +581,7 @@ class HeadTrackingController:
 
             guard()
             status = self.transport.snapshot()
-            if current_person and idle(status):
+            if current_person and (current_view_only or idle(status)):
                 visual_quiet(force=True)
                 status = self.transport.snapshot()
                 # The quiet-state check above may be slower than one detector
@@ -571,10 +591,10 @@ class HeadTrackingController:
                 refreshed = current_probe.poll()
                 if refreshed is not None:
                     current_person = refreshed
-            if (current_person and idle(status) and current_probe._pose_matches(current_person)
+            if (current_person and (current_view_only or idle(status)) and current_probe._pose_matches(current_person)
                     and clock()-current_person["received_monotonic"] <= .75):
                 current_error = None
-                if self.visual_aim is not None:
+                if self.visual_aim is not None and not current_view_only:
                     try:
                         current_person = center_visual(current_person)
                     except Exception as error:
@@ -595,10 +615,26 @@ class HeadTrackingController:
                     "head_before":{"yaw":before.get("head_yaw"),"pitch":before.get("head_pitch")},
                     "head_after":{"yaw":after.get("head_yaw"),"pitch":after.get("head_pitch")},
                     "started_mono":started, "completed_mono":clock(),
-                    "elapsed_ms":round((clock()-started)*1000,1), "observed_at":time.time()},True)
+                    "elapsed_ms":round((clock()-started)*1000,1), "observed_at":time.time()},not current_view_only)
                 if current_error:
                     raise current_error
                 return result
+            if current_view_only:
+                after = self.observe()
+                return save_result({
+                    "completed":True, "person_observed":False,
+                    "reason":"current_view_person_unavailable", "feedback":None,
+                    "vendor_person_observed":False, "vendor_started":False,
+                    "pitch_correction_required":False,
+                    "expected_feedback_pitch_deg":None,
+                    "feedback_pitch_tolerance_deg":None,
+                    "evidence_source":"current_view_visual", "visual_evidence":None,
+                    "sweep":None, "borrowed_session":False,
+                    "stop_confirmed":True, "stop_error":None,
+                    "head_before":{"yaw":before.get("head_yaw"),"pitch":before.get("head_pitch")},
+                    "head_after":{"yaw":after.get("head_yaw"),"pitch":after.get("head_pitch")},
+                    "started_mono":started, "completed_mono":clock(),
+                    "elapsed_ms":round((clock()-started)*1000,1), "observed_at":time.time()},False)
             if status.get("full_tracking_active"):
                 raise RuntimeError("Vendor Full tracking owns head control")
             if status.get("last_error"):

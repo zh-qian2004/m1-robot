@@ -25,7 +25,7 @@ from head_tracking import HeadTrackingController
 
 
 VISUAL_SEARCH_SCENARIOS = (
-    "current_view_visual", "current_view_visual_target_changed",
+    "current_view_visual", "current_view_visual_target_changed", "current_view_visual_target_lost",
     "vendor_concurrent_visual", "vendor_concurrent_visual_target_changed",
     "vendor_concurrent_visual_stop_reset", "vendor_concurrent_visual_stop_reset_target_changed",
 )
@@ -114,9 +114,14 @@ class ExternalSources:
             "odometry": {"timestamp_valid": True, "age_ms": 0, "sequence": self.sequence,
                          "frame_id": "odom_combined", "position": [2.0-self.distance, 0, 0]},
         }
-        self.native = {"valid": not self.lost, "source": "vendor_visual_person", "age_ms": 0,
-                       "raw": {"angle": bearing, "distance": self.distance},
-                       "azimuth_deg": bearing, "distance_m": self.distance, "frame": "base_link"}
+        mapping = self.bridge.config.get("development_native_target", {})
+        native_angle = bearing + person_offset
+        if mapping.get("angle_reference") == "head":
+            native_angle -= self.sensors["head"]["yaw_deg"] - mapping.get("head_yaw_zero_deg", 0.)
+        self.native = {"valid": not self.lost and self.bridge.scenario != "native_missing",
+                       "source": "vendor_visual_person", "age_ms": 0,
+                       "raw": {"angle": native_angle, "distance": self.distance},
+                       "azimuth_deg": native_angle, "distance_m": self.distance, "frame": "base_link"}
 
     def latest_tracks(self):
         return 200, copy.deepcopy(self.vision)
@@ -143,10 +148,11 @@ class NativeSession:
         self.calls = []
         self.active = self.accepted = self.prepared = self.confirmed = False
         self.identifier = None
+        self.feedback = None
 
     def snapshot(self):
         return {"session_id": self.identifier, "start_accepted": self.accepted,
-                "active": self.active, "stop_confirmed": self.confirmed,
+                "active": self.active, "stop_confirmed": self.confirmed, "feedback_code": self.feedback,
                 "pending_start": False, "acceptance_outstanding": False, "cleanup_pending": False,
                 "execution_state": "executing" if self.active else "stopped" if self.confirmed else "idle",
                 "preparation_owned": self.prepared, "preparation_id": "simulated-preparation",
@@ -201,7 +207,7 @@ class Head:
         self.bridge = bridge
         self.calls = []
 
-    def search_once(self, timeout, vendor_timeout=6, cancelled=None):
+    def search_once(self, timeout, vendor_timeout=6, cancelled=None, current_view_only=False):
         started = self.bridge.clock()
         self.calls.append({"action": "HeadOnly.search", "timeout": timeout})
         # Six virtual seconds, with no wall-clock wait or hardware action.
@@ -305,9 +311,10 @@ class VisualSearchHead(Head):
         return {"accepted": True, "submitted": True,
                 "yaw_deg": kwargs["yaw"], "pitch_command_deg": kwargs["pitch"]}
 
-    def search_once(self, timeout, vendor_timeout=6, cancelled=None):
+    def search_once(self, timeout, vendor_timeout=6, cancelled=None, current_view_only=False):
         started = self.bridge.clock()
-        result = self.controller.search_once(timeout, vendor_timeout=vendor_timeout, cancelled=cancelled)
+        result = self.controller.search_once(timeout, vendor_timeout=vendor_timeout,
+            cancelled=cancelled, current_view_only=current_view_only)
         self.search_results.append({"simulated_duration_ms": round((self.bridge.clock()-started)*1000, 1),
                                     "result": copy.deepcopy(result)})
         self.bridge.replace_search_target = self.bridge.scenario.endswith("_target_changed")
@@ -315,8 +322,8 @@ class VisualSearchHead(Head):
 
 
 class ReplayBridge:
-    def __init__(self, scenario="arrival", start_mono=100., bearing_deg=25.):
-        if scenario not in ("arrival", "target_lost", "head_not_found", "zero_latency_receipts", "zero_latency_target_lost",
+    def __init__(self, scenario="arrival", start_mono=100., bearing_deg=25., perception_mode=None):
+        if scenario not in ("arrival", "native_missing", "target_lost", "head_not_found", "zero_latency_receipts", "zero_latency_target_lost",
                             "bounded_sweep", "bounded_sweep_target_changed", *VISUAL_SEARCH_SCENARIOS):
             raise ValueError("unknown replay scenario")
         self.scenario, self.bearing = scenario, float(bearing_deg)
@@ -326,6 +333,8 @@ class ReplayBridge:
         self.clock = Clock()
         self.clock.value = float(start_mono)
         self.config = json.loads((ROOT / "config/dashboard.json").read_text(encoding="utf-8"))["person_approach"]
+        if perception_mode:
+            self.config["development_motion"]["perception_mode"] = perception_mode
         self.profile = json.loads((ROOT / "data/approach-calibration.json").read_text(encoding="utf-8"))
         self.sources, self.session, self.motion = ExternalSources(self), NativeSession(), Motion()
         self.head = VisualSearchHead(self) if scenario in VISUAL_SEARCH_SCENARIOS else Head(self)
@@ -373,14 +382,20 @@ class ReplayBridge:
 
     def tick(self):
         before = self.controller.snapshot()
+        previous_distance = self.sources.distance
         if before.get("state") == "approaching":
-            if self.scenario in ("target_lost", "zero_latency_target_lost"):
+            if self.scenario in ("target_lost", "zero_latency_target_lost") or self.scenario.endswith("_target_lost"):
                 self.sources.lost = True
             else:
                 # 0.2 m/s virtual hardware progression; no override of the
                 # target computation, arrival criterion, or controller state.
                 self.sources.distance = max(before["stop_distance_m"], self.sources.distance-.02)
+                if (before.get("perception_mode") == "vendor_polar"
+                        and self.sources.distance <= before["stop_distance_m"]):
+                    self.session.feedback = 11
         self.frames(1)
+        if self.sources.distance < previous_distance:
+            self.sources.sensors["vehicle"].update(received_mono=self.clock(), left_speed_raw=20, right_speed_raw=20)
         self.controller.tick()
         for thread in list(self.controller.stop_threads):
             thread.join(timeout=.5)

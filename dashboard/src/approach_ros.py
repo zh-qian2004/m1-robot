@@ -19,17 +19,21 @@ BUSINESS_PARAMETER_NAMES = ("is_on_car", "is_on_charger", "is_charging", "in_aud
 
 class _BusinessParameterPoller:
     """Read-only 1 Hz query, independent deadline, no overlapping generations."""
-    def __init__(self, owner, client, request_factory, timeout_seconds=.8):
+    def __init__(self, owner, client, request_factory, timeout_seconds=.8, *, reset_client=None):
         self.owner, self.client, self.request_factory = owner, client, request_factory
+        self.reset_client = reset_client
         self.clock = owner.clock
         self.timeout = timeout_seconds
         self.lock = threading.RLock()
         self.generation = 0
         self.pending = None
         self.next_request = 0.
+        self.next_recovery = 0.
         self.closed = False
         self.metrics = {"requests":0, "accepted":0, "timeouts":0, "rejected":0, "late_responses":0,
-                        "last_error":None, "last_request_started_mono":None, "last_response_received_mono":None}
+                        "last_error":None, "last_request_started_mono":None, "last_response_received_mono":None,
+                        "consecutive_timeouts":0, "client_recreations":0, "recovery_errors":0,
+                        "last_recovery_mono":None}
 
     def tick(self):
         with self.lock:
@@ -40,6 +44,7 @@ class _BusinessParameterPoller:
                 expired = self.pending
                 self.pending = None
                 self.metrics["timeouts"] += 1
+                self.metrics["consecutive_timeouts"] += 1
                 self.metrics["last_error"] = "business_parameter_timeout"
                 # This only cancels the local future; no ROS cancellation/setting is sent.
                 if expired["future"] is not None:
@@ -47,6 +52,20 @@ class _BusinessParameterPoller:
             if self.pending is not None or now < self.next_request:
                 return
             self.next_request = now + 1.
+            # A restarted vendor node can leave a discovered client unresponsive.
+            # Recreate it on the executor thread, outside a response callback.
+            if (self.reset_client is not None and self.metrics["consecutive_timeouts"] >= 3
+                    and now >= self.next_recovery):
+                self.next_recovery = now + 10.
+                self.metrics["last_recovery_mono"] = now
+                try:
+                    self.client = self.reset_client(self.client)
+                    self.metrics["client_recreations"] += 1
+                    self.metrics["consecutive_timeouts"] = 0
+                except Exception as exc:
+                    self.metrics["recovery_errors"] += 1
+                    self.metrics["last_error"] = "business_parameter_client_recovery_failed: "+str(exc)
+                    return
             if not self.client.service_is_ready():
                 self.metrics["last_error"] = "business_parameter_service_unavailable"
                 return
@@ -75,10 +94,12 @@ class _BusinessParameterPoller:
             now = self.clock()
             if not _finite(now) or now < query["started"] or now >= query["deadline"]:
                 self.metrics["timeouts"] += 1
+                self.metrics["consecutive_timeouts"] += 1
                 self.metrics["last_error"] = "business_parameter_response_outside_deadline"
                 return
             try:
                 values = list(future.result().values)
+                self.metrics["consecutive_timeouts"] = 0
                 if len(values) != len(BUSINESS_PARAMETER_NAMES):
                     raise ValueError("expected exactly seven values")
                 # The installed vendor node declares all seven as INTEGER (type=2).
@@ -97,7 +118,9 @@ class _BusinessParameterPoller:
     def snapshot(self):
         with self.lock:
             return {**self.metrics, "pending":self.pending is not None, "service":"/business/get_parameters",
-                    "parameter_names":list(BUSINESS_PARAMETER_NAMES), "interval_seconds":1., "timeout_seconds":self.timeout}
+                    "parameter_names":list(BUSINESS_PARAMETER_NAMES), "interval_seconds":1., "timeout_seconds":self.timeout,
+                    "client_recovery_enabled":self.reset_client is not None,
+                    "recovery_timeout_threshold":3, "recovery_interval_seconds":10.}
 
     def close(self):
         with self.lock:
@@ -212,6 +235,7 @@ class ApproachRosTransport:
         self.config = config or {}
         self.clock = clock
         self.lock = threading.RLock()
+        self.camera_header_received = threading.Condition(self.lock)
         self.backend_factory = backend_factory or _RosBackend
         self.backend = None
         self.error = None
@@ -245,6 +269,7 @@ class ApproachRosTransport:
     def close(self):
         with self.lock:
             self.closed = True
+            self.camera_header_received.notify_all()
         cancellation = self.cancel()
         deadline = time.monotonic() + (1 if cancellation["requested"] else 0)
         while time.monotonic() < deadline:
@@ -283,6 +308,7 @@ class ApproachRosTransport:
                 self.vehicle_history.append(copy.deepcopy(value))
             elif key == "camera_source_header":
                 self.camera_source_headers.append(copy.deepcopy(value))
+                self.camera_header_received.notify_all()
             elif key in ("head", "scan"):
                 history = self.head_history if key == "head" else self.scan_history
                 history.append(copy.deepcopy(value))
@@ -343,6 +369,13 @@ class ApproachRosTransport:
             "topic": self.config.get("camera_source_topic", "/camera/image_nv12"),
             "sequence_origin": "local_ROS_message_receive; frame_id retained verbatim, not assumed to be a sequence",
             "image_data_accessed": False})
+
+    def head_sample(self, *, at_or_before=None):
+        with self.lock:
+            if at_or_before is None:
+                return dict(self.cache.get("head") or {})
+            return dict(next((sample for sample in reversed(self.head_history)
+                              if sample["received_mono"] <= at_or_before), {}))
 
     def observe_head(self, data):
         if len(data) < 4 or not all(_finite(x) for x in data[:4]):
@@ -442,6 +475,21 @@ class ApproachRosTransport:
             return {"available": False, "reason": "ros_unavailable"}
         return self.backend.lookup_transform(target_frame, source_frame, stamp_seconds)
 
+    def collect_camera_source_header(self):
+        """Enable temporary ROS receipt and wait briefly for a new frame header."""
+        with self.camera_header_received:
+            if self.closed or self.backend is None:
+                return False
+            previous = self.sequences.get("camera_source_header", 0)
+        if not self.backend.request_camera_source_headers():
+            return False
+        with self.camera_header_received:
+            self.camera_header_received.wait_for(
+                lambda: self.closed or self.sequences.get("camera_source_header", 0) > previous,
+                timeout=1.,
+            )
+            return self.sequences.get("camera_source_header", 0) > previous
+
     def sensor_snapshot(self, *, include_transforms=True, include_histories=True,
                         include_geometry_history=False):
         with self.lock:
@@ -480,6 +528,12 @@ class ApproachRosTransport:
         )
         result["odometry_start_policy"] = "optional before native Full start; require fresh odometry after start for travel monitoring"
         return result
+
+    def motion_ros_online(self):
+        if self.backend is None:
+            return False
+        online = getattr(self.backend, "motion_ros_online", None)
+        return online() if online is not None else self.backend.discovery().get("ros_online") is True
 
     def status(self):
         discovery = self.backend.discovery() if self.backend is not None else {"ros_online": False, "nav_server_available": False}
@@ -523,7 +577,7 @@ class ApproachRosTransport:
                 "microphone_to_base_verified": self.config.get("microphone_to_base_verified") is True,
                 "goal": goal, "closed": self.closed}
 
-    def navigate(self, goalmap, timeout=2):
+    def navigate(self, goalmap, timeout=2, *, owner_id=None):
         if (not isinstance(goalmap, dict) or goalmap.get("frame_id", "map") != "map"
                 or not all(_finite(goalmap.get(key)) for key in ("x", "y", "yaw"))):
             raise ApproachTransportError("invalid_goal", "Expected finite map-frame x, y and yaw", 422)
@@ -533,24 +587,36 @@ class ApproachRosTransport:
         with self.lock:
             if self.goal is not None and self.goal["state"] not in ("succeeded", "aborted", "canceled", "rejected", "failed"):
                 raise ApproachTransportError("navigation_busy", "This transport already owns a goal")
-            self.goal = {"id": uuid.uuid4().hex, "state": "requesting", "accepted": None,
-                         "goal": copy.deepcopy(goalmap), "arrival_confirmed": False}
+            goal = {"id": uuid.uuid4().hex, "state": "requesting", "accepted": None,
+                    "goal": copy.deepcopy(goalmap), "arrival_confirmed": False, "owner_id": owner_id}
+            self.goal = goal
             self.goal_handle = None
             self.cancel_when_accepted = False
-            identifier = self.goal["id"]
-        self.backend.navigate(goalmap, identifier)
+        try:
+            self.backend.navigate(goalmap, goal["id"])
+        except Exception as error:
+            with self.lock:
+                goal.update(state="failed", error=str(error))
+            raise
         deadline = time.monotonic() + max(0, min(float(timeout), 2))
         while time.monotonic() < deadline:
             with self.lock:
-                if self.goal["state"] != "requesting":
+                if goal["state"] != "requesting":
                     break
             time.sleep(.01)
         with self.lock:
-            return copy.deepcopy(self.goal)
+            return copy.deepcopy(goal)
 
-    def cancel(self):
+    def navigation_snapshot(self, owner_id):
         with self.lock:
-            if self.goal is None or self.goal["state"] in ("succeeded", "aborted", "canceled", "rejected", "failed"):
+            if self.goal is not None and self.goal.get("owner_id") == owner_id:
+                return copy.deepcopy(self.goal)
+            return None
+
+    def cancel(self, *, owner_id=None):
+        with self.lock:
+            if (self.goal is None or (owner_id is not None and self.goal.get("owner_id") != owner_id)
+                    or self.goal["state"] in ("succeeded", "aborted", "canceled", "rejected", "failed")):
                 return {"requested": False, "confirmed": False, "reason": "no_owned_active_goal"}
             self.cancel_when_accepted = True
             handle = self.goal_handle
@@ -593,7 +659,7 @@ class ApproachRosTransport:
 
 
 class _RosBackend:
-    """One private rclpy Context/executor; no default-context shutdown or enable calls."""
+    """Keep wheel, head and business feedback off the geometry executor."""
     def __init__(self, owner):
         self.owner = owner
         self.config = owner.config
@@ -601,8 +667,12 @@ class _RosBackend:
         self.stopping = threading.Event()
         self.thread = None
         self.node = None
+        self.feedback_node = self.feedback_executor = self.feedback_thread = None
+        self.feedback_error = None
         self.context = None
         self.lifecycle = None
+        self.camera_source_subscription = None
+        self.camera_source_deadline = None
 
     def start(self):
         import rclpy
@@ -627,13 +697,18 @@ class _RosBackend:
         self.node = rclpy.create_node("dashboard_approach_"+uuid.uuid4().hex[:8], context=self.context)
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
+        self.feedback_node = rclpy.create_node("dashboard_approach_feedback", context=self.context)
+        self.feedback_executor = SingleThreadedExecutor(context=self.context)
+        self.feedback_executor.add_node(self.feedback_node)
         self.buffer = Buffer(cache_time=Duration(seconds=3), node=self.node)
         self.listener = TransformListener(self.buffer, self.node, spin_thread=False)
         self.action = ActionClient(self.node, StartToNavigation, self.config.get("nav_action", "/start_to_navigation"))
         self.lifecycle_client = self.node.create_client(GetState, "/navigator_wrapper/get_state")
         self.GetState = GetState
-        self.business_parameter_client = self.node.create_client(GetParameters, "/business/get_parameters")
-        self.business_poller = _BusinessParameterPoller(self.owner, self.business_parameter_client, GetParameters.Request)
+        self.business_parameter_client = self.feedback_node.create_client(GetParameters, "/business/get_parameters")
+        self.business_poller = _BusinessParameterPoller(
+            self.owner, self.business_parameter_client, GetParameters.Request,
+            reset_client=lambda client:self._replace_business_parameter_client(client, GetParameters))
         self.lidar_enable_client = self.node.create_client(Trigger, "/lidar_enable")
         recovery = self.config.get("lidar_recovery") or {}
         self.lidar_recovery = _LidarRecovery(
@@ -643,6 +718,7 @@ class _RosBackend:
             timeout_seconds=recovery.get("timeout_seconds", 2.),
             startup_grace_seconds=recovery.get("startup_grace_seconds", 2.))
         best = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         def stamp(message):
             return {"stamp_seconds": message.header.stamp.sec + message.header.stamp.nanosec/1e9,
@@ -657,6 +733,8 @@ class _RosBackend:
             # Never inspect or copy m.data: only preserve the source identity and time.
             self.owner.observe_camera_source_header(frame_id=m.header.frame_id, width=m.width,
                 height=m.height, encoding=m.encoding, **stamp(m))
+        self.camera_source_spec = (Image, self.config.get("camera_source_topic", "/camera/image_nv12"),
+                                   camera_source_header, best)
         def pose(m):
             p, q = m.pose.position, m.pose.orientation
             self.owner.observe_pose(frame_id=m.header.frame_id, position=[p.x,p.y,p.z], quaternion=[q.x,q.y,q.z,q.w], **stamp(m))
@@ -674,21 +752,61 @@ class _RosBackend:
         self.subscriptions = [self.node.create_subscription(cls, topic, callback, qos) for cls, topic, callback, qos in (
             (LaserScan, self.config.get("scan_topic", "/HardwareLidar_topic"), scan, best),
             (CameraInfo, self.config.get("camera_info_topic", "/camera/camera_info"), camera, best),
-            (Image, self.config.get("camera_source_topic", "/camera/image_nv12"), camera_source_header, best),
             (PoseStamped, "/tracked_pose", pose, best), (OccupancyGrid, "/map", grid, latched),
-            (Odometry, self.config.get("odom_topic", "/odom_combined"), odometry, best),
-            (VehicleFeedback, "/HardwareVehicleFeedback_topic", lambda m:self.owner.observe_vehicle(list(m.data)), best),
-            (HeadPosition, "/HardwareHeadPosition_topic", lambda m:self.owner.observe_head(list(m.data)), best),
-            (String, "/BusinessAppRpt_topic", lambda m:self.owner.observe_business(m.data), best))]
+            (Odometry, self.config.get("odom_topic", "/odom_combined"), odometry, best))]
+        self.feedback_subscriptions = [
+            self.feedback_node.create_subscription(VehicleFeedback, "/HardwareVehicleFeedback_topic",
+                lambda m: self.owner.observe_vehicle(m.data), latest),
+            self.feedback_node.create_subscription(HeadPosition, "/HardwareHeadPosition_topic",
+                lambda m: self.owner.observe_head(m.data), latest),
+            self.feedback_node.create_subscription(String, "/BusinessAppRpt_topic",
+                lambda m: self.owner.observe_business(m.data), best),
+        ]
         self.next_lifecycle = 0
         self.thread = threading.Thread(target=self._spin, name="approach-private-ros", daemon=True)
+        self.feedback_thread = threading.Thread(target=self._spin_feedback, name="approach-feedback-ros", daemon=True)
+        self.feedback_thread.start()
         self.thread.start()
+
+    def _replace_business_parameter_client(self, previous, service_type):
+        replacement = self.feedback_node.create_client(service_type, "/business/get_parameters")
+        try:
+            self.feedback_node.destroy_client(previous)
+        except Exception:
+            self.feedback_node.destroy_client(replacement)
+            raise
+        self.business_parameter_client = replacement
+        return replacement
+
+    def request_camera_source_headers(self):
+        with self.lock:
+            if self.stopping.is_set() or self.thread is None or not self.thread.is_alive():
+                return False
+            self.camera_source_deadline = self.owner.clock() + 3.
+            return True
+
+    def _update_camera_source_subscription(self):
+        # Only the geometry executor creates or destroys this subscription.
+        if self.camera_source_deadline is None:
+            return
+        if self.owner.clock() < self.camera_source_deadline:
+            if self.camera_source_subscription is None:
+                try:
+                    self.camera_source_subscription = self.node.create_subscription(*self.camera_source_spec)
+                except Exception as error:
+                    self.camera_source_deadline = None
+                    self.node.get_logger().warning(f"Camera source diagnostic subscription failed: {error}")
+        else:
+            if self.camera_source_subscription is not None:
+                self.node.destroy_subscription(self.camera_source_subscription)
+                self.camera_source_subscription = None
+            self.camera_source_deadline = None
 
     def _spin(self):
         while not self.stopping.is_set():
             try:
                 with self.lock:
-                    self.business_poller.tick()
+                    self._update_camera_source_subscription()
                     self.lidar_recovery.tick()
                     if time.monotonic() >= self.next_lifecycle and self.lifecycle_client.service_is_ready():
                         self.next_lifecycle = time.monotonic()+2
@@ -701,15 +819,32 @@ class _RosBackend:
                 self.owner.error = str(error)
                 self.stopping.wait(.1)
 
+    def _spin_feedback(self):
+        while not self.stopping.is_set() and self.context.ok():
+            try:
+                self.business_poller.tick()
+                self.feedback_executor.spin_once(timeout_sec=.025)
+                self.feedback_error = None
+            except Exception as error:
+                self.feedback_error = str(error)
+                self.stopping.wait(.1)
+
+    def motion_ros_online(self):
+        return (self.feedback_thread is not None and self.feedback_thread.is_alive()
+                and self.context.ok() and not self.stopping.is_set())
+
     def discovery(self):
-        if self.node is None:
+        if self.node is None or self.feedback_node is None:
             return {"ros_online": False, "nav_server_available": False}
         with self.lock:
             return {"ros_online": not self.stopping.is_set(), "nav_server_available": self.action.server_is_ready(),
                     "navigation_lifecycle": self.lifecycle,
                     "scan_publishers": self.node.count_publishers(self.config.get("scan_topic", "/HardwareLidar_topic")),
                     "pose_publishers": self.node.count_publishers("/tracked_pose"), "map_publishers": self.node.count_publishers("/map"),
+                    "camera_source_subscription_active": self.camera_source_subscription is not None,
                     "context_isolated": True, "domain_id": int(self.config.get("domain_id", 0)),
+                    "motion_feedback_node": self.feedback_node.get_name(),
+                    "motion_feedback_online": self.motion_ros_online(), "motion_feedback_error": self.feedback_error,
                     "business_parameter_poll": self.business_poller.snapshot(),
                     "lidar_recovery": self.lidar_recovery.snapshot()}
 
@@ -756,7 +891,8 @@ class _RosBackend:
                     self.cancel(handle)
         except Exception as error:
             with self.owner.lock:
-                self.owner.goal.update(state="failed", error=str(error))
+                if self.owner.goal is not None and self.owner.goal["id"] == identifier:
+                    self.owner.goal.update(state="failed", error=str(error))
 
     def _result(self, future, identifier):
         try:
@@ -769,7 +905,8 @@ class _RosBackend:
                     message=str(response.result.message), arrival_confirmed=False)
         except Exception as error:
             with self.owner.lock:
-                self.owner.goal.update(state="failed", error=str(error))
+                if self.owner.goal is not None and self.owner.goal["id"] == identifier:
+                    self.owner.goal.update(state="failed", error=str(error))
 
     def cancel(self, handle):
         with self.owner.lock:
@@ -790,6 +927,13 @@ class _RosBackend:
             self.lidar_recovery.close()
         if self.thread:
             self.thread.join(timeout=2)
+        if self.feedback_thread:
+            self.feedback_thread.join(timeout=2)
+        if self.feedback_executor is not None:
+            self.feedback_executor.shutdown(timeout_sec=1)
+        if self.feedback_node is not None:
+            self.feedback_node.destroy_node()
+            self.feedback_node = None
         if self.node is not None:
             self.executor.remove_node(self.node)
             self.node.destroy_node()

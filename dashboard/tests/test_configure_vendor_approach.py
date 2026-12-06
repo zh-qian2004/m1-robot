@@ -51,10 +51,10 @@ class VendorConfigurationTests(unittest.TestCase):
             "data_source.enable_head_buffer_stop_", "head_only.startup_head_pitch_cmd_",
             "head_plan.startup_head_pitch_cmd_"})
 
-    def test_plan_default_distance_does_not_restore_old_eighty_centimetres(self):
+    def test_plan_default_distance_preserves_fifty_centimetres(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "planner.yaml"
-            original, _, _ = config.prepare(SOURCE + HEAD_PROFILES, .3, head_pitch=25)
+            original, _, _ = config.prepare(SOURCE + HEAD_PROFILES, .5, head_pitch=25)
             path.write_bytes(original)
             output = io.StringIO()
             with mock.patch("sys.argv", ["configure-vendor-approach.py", "plan", "--config", str(path),
@@ -62,7 +62,7 @@ class VendorConfigurationTests(unittest.TestCase):
                 self.assertEqual(config.main(), 0)
             report = json.loads(output.getvalue())
             self.assertEqual(report["changes"], [])
-            self.assertEqual(report["expected_parameters"]["data_source.stop_hold_distance_threshold_"], .3)
+            self.assertEqual(report["expected_parameters"]["data_source.stop_hold_distance_threshold_"], .5)
             self.assertEqual(path.read_bytes(), original)
 
     def test_optional_head_pitch_preserves_yaw_and_realign_parameters(self):

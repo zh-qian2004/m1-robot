@@ -1,0 +1,8 @@
+{
+  "upstreamRepository": "https://github.com/QwenAudio/qwen-audio-agent",
+  "upstreamBaseCommit": "a9f4478da8df400d04facbb099ac2933ce8b11bc",
+  "sourceForkCommit": "fa277037117deb90aac4dc132f099010f2f52762",
+  "capturedFromForkWorkingTree": true,
+  "scope": "Robot edge runtime source snapshot; M1-specific overlays are maintained in m1-robot",
+  "license": "Apache-2.0"
+}

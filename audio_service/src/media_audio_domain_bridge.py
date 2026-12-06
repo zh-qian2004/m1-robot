@@ -25,6 +25,7 @@ class MediaAudioDomainBridge:
     ):
         cfg = config or {}
         self.enabled = bool(cfg.get("enabled", False))
+        self.relay_vendor_wake_events = bool(cfg.get("relay_vendor_wake_events", True))
         self.host_runtime = host_runtime
         self.domain_id = int(cfg.get("domain_id", 43))
         self.qos_depth = max(1, int(cfg.get("qos_depth", 100)))
@@ -97,6 +98,10 @@ class MediaAudioDomainBridge:
             (self.host_runtime, self.media_runtime, String, "/SystemWiFiStatus"),
         )
         for source, target, message_type, topic in routes:
+            # Without the cloud dialogue plugin, the vendor wake callback reads
+            # an undeclared ws_connected parameter and aborts the business node.
+            if topic == "/audio/kw_detect" and not self.relay_vendor_wake_events:
+                continue
             key = f"{source.node_name}->{target.node_name}:{topic}"
             self._stats[key] = 0
             publisher = target.create_publisher(message_type, topic, qos)
@@ -258,6 +263,7 @@ class MediaAudioDomainBridge:
             pending = len(self._pending_services)
         return {
             "enabled": self.enabled,
+            "relay_vendor_wake_events": self.relay_vendor_wake_events,
             "started": self._started,
             "private_domain_id": self.domain_id,
             "error": self._error,

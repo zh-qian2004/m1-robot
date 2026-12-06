@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import socket
 import os
 import queue
 import threading
@@ -21,6 +22,8 @@ from localization.recording import RawRecorder, RecordingError
 from localization.profile_config import load_configured_profile
 from localization.calibration_quality import evaluate_calibration, template_quality, assess_model_quality, SCHEMA as QUALITY_SCHEMA
 from localization.recent_observation import RecentObservation
+from localization.vendor_doa import VendorDoa, recent_observation as vendor_recent_observation
+from shared_audio_window import LOOPBACK, SAMPLE_RATE, WINDOW_MS, WINDOW_SAMPLES, SharedAudioWindow, window_id
 
 LOG = logging.getLogger("audio_service.localization")
 
@@ -49,6 +52,17 @@ class LocalizationService:
         self.recent = RecentObservation(self.config.get("recent_observation_max_age_ms", 3000), clock=clock)
         self.capture = capture_factory(self.config.get("capture", {}))
         self.recorder = RawRecorder(root, clock=clock)
+        shared = self.config.get("shared_speaker_window", {})
+        self._shared_window_port = int(shared["port"]) if shared.get("enabled") is True else None
+        self._shared_window_channel = int(shared.get("channel", 0))
+        self._shared_window_socket = None
+        self._last_shared_window_mono = float("-inf")
+        vendor_config = self.config.get("vendor_doa", {})
+        self.vendor_doa = None
+        self.vendor_doa_status = {}
+        if vendor_config.get("enabled") is True:
+            self.vendor_doa = VendorDoa(self.config.get("capture", {}),
+                                        vendor_config.get("min_level_dbfs", -62))
         if localizer_factory is None:
             from localization.dsp import Localizer
             localizer_factory = Localizer
@@ -87,6 +101,8 @@ class LocalizationService:
                         "raw_recording_skipped_chunks": 0,
                         "sequence_gaps": 0, "out_of_order_chunks": 0,
                         "invalid_timestamp_chunks": 0, "stale_chunks": 0}
+        if self._shared_window_port is not None:
+            self.metrics.update(shared_windows_sent=0, shared_window_send_errors=0)
         self._last_sequence = None
         self._capture_watermark = None
         self._capture_reset_pending = False
@@ -149,6 +165,12 @@ class LocalizationService:
                               steering_fingerprint_model=copy.deepcopy(self.fingerprint_model),
                               estimate_elevation=False,
                               geometry_version=model.get("geometry_version", "empirical-cross-spectrum-v1"))
+                if self._shared_window_port is not None:
+                    chunks, remainder = divmod(WINDOW_SAMPLES, result["frame_samples"])
+                    if remainder or result["sample_rate"] != SAMPLE_RATE:
+                        raise ValueError("shared speaker window must contain whole 16 kHz capture chunks")
+                    result["fingerprint_smoothing_frames"] = chunks
+                    result["shared_speaker_column"] = result["channel_indices"].index(self._shared_window_channel)
             elif model.get("mode") == "geometry_2d":
                 result.update(calibrated=True, calibration_templates=[],
                               microphones_m=copy.deepcopy(model["microphones_m"]),
@@ -331,6 +353,10 @@ class LocalizationService:
         if self.threads:
             return
         self.stop_event.clear()
+        if self._shared_window_port is not None:
+            self._shared_window_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._shared_window_socket.setblocking(False)
+            self._last_shared_window_mono = float("-inf")
         if hasattr(self.capture, "set_raw_observer"):
             self.capture.set_raw_observer(self.recorder.feed)
         for target, name in ((self._worker_loop, "localization-worker"),
@@ -350,6 +376,13 @@ class LocalizationService:
             thread.join(timeout=3)
         self.threads = []
         self.recent.invalidate("service_stopped")
+        with self.processing_lock:
+            if self._shared_window_socket is not None:
+                self._shared_window_socket.close()
+                self._shared_window_socket = None
+            if self.vendor_doa:
+                self.vendor_doa.reset()
+                self.vendor_doa_status = {}
         with self.lock:
             if self.collecting:
                 self.last_capture = self._capture_public(self.collecting)
@@ -383,7 +416,7 @@ class LocalizationService:
                     self.metrics["queue_dropped_chunks"] += 1
 
     def _read_playback(self):
-        url = self.playback_config.get("url", "http://127.0.0.1:8091/api/audio/status")
+        url = self.playback_config.get("url", "http://127.0.0.1:8091/api/audio/playback")
         with urllib.request.urlopen(url, timeout=0.6) as response:
             payload = json.load(response)
         arbiter = payload.get("playback") or payload.get("output", {}).get("arbiter")
@@ -422,6 +455,29 @@ class LocalizationService:
         if now < self.playback_until:
             return "playback_tail"
         return None
+
+    def _offer_shared_window(self, result, captured):
+        if (self._shared_window_socket is None
+                or not (result.get("estimator_version") or "").startswith("cross-spectrum-fingerprint-v2:")
+                or result.get("analysis_window_frames") != WINDOW_SAMPLES):
+            return
+        result["analysis_window"]["window_id"] = window_id(captured)
+        if result.get("valid") is True:
+            result["analysis_window"]["azimuth_deg"] = result["candidate_azimuth_deg"]
+        if (result.get("valid") is not True or result.get("speech_active") is not True
+                or self.model_errors or captured - self._last_shared_window_mono < WINDOW_MS / 1000):
+            return
+        pcm = self.localizer.shared_window_pcm(WINDOW_SAMPLES)
+        if pcm is None:
+            return
+        packet = SharedAudioWindow(captured, result["analysis_window"]["azimuth_deg"], pcm)
+        try:
+            self._shared_window_socket.sendto(packet.packet(), (LOOPBACK, self._shared_window_port))
+        except OSError:
+            self.metrics["shared_window_send_errors"] += 1
+            return
+        self._last_shared_window_mono = captured
+        self.metrics["shared_windows_sent"] += 1
 
     def process(self, samples, metadata=None):
         """Process one complete synchronized chunk; also usable with test captures."""
@@ -470,6 +526,16 @@ class LocalizationService:
                 calibration_pass = (self.calibration_localizer
                                     if self.collecting and self.calibration_localizer is not None else None)
             raw_recording = self.recorder.is_active()
+            if self.vendor_doa:
+                try:
+                    if reset_capture_epoch or gap or metadata.get("discontinuity") or blocked or raw_recording or calibration_pass:
+                        self.vendor_doa.reset()
+                        self.vendor_doa_status = {}
+                    if not (blocked or raw_recording or calibration_pass) and now - captured <= self.stale_seconds:
+                        self.vendor_doa_status = self.vendor_doa.process(samples, captured)
+                except (RuntimeError, ValueError) as error:
+                    self.vendor_doa.reset()
+                    self.vendor_doa_status = {"error": str(error)}
             calibration_result = None
             if blocked:
                 result = {"valid": False, "reason": blocked, "azimuth_deg": None,
@@ -539,6 +605,7 @@ class LocalizationService:
                                   candidate_label=None, dsp_processed=False)
                 if result.get("valid") is not True:
                     result.update(azimuth_deg=None, elevation_deg=None, label=None)
+                self._offer_shared_window(result, captured)
                 self.latest = result
                 self.latest_mono = captured
                 self.processing_error = None
@@ -1207,6 +1274,12 @@ class LocalizationService:
             result["recent_observation"] = self.recent.snapshot(capture_online=bool(capture.get("online")),
                 calibrated=self._calibrated() and not self.profile_error and not self.model_errors, profile_id=self.noise_profile_id,
                 processing_version=self.processing_version)
+            if self.vendor_doa:
+                vendor = self.vendor_doa_status
+                paused = blocked or vendor.get("error")
+                if not capture.get("online") or self._capture_reset_pending:
+                    paused = "capture_unavailable"
+                result["vendor_doa"] = {**vendor, "recent_observation": vendor_recent_observation(vendor, paused)}
             if self.profile_error or self.model_errors:
                 result["recent_observation"]["reason"] = "profile_error" if self.profile_error else "model_error"
             span = float(result.get("analysis_window_ms", self.config.get("capture", {}).get("chunk_frames", 1024) / 16))

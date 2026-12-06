@@ -69,7 +69,7 @@ class ProductionGeometryAuditTest(unittest.TestCase):
         self.clock.value = 100.
         self.profile = json.loads((ROOT/"dashboard/data/approach-calibration.json").read_text(encoding="utf-8"))
         self.config = json.loads((ROOT/"dashboard/config/dashboard.json").read_text(encoding="utf-8"))["person_approach"]
-        self.bridge = SimpleNamespace(clock=self.clock, profile=self.profile, bearing=25.,
+        self.bridge = SimpleNamespace(clock=self.clock, profile=self.profile, config=self.config, bearing=25.,
             scenario="arrival", person_visible_at=0., pending_head_pose=None,
             head_yaw_override=None, head_pitch_override=None, change_target_during_recovery=False)
         self.sources = ExternalSources(self.bridge)

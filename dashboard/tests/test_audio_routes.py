@@ -56,6 +56,13 @@ class OfflineDegradationTest(unittest.TestCase):
         self.assertEqual(message["type"], "audio_unavailable")
         self.assertEqual(message["code"], "audio_service_unavailable")
 
+    def test_pcm_client_leaving_before_first_frame_releases_subscription(self):
+        self.offline.http_get = lambda _url, _timeout: {"active": True, "online": True}
+        self.offline.refresh()
+        with self.client.websocket_connect("/ws/audio/pcm"):
+            self.assertEqual(self.offline.snapshot()["stream_clients"], 1)
+        self.assertEqual(self.offline.snapshot()["stream_clients"], 0)
+
     def test_health_exposes_audio_backend_state(self):
         body = self.client.get("/api/health").json()
         self.assertEqual(body["audio"]["backend"], "audio_service")

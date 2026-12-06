@@ -257,7 +257,8 @@ export class ToolCallHandler {
       { status: 'blocked' },
     ), turnId, null, {
       createResponse: !stopped,
-      ...(!stopped ? { response: { tool_choice: 'none' } } : {}),
+      ...(!stopped ? { response: { tool_choice: 'none', instructions:
+        '工具调用已停止。请立即用本轮已有的工具结果给出一次最终解释；结果尚未就绪就说明暂时无法确认，失败则说明原因。不要静默结束，不要继续调用工具，也不要把 pending 或失败说成成功。' } } : {}),
     })
   }
 
@@ -320,7 +321,10 @@ export class ToolCallHandler {
       // Return every result first. One response may contain several concurrent
       // calls, including a mix of built-in and external tools.
       batch.responseRequested = true
-      batch.requiresResultSummary = true
+      // `if_silent` requests a fallback response only when the source response
+      // did not already speak. Its successful receipt is not a required
+      // post-tool summary; failures are promoted below after bounding.
+      batch.requiresResultSummary ||= tool?.policy?.responseOnSuccess !== 'if_silent'
       Object.assign(batch.responseContext, taskId ? { taskId } : {}, responseContext)
       if (responseContext?.consumesTaskNotification && taskId && !batch.taskIds.includes(taskId)) {
         batch.taskIds.push(taskId)
@@ -357,6 +361,11 @@ export class ToolCallHandler {
         )
     const projectedOutput = this.turnCitations?.project(turnId, safeOutput)
       || safeOutput
+    // A policy may suppress a redundant success acknowledgement after the
+    // source response has already spoken. Failures must still be explained.
+    if (batch && (safeOutput?.error === true || safeOutput?.isError === true)) {
+      batch.requiresResultSummary = true
+    }
     if (debug) {
       this.emitToolCallDebug({
         ...debug,
@@ -585,7 +594,8 @@ export class ToolCallHandler {
       turnId,
       turnGeneration: generation,
       requestResponse: false,
-      requiresResultSummary: tool?.policy?.responseOnSuccess !== 'none' && needsToolResultSummary(toolName, args),
+      requiresResultSummary: !['none', 'if_silent'].includes(tool?.policy?.responseOnSuccess)
+        && needsToolResultSummary(toolName, args),
     })
     let failed = false
     try {

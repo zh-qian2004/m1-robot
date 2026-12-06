@@ -5,10 +5,11 @@ import threading
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from approach_ros import (ApproachRosTransport, ApproachTransportError,
-                          _BusinessParameterPoller, _LidarRecovery,
+                          _BusinessParameterPoller, _LidarRecovery, _RosBackend,
                           BUSINESS_PARAMETER_NAMES)
 
 
@@ -74,6 +75,62 @@ class ApproachRosTest(unittest.TestCase):
         self.assertIn("wheel_navigation_not_verified", status["blocking_reasons"])
         self.assertFalse(status["mapping_ready"])
         self.assertEqual(self.transport.backend.calls, [])
+
+    def test_navigation_goal_is_inspected_and_cancelled_by_owner(self):
+        self.ready()
+        pose = {"frame_id": "map", "x": 1., "y": 2., "yaw": .5}
+        goal = self.transport.navigate(pose, owner_id="approach-1")
+        self.assertEqual(goal["goal"], pose)
+        self.assertIsNone(self.transport.navigation_snapshot("other-approach"))
+        self.assertFalse(self.transport.cancel(owner_id="other-approach")["requested"])
+        self.assertEqual(self.transport.navigation_snapshot("approach-1")["state"], "executing")
+        self.assertTrue(self.transport.cancel(owner_id="approach-1")["requested"])
+        self.assertEqual(self.transport.navigation_snapshot("approach-1")["state"], "canceled")
+
+    def test_motion_online_uses_feedback_worker_instead_of_geometry_discovery(self):
+        self.transport.backend.discovery = lambda: self.fail("blocked geometry executor was queried")
+        self.transport.backend.motion_ros_online = lambda: True
+        self.assertTrue(self.transport.motion_ros_online())
+
+    def test_camera_header_subscription_is_lazy_renewed_and_removed(self):
+        backend = _RosBackend(self.transport)
+        backend.thread = NS(is_alive=lambda: True)
+        backend.node = Mock()
+        backend.camera_source_spec = (object(), "/camera/image_nv12", object(), object())
+
+        backend._update_camera_source_subscription()
+        backend.node.create_subscription.assert_not_called()
+        self.assertTrue(backend.request_camera_source_headers())
+        backend._update_camera_source_subscription()
+        backend.node.create_subscription.assert_called_once_with(*backend.camera_source_spec)
+
+        self.clock.value += 2
+        self.assertTrue(backend.request_camera_source_headers())
+        self.clock.value += 2
+        backend._update_camera_source_subscription()
+        backend.node.create_subscription.assert_called_once()
+        backend.node.destroy_subscription.assert_not_called()
+
+        self.clock.value += 1
+        backend._update_camera_source_subscription()
+        backend.node.destroy_subscription.assert_called_once_with(backend.node.create_subscription.return_value)
+        self.assertIsNone(backend.camera_source_subscription)
+
+        self.assertTrue(backend.request_camera_source_headers())
+        backend._update_camera_source_subscription()
+        self.assertEqual(backend.node.create_subscription.call_count, 2)
+
+    def test_cached_header_does_not_count_as_a_fresh_diagnostic_sample(self):
+        def header(frame_id):
+            return self.transport.observe_camera_source_header(frame_id=frame_id, width=640, height=640,
+                encoding="nv12_shm", stamp_seconds=1000, ros_now_seconds=1000)
+
+        header("cached")
+        self.transport.backend.request_camera_source_headers = Mock(return_value=False)
+        self.assertFalse(self.transport.collect_camera_source_header())
+        self.transport.backend.request_camera_source_headers.side_effect = lambda: header("new")
+        self.assertTrue(self.transport.collect_camera_source_header())
+        self.assertEqual(self.transport.sensor_snapshot()["camera_source_header"]["frame_id"], "new")
 
     def test_scan_keeps_raw_angles_unknown_rays_and_header_time(self):
         self.transport.observe_scan([1, float("inf"), float("nan"), .001, 3], frame_id="laser_frame",
@@ -420,6 +477,54 @@ class BusinessParameterPollTest(unittest.TestCase):
         self.poller._response(old_token,old)  # simulate delivery already queued before cancellation
         self.assertEqual(self.owner.sensor_snapshot()['business'],latest)
         self.assertEqual(latest['in_audio_track'],1)
+
+    def test_recreates_stalled_client_and_rejects_its_queued_response(self):
+        replacement=NS(service_is_ready=lambda:True,call_async=self.send)
+        replaced=[]
+        def reset(client):
+            replaced.append(client)
+            return replacement
+        self.poller.reset_client=reset
+        self.poller.tick()
+        old_token=self.poller.pending['token']
+        for _ in range(3):
+            self.clock.value+=1.01
+            self.poller.tick()
+        self.assertEqual(replaced,[self.client])
+        self.assertIs(self.poller.client,replacement)
+        self.assertTrue(all(future.cancelled() for future in self.futures[:3]))
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        current_token=self.poller.pending['token']
+        old=Future();old.set_result(self.response())
+        self.poller._response(old_token,old)
+        self.assertEqual(self.poller.pending['token'],current_token)
+        self.clock.value+=.01
+        self.futures[-1].set_result(self.response(values=[1,0,0,0,0,2,2]))
+        self.assertEqual(self.owner.sensor_snapshot()['business']['is_on_car'],1)
+        self.assertEqual(self.poller.snapshot()['accepted'],1)
+        self.assertEqual(self.poller.snapshot()['client_recreations'],1)
+        self.assertEqual(self.poller.snapshot()['consecutive_timeouts'],0)
+
+    def test_client_recovery_is_rate_limited_when_vendor_remains_unresponsive(self):
+        recovery_times=[]
+        def reset(client):
+            recovery_times.append(self.clock())
+            return NS(service_is_ready=lambda:True,call_async=self.send)
+        self.poller.reset_client=reset
+        self.poller.tick()
+        for _ in range(12):
+            self.clock.value+=1.01
+            self.poller.tick()
+        self.assertEqual(len(recovery_times),1)
+        self.assertNotIn('business',self.owner.sensor_snapshot())
+        self.clock.value+=1.01
+        self.poller.tick()
+        self.assertEqual(len(recovery_times),2)
+        self.assertGreaterEqual(recovery_times[1]-recovery_times[0],10.)
+        self.poller.close()
+        self.clock.value+=20
+        self.poller.tick()
+        self.assertEqual(len(recovery_times),2)
 
     def test_response_after_deadline_without_tick_and_close_are_not_fresh(self):
         self.poller.tick()

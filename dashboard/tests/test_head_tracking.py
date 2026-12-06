@@ -822,6 +822,67 @@ class VisualFastPathTest(unittest.TestCase):
         self.assertGreater(evidence["head_settled_mono"], result["started_mono"])
         self.assertGreater(evidence["received_monotonic"], evidence["head_settled_mono"])
 
+    def test_current_view_selects_person_nearest_center_without_starting_vendor_search(self):
+        def vision():
+            result = self.vision()
+            people = result["result"]["tracks"]
+            if people:
+                people[0]["bbox_normalized"] = {"x1": .1, "y1": .3, "x2": .3, "y2": .7}
+                people.append({**people[0], "track_id": 99,
+                               "bbox_normalized": {"x1": .4, "y1": .3, "x2": .6, "y2": .7}})
+            return result
+
+        self.f.controller.search_vision = vision
+        result = self.f.search()
+        self.assertEqual(result["evidence_source"], "current_view_visual")
+        self.assertEqual(result["visual_evidence"]["track_id"], 99)
+        self.assertEqual(result["visual_evidence"]["person_selection"], "image_center")
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
+    def test_current_view_only_accepts_stable_current_pitch_without_moving_head(self):
+        self.f.pose["head_pitch"] = 12.
+        result = self.f.search(current_view_only=True)
+        self.assertTrue(result["person_observed"])
+        self.assertEqual(result["evidence_source"], "current_view_visual")
+        self.assertEqual(result["visual_evidence"]["head_pitch_deg"], 12.)
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
+    def test_current_view_only_waits_for_frame_after_head_settles(self):
+        def sparse_vision():
+            result = self.vision()
+            # Reproduce the live failure: the last frame before the quiet
+            # timer expires arrived just before the head stability marker.
+            received = min(self.f.now-.01, 100.2) if self.f.now < 101. else 101.
+            result["result"].update(
+                source_frame_sequence=round(received*100),
+                received_monotonic=received,
+            )
+            return result
+
+        self.f.controller.search_vision = sparse_vision
+        result = self.f.search(current_view_only=True)
+
+        self.assertTrue(result["person_observed"])
+        self.assertGreaterEqual(result["visual_evidence"]["received_monotonic"], 101.)
+        self.assertGreater(result["visual_evidence"]["received_monotonic"],
+                           result["visual_evidence"]["head_settled_mono"])
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
+    def test_current_view_only_failure_never_starts_vendor_or_sweep(self):
+        self.f.people = 0
+        self.f.transport.data.update(active=True, owns_session=False,
+                                     full_tracking_active=True)
+        result = self.f.search(current_view_only=True)
+        self.assertTrue(result["completed"])
+        self.assertFalse(result["person_observed"])
+        self.assertEqual(result["reason"], "current_view_person_unavailable")
+        self.assertFalse(result["vendor_started"])
+        self.assertEqual(self.f.transport.calls, [])
+        self.assertEqual(self.f.moves, [])
+
     def test_visual_hit_while_vendor_feedback_still_six_stops_and_revalidates(self):
         self.concurrent()
         result = self.f.search()

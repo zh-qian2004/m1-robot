@@ -470,6 +470,18 @@ class MotionStateTests(unittest.TestCase):
         self.assertEqual(robot["locomotion_mode"], "walking")
         self.assertFalse(robot["wheel_speed_applicable"])
 
+    def test_joint_change_does_not_confirm_cart_motion(self):
+        definition = next(item for item in COMMAND_CONFIG["commands"] if item["id"] == "move_forward")
+        parked = self.observation(is_on_car=1, left_wheel_speed=0, right_wheel_speed=0)
+        self.state.update_observation(parked, now=0.)
+        self.state.begin(definition, "req-1", str(uuid.uuid4()), "test", now_mono=0.)
+        self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.)
+        shifted = {**parked, "joint_angles": [5.] + [0.] * 19, "control_mode": 1}
+        self.state.tick(shifted, now_mono=.2)
+        self.assertNotEqual(self.state.command["observation_result"], "observed_moving")
+        self.state.tick({**shifted, "left_wheel_speed": 120}, now_mono=.4)
+        self.assertEqual(self.state.command["observation_result"], "observed_moving")
+
     def test_nonzero_wheel_feedback_selects_wheeled_mode(self):
         self.state.update_observation(
             self.observation(control_mode=1, left_wheel_speed=120, right_wheel_speed=118),
@@ -499,22 +511,23 @@ class MotionStateTests(unittest.TestCase):
         self.assertEqual(self.state.hold_expired(now_mono=0.2), None)
         self.assertEqual(self.state.hold_expired(now_mono=0.3), "req-1")
 
-    def test_stop_before_motion_waits_for_delayed_motion(self):
+    def test_stop_acceptance_completes_hold_without_waiting_for_delayed_telemetry(self):
         definition, _ = self.begin()
         self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.0)
         self.state.mark_stop_accepted(vendor_response("stop-1"), now_mono=0.1)
-        self.assertEqual(self.state.command["phase"], "observing")
-        self.assertEqual(self.state.command["observation_result"], "pending")
-        self.state.tick(self.observation(left_wheel_speed=80, right_wheel_speed=82), now_mono=1.0)
-        self.assertEqual(self.state.command["phase"], "observed_running")
-
-    def test_stop_before_unobserved_motion_times_out_truthfully(self):
-        definition, _ = self.begin()
-        self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.0)
-        self.state.mark_stop_accepted(vendor_response("stop-1"), now_mono=0.1)
-        self.state.tick(self.observation(), now_mono=8.5)
-        self.assertEqual(self.state.command["phase"], "timed_out")
+        self.assertEqual(self.state.command["phase"], "completed")
+        self.assertEqual(self.state.command["stop_confirmation"], "vendor_accepted")
         self.assertEqual(self.state.command["observation_result"], "not_confirmed")
+        self.assertFalse(self.state.is_busy())
+
+    def test_observed_movement_is_preserved_when_vendor_accepts_stop(self):
+        definition, _ = self.begin()
+        self.state.mark_vendor_accepted(vendor_response("req-1"), now_mono=0.0)
+        self.state.tick(self.observation(left_wheel_speed=80, right_wheel_speed=82), now_mono=0.05)
+        self.state.mark_stop_accepted(vendor_response("stop-1"), now_mono=0.1)
+        self.assertEqual(self.state.command["phase"], "completed")
+        self.assertEqual(self.state.command["observation_result"], "observed_moving")
+        self.assertIsNotNone(self.state.command["motion_observed_at"])
 
     def test_stop_cancels_workflow_and_releases_command_slot(self):
         definition = next(item for item in COMMAND_CONFIG["commands"]

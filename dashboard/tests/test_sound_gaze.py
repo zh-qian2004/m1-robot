@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,21 +17,13 @@ class Clock:
 
 
 class SoundGazeTest(unittest.TestCase):
-    def test_vendor_direction_moves_head_from_one_current_event(self):
-        self.sound = {"recent_observation": {
-            "available": True, "observation_id": "vendor-1", "azimuth_deg": 32,
-            "age_ms": 25, "source": "vendor_kw_detect"}}
-        self.controller.tick()
-        self.assertEqual(len(self.moves), 1)
-        self.assertEqual((self.moves[0]["yaw"], self.moves[0]["pitch"]), (12, 25))
-
     def setUp(self):
         self.clock = Clock()
         self.sound = {"recent_observation": {"available": False}}
         self.pose = {"head_yaw": 0.0, "head_pitch": -28.0,
                      "ages": {"head": 0.05}, "fall_state": 0,
                      "emergency": False, "command": {}}
-        self.control = {"approach_active": False, "head_owner": {}}
+        self.control = {"approach_state": "idle", "head_owner": {}, "fullplan_owner": {}}
         self.playback = False
         self.moves = []
         self.controller = SoundGazeController(
@@ -46,6 +39,86 @@ class SoundGazeTest(unittest.TestCase):
             "available": True, "observation_id": identifier,
             "azimuth_deg": angle, "age_ms": age,
             "source": "cross_spectrum_fingerprint", "quality_score": .8}}
+
+    def speaker_event(self, speaker="target", angle=30):
+        return {
+            "type": "speaker.identity.localized_candidate",
+            "status": "candidate",
+            "speaker_id": speaker,
+            "audio_timing_source": "alsa_shared_capture",
+            "audio_end_captured_mono": self.clock.value - .03,
+            "window_id": f"array:{self.clock.value - .03:.9f}",
+            "azimuth_deg": angle,
+            "confidence": .61,
+        }
+
+    def test_selected_voice_uses_its_window_and_ignores_generic_doa_and_other_people(self):
+        self.controller.max_step_deg = 76
+        self.controller.set_target_speaker("target")
+        self.clock.value += .2
+        for identifier in ("left-1", "left-2"):
+            self.observation(identifier, -31)
+            self.controller.tick()
+        self.controller.observe_speaker(self.speaker_event(speaker="other"))
+        self.controller.observe_speaker({**self.speaker_event(), "status": "unknown"})
+        self.controller.observe_speaker({**self.speaker_event(), "type": "speaker.identity"})
+        self.assertEqual(self.moves, [])
+
+        event = self.speaker_event(angle=42)
+        self.controller.observe_speaker(event)
+        self.assertEqual([m["yaw"] for m in self.moves], [38.])
+        self.clock.value += .6
+        self.controller.observe_speaker(event)
+        self.controller.tick()
+        self.assertEqual(len(self.moves), 1)
+        self.assertEqual(self.controller.snapshot()["last_command"]["sound"]["id"], event["window_id"])
+
+    def test_target_change_requires_new_voice_and_preserves_playback_gate(self):
+        self.clock.value += .03
+        previous = self.speaker_event()
+        self.controller.set_target_speaker("target")
+        self.controller.observe_speaker(previous)
+        self.clock.value += 1.
+        self.controller.observe_speaker({**self.speaker_event(), "audio_end_captured_mono": 10.1})
+        self.playback = True
+        self.controller.observe_speaker(self.speaker_event())
+        self.assertEqual(self.controller.snapshot()["reason"], "playback")
+        self.assertEqual(self.moves, [])
+
+        self.controller.set_target_speaker(None)
+        self.clock.value += 1.
+        self.playback = False
+        self.observation("again-1", -25)
+        self.controller.tick()
+        self.observation("again-2", -26)
+        self.controller.tick()
+        self.assertEqual([m["yaw"] for m in self.moves], [-12.])
+
+    def test_selected_voice_requires_point_45_and_uses_one_matching_window(self):
+        self.controller.set_target_speaker("target")
+        self.assertEqual(self.controller.snapshot()["config"]["target_speaker_min_score"], .45)
+
+        for confidence in (.4145, .4499):
+            self.clock.value += .2
+            self.controller.observe_speaker({**self.speaker_event(), "confidence": confidence})
+        self.assertEqual(self.moves, [])
+
+        self.clock.value += .2
+        self.controller.observe_speaker({**self.speaker_event(), "confidence": .45})
+        self.assertEqual(len(self.moves), 1)
+
+    def test_selected_target_is_persisted_and_can_be_cleared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sound_gaze.json"
+
+            def controller():
+                return SoundGazeController(lambda: {}, lambda: {}, None, lambda: False, lambda: {},
+                                           preference_path=path, clock=self.clock)
+
+            controller().set_target_speaker("target")
+            self.assertEqual(controller().snapshot()["target_speaker_id"], "target")
+            controller().set_target_speaker(None)
+            self.assertIsNone(controller().snapshot()["target_speaker_id"])
 
     def test_two_consistent_observations_issue_one_bounded_step(self):
         self.observation("a", 30)
@@ -73,7 +146,7 @@ class SoundGazeTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "waiting_for_sound")
 
-    def test_playback_approach_and_yield_block_commands(self):
+    def test_playback_fullplan_and_yield_block_commands(self):
         self.observation("a", -30)
         self.controller.tick()
         self.playback = True
@@ -81,16 +154,52 @@ class SoundGazeTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "playback")
         self.playback = False
-        self.control["approach_active"] = True
+        self.control["approach_state"] = "starting"
         self.observation("c", -31)
         self.controller.tick()
-        self.assertEqual(self.controller.snapshot()["reason"], "approach_active")
-        self.control["approach_active"] = False
+        self.assertEqual(self.controller.snapshot()["reason"], "fullplan_starting_or_active")
+        self.control["approach_state"] = "idle"
         self.controller.yield_head(5)
         self.observation("d", -30)
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["reason"], "other_head_command")
         self.assertEqual(self.moves, [])
+
+    def test_acquiring_keeps_gaze_active_until_fullplan_owns_head(self):
+        self.control["approach_state"] = "acquiring"
+        self.observation("a", 30)
+        self.controller.tick()
+        self.observation("b", 32)
+        self.controller.tick()
+        self.assertEqual(len(self.moves), 1)
+        self.control["fullplan_owner"] = {"pending_start": True}
+        self.observation("c", 31)
+        self.controller.tick()
+        self.assertEqual(self.controller.snapshot()["reason"], "vendor_head_owner")
+        self.assertEqual(len(self.moves), 1)
+
+    def test_feedback_gap_resumes_same_fresh_observation(self):
+        self.observation("a", 30)
+        self.controller.tick()
+        self.observation("b", 32)
+        self.controller.tick()
+        self.assertEqual(len(self.moves), 1)
+        self.pose["ages"]["head"] = .6
+        self.controller.tick()
+        self.assertEqual(self.controller.snapshot()["reason"], "head_feedback_unavailable")
+        self.pose["ages"]["head"] = .05
+        self.pose["head_yaw"] = 12
+        self.clock.value += .6
+        self.controller.tick()
+        self.assertEqual(len(self.moves), 2)
+
+    def test_search_release_preserves_other_head_yield(self):
+        search = self.controller.yield_head(19)
+        manual = self.controller.yield_head(30)
+        self.controller.release_head(search)
+        self.assertTrue(self.controller.snapshot()["yielded"])
+        self.controller.release_head(manual)
+        self.assertFalse(self.controller.snapshot()["yielded"])
 
     def test_inconsistent_or_behind_sound_never_moves(self):
         self.observation("a", 30)

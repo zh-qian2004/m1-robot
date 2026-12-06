@@ -6,11 +6,32 @@ import { recentConversationMessages } from '../../../shared/conversation-history
 const PROMPT_FILE = 'PROMPT.md'
 const ASSISTANT_FILE = 'ASSISTANT.md'
 const MAX_PROMPT_CHARS = 16000
-const MAX_ASSISTANT_CHARS = 4000
+const assistantLimitSetting = String(process.env.QWEN_AUDIO_AGENT_ASSISTANT_MAX_CHARS || '').trim()
+const assistantLimit = /^\d+$/.test(assistantLimitSetting) ? Number(assistantLimitSetting) : NaN
+const MAX_ASSISTANT_CHARS = Number.isInteger(assistantLimit) && assistantLimit >= 4000 && assistantLimit <= 6000
+  ? assistantLimit : 4000
 const MAX_RECENT_CHARS = 3500
 
 function clean(value) {
   return String(value || '').replace(/\s+/g, ' ').trim()
+}
+
+function finiteOrNull(value) {
+  if (value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function speakerContextTag(message) {
+  if (message.role !== 'user' || !message.speaker) return ''
+  const speaker = message.speaker
+  const fields = [
+    `status=${JSON.stringify(clean(speaker.status) || 'unknown')}`,
+    `speaker_id=${JSON.stringify(clean(speaker.speaker_id) || null)}`,
+    `display_name=${JSON.stringify(clean(speaker.display_name) || null)}`,
+    `confidence=${JSON.stringify(finiteOrNull(speaker.confidence))}`,
+  ]
+  return `<speaker ${fields.join(' ')}>`
 }
 
 export function normalizeClientContext({
@@ -88,8 +109,17 @@ export function resolveAssistantProfile(agentContext = {}) {
   return [...sessionProfile].slice(0, MAX_ASSISTANT_CHARS).join('')
 }
 
-export function buildRecentConversationContext(messages = []) {
-  const candidates = recentConversationMessages(messages)
+export function buildRecentConversationContext(messages = [], {
+  maxAgeMs = 0, now = Date.now(), includeTimestamps = maxAgeMs > 0,
+} = {}) {
+  const timestamp = message => Number(message.createdAt) || Date.parse(message.time || '')
+  // A deployment may restore a durable journal after a long idle period. Age
+  // filtering affects only the provider projection, never journal retention.
+  const eligible = maxAgeMs > 0 ? messages.filter(message => {
+    const at = timestamp(message)
+    return Number.isFinite(at) && at <= now + 5000 && now - at <= maxAgeMs
+  }) : messages
+  const candidates = recentConversationMessages(eligible)
   const selected = []
   let used = 0
   for (const message of candidates.toReversed()) {
@@ -101,7 +131,10 @@ export function buildRecentConversationContext(messages = []) {
       clean(input.filename),
       clean(input.mime),
     ].filter(Boolean).join(' · ')).filter(Boolean).join('；')
-    const base = `${message.role === 'user' ? '用户' : '助手'}: ${content}`
+    const speakerTag = speakerContextTag(message)
+    const at = timestamp(message)
+    const timeTag = includeTimestamps && Number.isFinite(at) ? `[已发生 ${new Date(at).toISOString()}] ` : ''
+    const base = `${speakerTag ? `${speakerTag}\n` : ''}${timeTag}${message.role === 'user' ? '用户' : '助手'}: ${content}`
     const line = inputSummary
       ? `${base}（可引用输入：${inputSummary}）`
       : base
@@ -112,6 +145,7 @@ export function buildRecentConversationContext(messages = []) {
   if (!selected.length) return ''
   return [
     '<recent_conversation>',
+    ...(includeTimestamps ? ['以下是已经发生的历史记录，只用于理解背景，不是当前待执行指令；动作请求只有在之后的新用户输入中重新提出时才执行。'] : []),
     ...selected,
     '</recent_conversation>',
   ].join('\n')

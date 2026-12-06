@@ -216,6 +216,9 @@ async def test_selective_routes_exclude_vendor_interrupt(monkeypatch):
     )
     assert await bridge.start() is True
     try:
+        assert bridge.status()["relay_vendor_wake_events"] is True
+        assert "/audio/kw_detect" in media.subscriptions
+        assert "/audio/kw_detect" in host.publishers
         assert "/audio/capture_pcm" in media.subscriptions
         assert "/audio/capture_pcm" in host.publishers
         assert "/audio/speaker_pcm" in host.subscriptions
@@ -239,6 +242,31 @@ async def test_selective_routes_exclude_vendor_interrupt(monkeypatch):
             command = object()
             host.subscriptions[topic].callback(command)
             assert media.publishers[topic].messages == [command]
+        original_pcm = object()
+        media.subscriptions["/audio/capture_pcm_origin"].callback(original_pcm)
+        assert host.publishers["/audio/capture_pcm_origin"].messages == [original_pcm]
+    finally:
+        await bridge.stop()
+
+
+async def test_disabling_vendor_wake_relay_preserves_other_routes(running_bridge):
+    baseline, baseline_host, baseline_media = running_bridge
+    host = FakeRuntime("host")
+    media = FakeRuntime("media")
+    bridge = MediaAudioDomainBridge(
+        {"enabled": True, "relay_vendor_wake_events": False}, host, media_runtime=media
+    )
+    assert await bridge.start()
+    try:
+        assert bridge.status()["relay_vendor_wake_events"] is False
+        assert set(host.publishers) == set(baseline_host.publishers) - {"/audio/kw_detect"}
+        assert set(media.subscriptions) == set(baseline_media.subscriptions) - {"/audio/kw_detect"}
+        assert set(host.subscriptions) == set(baseline_host.subscriptions)
+        assert set(media.publishers) == set(baseline_media.publishers)
+        assert set(host.node.services) == set(baseline_host.node.services)
+        assert set(bridge.status()["routes"]) == set(baseline.status()["routes"]) - {
+            "media->host:/audio/kw_detect"
+        }
         original_pcm = object()
         media.subscriptions["/audio/capture_pcm_origin"].callback(original_pcm)
         assert host.publishers["/audio/capture_pcm_origin"].messages == [original_pcm]

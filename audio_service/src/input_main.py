@@ -21,6 +21,7 @@ from audio_gateway import AudioGateway  # noqa: E402
 from echo_suppression import EchoSuppressor  # noqa: E402
 from processors.speaker_identity import SpeakerIdentityProcessor  # noqa: E402
 from ros_runtime import RosRuntime  # noqa: E402
+from shared_audio_window import LOOPBACK, SharedWindowReceiver  # noqa: E402
 from speaker_identity import SpeakerIdentityService  # noqa: E402
 
 CONFIG_PATH = Path(os.environ.get("AUDIO_SERVICE_CONFIG", str(ROOT / "config" / "service.json")))
@@ -37,6 +38,8 @@ else:
     SPEAKER_CONFIG = {"enabled": False}
 
 SPEAKER_MODE = os.environ.get("AUDIO_INPUT_SPEAKER_MODE", "identity").strip().lower()
+if SPEAKER_MODE == "auto":
+    SPEAKER_MODE = "identity" if SPEAKER_CONFIG.get("provider") == "x5_bpu_campplus" else "timing_only"
 if SPEAKER_MODE == "timing_only":
     SPEAKER_CONFIG = {**SPEAKER_CONFIG, "enabled": False, "timing_only": True}
 elif SPEAKER_MODE != "identity":
@@ -73,19 +76,38 @@ GATEWAY.sessions.register(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     speaker_session_id = None
+    shared_window_transport = None
     speaker_capture_ready = await SPEAKERS.start()
     await GATEWAY.start()
-    if speaker_capture_ready:
-        session = await GATEWAY.sessions.start_session(
-            "speaker_identity",
-            pre_roll_ms=SPEAKERS.pre_roll_ms,
-            policy="drop_oldest",
-            capacity=250,
-        )
-        speaker_session_id = session["session_id"]
     try:
+        if SPEAKERS.ready and SPEAKER_CONFIG.get("provider") == "x5_bpu_campplus":
+            localization_path = Path(os.environ.get(
+                "AUDIO_LOCALIZATION_CONFIG", str(ROOT / "config/localization.json")
+            ))
+            try:
+                if localization_path.is_file():
+                    shared = json.loads(localization_path.read_text(encoding="utf-8")).get("shared_speaker_window", {})
+                    if shared.get("enabled") is True:
+                        shared_window_transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                            lambda: SharedWindowReceiver(SPEAKERS.submit_shared_window),
+                            local_addr=(LOOPBACK, int(shared["port"])),
+                        )
+                        SPEAKERS.shared_window_enabled = True
+            except (OSError, ValueError, KeyError):
+                LOG.exception("could not start the shared speaker window receiver")
+        if speaker_capture_ready:
+            session = await GATEWAY.sessions.start_session(
+                "speaker_identity",
+                pre_roll_ms=SPEAKERS.pre_roll_ms,
+                policy="drop_oldest",
+                capacity=250,
+            )
+            speaker_session_id = session["session_id"]
         yield
     finally:
+        if shared_window_transport is not None:
+            shared_window_transport.close()
+            SPEAKERS.shared_window_enabled = False
         if speaker_session_id:
             try:
                 await GATEWAY.sessions.stop_session(speaker_session_id)

@@ -1,67 +1,59 @@
-# M1 机器人主动靠近用户
+# M1 Robot
 
-## 项目 Target
+M1 机器人的语音交互与主动靠近方案。用户唤醒机器人并发出“过来”指令后，系统结合声源线索与厂家视觉目标寻找呼叫者，调用厂家 FullPlan 控制轮式底座靠近并停止。
 
-**用户叫一声机器人，机器人能主动靠近用户。**
+## 功能
 
-声音方向、讲话事件、视觉人员、2D LiDAR、呼叫者关联和运动控制都是服务于该 Target 的子能力。声音方向只提供粗方向线索，不能单独决定身份、距离或直接驱动运动。
+| 模块 | 功能 |
+| --- | --- |
+| 语音交互 | 本地唤醒与休眠、连续对话、唤醒时预连接音频输出、连接期间显示加载表情 |
+| 音频服务 | 复用厂家 `media_audio` 采集与播放，提供讲话事件、音频流、TTS、声源线索和声纹识别/自动注册 |
+| 屏幕与动作 | 表情、文字与图像显示，Dashboard 状态页，以及受控动作工具 |
+| 声源跟随 | 交互时驱动头部看向声源；声源只用于引导搜索 |
+| 主动靠近 | 绑定本轮呼叫、寻找呼叫者、使用厂家目标启动 FullPlan，并在超时、目标丢失等情况下停止 |
 
-## 当前状态（2026-11-30）
+主动靠近属于**实验室 V2 功能**，适用单个静止呼叫者位于机器人前半球、场地平整空旷且机器人安装轮式底座的条件。厂家 `/audio_track/polar_target` 提供运动目标，本地视觉与 2D LiDAR 测距用于只读诊断。验收条件和待完成工作见 [工程 TODO](TODO.md)；软件回放不代替实机验收。
 
-**有问题：前半球 V2 尚未形成独立的端到端成功证据。**
+## 架构
 
-正前方固定动作 MVP 已实测成功。当前链路为“本轮呼叫绑定 → 当前画面核验、厂家 HeadOnly 与视觉并行搜索、必要时有限补扫 → 视觉/LiDAR 与厂家 polar 一致性预锁 → FullPlan → 到达停止”。按用户最新要求，厂家停止门槛与默认目标调整为0.3米；头部命令与反馈的俯仰差异已修正。左右转头实测通过，发布包完整软件回放通过，但前左/中/右的实际接近与停止尚未验收，V2 仍为**有问题**。当前优先级见 [TODO](TODO.md)。
-
-晚间实机诊断修复了漏扫最后一侧、头姿暂态跳过当前点的问题。最终补扫在11.26秒检测到唯一人物，未绑定呼叫或启动底盘；[搜索验证报告](artifacts/v2-live-search-20261129/report.md)保留了失败和修复后的证据。
-
-随后增加两条视觉快速路径以减少串行等待；同人锁定、LiDAR和厂家目标一致性继续执行。新路径的验证与部署见[链路提速报告](artifacts/search-latency-20261129/report.md)，模拟耗时不代表实机耗时。
-
-装车复测后补齐厂家Stop复位头姿的适配，并行视觉实机5.664秒确认原人物、无补扫；这是寻人组件结果。
-11月30日继续部署了校准视觉居中、受控track重编号、原始LiDAR/头姿回调历史和轻量诊断接口。
-现场无底盘诊断证明厂家polar依赖人脸：失败帧为`has_face=false/head_pose_valid=false/distance=-1`；
-历史日志同时保留一次厂家在约200ms内取得`1.80m/27.2°`人物目标的正向记录，所以尚不能判定FullPlan不可用。
-当前遥测为已装车但仍在充电，控制器空闲、双轮`0/0`；实际靠近测试仍需离开充电状态并让呼叫者面向机器人。
-见[人物几何诊断](artifacts/person-geometry-live-20261129/report.md)。
-
-## 仓库结构
-
-- `dashboard/`：机器人状态、感知关联、运动控制与安全门。
-- `audio_service/`：音频采集、讲话事件、声源方向与链路时序分析。
-- `vision_service/`：人体检测、短时跟踪与视觉时间戳。
-- `deploy/audio-agent-edge/`：机器人端语音 Agent 的部署与守护。
-- `docs/`：技术文档索引、架构说明和按日期归档的工作日志。
-- `TODO.md`：按端到端关键路径排序的工程 TODO。
-- `FIELD_TODO.md`：仅列需要用户物理参与的事项。
-
-## 安全边界
-
-- 无唯一呼叫者、数据过期、目标丢失、路线不清、未装车、充电中或急停时禁止移动。
-- 厂家接口返回成功不等于机器人已执行，必须用 ROS/硬件反馈闭环确认。
-- 当前几何路线接口只生成 dry-run，不下发任何运动命令。
-
-## 验证
-
-```powershell
-Set-Location D:\projects\m1-robot
-.\.test-venv\Scripts\python.exe -m pytest dashboard\tests
+```text
+厂家 media_audio → audio_service → 端侧语音 Agent → Dashboard → 厂家 FullPlan
+厂家视觉极坐标目标 ─────────────────────────────────→ Dashboard
+本地视觉与 2D LiDAR ───────────────────────────────→ 只读诊断
+Dashboard ─────────────────────────────────────────→ 独立停止与车轮停稳确认
 ```
 
-完整软件链离线验证（不会连接机器人或放音）：
+代码分别位于 [`audio_service/`](audio_service/README.md)、[`vision_service/`](vision_service/README.md)、[`dashboard/`](dashboard/README.md) 和 [`deploy/audio-agent-edge/`](deploy/audio-agent-edge/README.md)。端侧发布包从本仓库组装；所含 Qwen Audio Agent 运行时的来源记录在 [`SOURCE_PROVENANCE.json`](deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)。
+
+## 快速开始
+
+在 Windows PowerShell、Node.js 22.22.2+ 和 Python 3.10+ 环境中，从仓库根目录运行离线构建与回放：
 
 ```powershell
-node deploy/audio-agent-edge/test/replay-approach-chain.mjs
+python -m pip install -r dashboard/config/requirements.txt httpx
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1
 ```
 
-`sync-edge.ps1` 对实际组装后的发布包强制执行同一回放，失败时禁止部署。
+该命令只在本地组装发布包、检查文件哈希并回放靠近软件链；不连接机器人、不录音或播放音频。产物写入忽略版本控制的 `deploy/audio-agent-edge/.sync-work/`。开发环境、各服务测试和代码边界见 [开发指南](docs/development.md)。
 
-## 文档入口
+## 部署
 
-- [技术文档索引](docs/README.md)
-- [当前工程 TODO](TODO.md)
-- [现场 TODO](FIELD_TODO.md)
-- [2026-11-28 工作日志](docs/worklogs/2026-11-28/README.md)
-- [2026-11-29 工作日志](docs/worklogs/2026-11-29/README.md)
-- [2026-11-30 工作日志](docs/worklogs/2026-11-30/README.md)
-- [前半球厂家接近链路](docs/architecture/caller-prelock-v2.md)
-- [几何路线只读审计](docs/architecture/geometric-route-audit.md)
+目标设备需具备厂家 ROS 2 中间件、`media_audio`、Python/Node 运行时和仅保存在机器人上的模型凭据。先按 [机器人部署指南](docs/deployment/robot.md) 安装并检查音频服务、视觉服务和 Dashboard，再发布端侧 Agent：
 
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1 -CheckRemote -Robot root@ROBOT_IP
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync-edge.ps1 -Deploy -Robot root@ROBOT_IP
+```
+
+`-CheckRemote` 只比较版本，`-Deploy` 安装并切换 Agent 发布包；该脚本不部署另外三个服务。首次安装、凭据路径、服务启停和回退步骤均在部署指南中。
+
+## 文档与贡献
+
+- [文档导航](docs/README.md)：开发、部署、架构及接口资料。
+- [实验报告](artifacts/README.md)：按主题索引的诊断与实机证据。
+- [工作日志](docs/worklogs/README.md)：按日期保存的历史记录。
+- [贡献指南](CONTRIBUTING.md)：开发流程与 PR 要求。
+
+## 许可证
+
+项目使用 [Apache-2.0](LICENSE)。第三方声明见 [NOTICE](NOTICE)。仓库公开前的资料和许可核查见 [发布检查](docs/open-source-release.md)。

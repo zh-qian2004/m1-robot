@@ -27,6 +27,7 @@ import { RealtimeAgentDeliveryRuntime } from './realtime-agent-delivery-runtime.
 import { ClientActionName, ClientActionPort } from '../client/client-action-port.mjs'
 import { PresenceController } from '../client/presence-controller.mjs'
 import { ClientToolSource } from '../frontend/tools/client-tool-source.mjs'
+import { RobotEvidencePolicy } from './robot-evidence-policy.mjs'
 import { frontendToolRegistry } from '../frontend/frontend-tools.mjs'
 
 const MAX_PENDING_AUDIO_CHUNKS = 30
@@ -106,8 +107,17 @@ export function createRealtimeSessionRuntime({
   let closed = false
   let started = false
   let presentationRuntime
+  let evidencePolicy
   const emit = event => {
     if (closed) return
+    evidencePolicy?.observe(event)
+    if (event.role === 'user' && ['transcript.final', 'transcript.discard'].includes(event.type)) {
+      // Deliver the input first so the Connector has saved the target turn by
+      // the time any released response can invoke a client tool.
+      send(event)
+      presentationRuntime?.releaseEvidence(event.turnId)
+      return
+    }
     if (event.type === GatewayServerEvent.PLAYBACK_CLEAR) {
       presentationRuntime?.clearPlayback({ reason: event.reason })
     }
@@ -123,6 +133,12 @@ export function createRealtimeSessionRuntime({
   let playbackReceipts = true
   let descriptor = { type: 'unknown', instanceId: null }
   let responseTurnCandidate = null
+  // A shared owner-scoped memory is unsafe for a multi-speaker robot: until
+  // memory is keyed by verified speaker_id, an M1 deployment can disable both
+  // memory context and its write tool without disabling durable session history.
+  const frontendMemoryService = config.memoryContextEnabled === false
+    ? null
+    : memoryService
   let responseStartWatchdog = null
   let permissionResponseTimer = null
   let sleeping = false
@@ -145,6 +161,7 @@ export function createRealtimeSessionRuntime({
   // Never mutate the shared host sources: offered client tools belong only to
   // this connection and disappear on disconnect/takeover.
   const sessionToolSources = [...frontendToolSources, clientTools]
+  evidencePolicy = new RobotEvidencePolicy({ supportsTool: name => clientTools.catalog.has(name) })
   const presenceController = new PresenceController({
     clientActions,
     beforeSleep: async () => {
@@ -197,14 +214,14 @@ export function createRealtimeSessionRuntime({
         backendAvailability,
         frontendRetrieval,
         frontendKnowledge,
-        memoryService,
+        memoryService: frontendMemoryService,
         sessionDigests,
         permissionPending: taskCoordinator.hasPendingPermission(),
         inputPending: taskCoordinator.hasPendingInput(),
       }),
       tools: frontendSourceToolDefinitions(sessionToolSources),
     },
-    memories: memoryService?.list(ownerId, { limit: 64 }) || [],
+    memories: frontendMemoryService?.list(ownerId, { limit: 64 }) || [],
     recentMessages: frontendRecentMessages(),
     ...(sessionAssistantProfile
       ? { assistantProfile: sessionAssistantProfile }
@@ -250,6 +267,12 @@ export function createRealtimeSessionRuntime({
     getAgentContext,
     getSessionOptions: () => ({
       ...(sessionOutputVoice ? { voice: sessionOutputVoice } : {}),
+      ...(config.realtimeTurnDetection
+        ? { turnDetection: config.realtimeTurnDetection } : {}),
+      ...(config.realtimeInputLanguage
+        ? { inputLanguage: config.realtimeInputLanguage } : {}),
+      ...(config.realtimeHistoryMaxAgeMs > 0
+        ? { historyMaxAgeMs: config.realtimeHistoryMaxAgeMs } : {}),
     }),
     shouldReconnect: () => inputEnabled || outputEnabled,
     onEvent: event => handleEvent(event),
@@ -393,14 +416,14 @@ export function createRealtimeSessionRuntime({
   // the owner's live memory snapshot after persistence, including deletion.
   // Same-session tool writes already return the new documents to the model;
   // retain their existing cache-only path to avoid a redundant prompt update.
-  const unsubscribeMemory = typeof memoryService?.subscribe === 'function'
-    ? memoryService.subscribe(event => {
+  const unsubscribeMemory = typeof frontendMemoryService?.subscribe === 'function'
+    ? frontendMemoryService.subscribe(event => {
         if (event.ownerId !== ownerId) return
         // Persistence changes invalidate the client view regardless of their
         // source or whether this session needs a model-instruction refresh.
         emit({ type: GatewayServerEvent.MEMORY_CHANGED })
         realtimeSession.updateAgentContext({
-          memories: memoryService.list(ownerId, { limit: 64 }),
+          memories: frontendMemoryService.list(ownerId, { limit: 64 }),
         }, {
           refreshSession: event.source !== 'realtime-tool' || event.sessionId !== sessionId,
         })
@@ -415,7 +438,7 @@ export function createRealtimeSessionRuntime({
     getFrontend: () => realtimeSession.frontend,
     getTurnId: () => turns.committedTurnId,
     getTurnGeneration: () => turns.committedTurnGeneration,
-    memoryService,
+    memoryService: frontendMemoryService,
     notesStore,
     getClientContext: () => clientContext,
     getConversationContext: () => conversationSync.frontendContext({
@@ -427,9 +450,9 @@ export function createRealtimeSessionRuntime({
     // 不必靠 instructions 再讲一遍。新值在下一个新会话生效。
     onMemoryChanged: () => {
       realtimeSession.updateAgentContext({
-        memories: memoryService?.list(ownerId, { limit: 64 }) || [],
+        memories: frontendMemoryService?.list(ownerId, { limit: 64 }) || [],
       }, { refreshSession: false })
-      if (typeof memoryService?.subscribe !== 'function') {
+      if (typeof frontendMemoryService?.subscribe !== 'function') {
         emit({ type: GatewayServerEvent.MEMORY_CHANGED })
       }
     },
@@ -449,6 +472,7 @@ export function createRealtimeSessionRuntime({
       taskCoordinator.retryPermission(authorizationId)
     },
     onToolResultReady: ({ callId, turnId, toolName, failed, errorCode }) => {
+      evidencePolicy.resultReady({ turnId, toolName })
       const timing = toolCallTimings.get(callId)
       if (!timing || timing.resultReady) return
       timing.resultReady = true
@@ -616,6 +640,7 @@ export function createRealtimeSessionRuntime({
     announcementQuietMs: config.announcementQuietMs,
     responseContextCleanupMs: RESPONSE_CONTEXT_CLEANUP_MS,
     turnCitations,
+    evidencePolicy,
   })
 
   taskCoordinator.start()
@@ -1247,6 +1272,27 @@ export function createRealtimeSessionRuntime({
       inputActive: inputEnabled && !inputSuspended && !sleeping && !closed && voiceAccess.isActive(),
     }),
     updateOutputVoice: updateSessionOutputVoice,
+    annotateSpeaker(annotation = {}) {
+      if (closed) return null
+      const speaker = conversationSync.annotateSpeaker({
+        ownerId,
+        sessionId,
+        turnId: annotation.turn_id,
+        messageId: annotation.message_id,
+        speaker: annotation,
+      })
+      if (!speaker) return null
+      realtimeSession.updateAgentContext({
+        recentMessages: frontendRecentMessages(),
+      }, { refreshSession: false })
+      connectionLogger.info('speaker.annotation_recorded', {
+        turnId: annotation.turn_id,
+        status: speaker.status,
+        speakerId: speaker.speaker_id,
+        confidence: speaker.confidence,
+      })
+      return speaker
+    },
     setAssistantProfile(profile) {
       if (closed) return
       sessionAssistantProfile = String(profile || '').trim()

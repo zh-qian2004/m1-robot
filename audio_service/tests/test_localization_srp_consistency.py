@@ -143,8 +143,8 @@ def install_ensemble_spectrum(loc, monkeypatch, observation):
     original = loc._profile_curves
     power, cross, _ = observation
 
-    def curves(values):
-        result = original(values)
+    def curves(values, voice_samples=None):
+        result = original(values, voice_samples)
         loc._averaged_power = power.copy()
         loc._averaged_cross = cross.copy()
         return result

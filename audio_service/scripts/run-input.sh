@@ -25,18 +25,16 @@ export FASTRTPS_DEFAULT_PROFILES_FILE=/app/joyin/config/fastdds_shm.xml
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-# The full speaker embedding model previously pushed this no-swap robot into a
-# global OOM cascade.  Keep turn-boundary/capture timing while omitting identity
-# inference by default; set AUDIO_INPUT_SPEAKER_MODE=identity only after a
-# resource budget has been established.
-export AUDIO_INPUT_SPEAKER_MODE="${AUDIO_INPUT_SPEAKER_MODE:-timing_only}"
+# In auto mode the explicit X5 backend enables identity. The CPU configuration
+# continues to capture turn boundaries without loading its embedding model.
+export AUDIO_INPUT_SPEAKER_MODE="${AUDIO_INPUT_SPEAKER_MODE:-auto}"
 if [[ -f /middleware/humble/setup.sh ]]; then
   # shellcheck disable=SC1091
   . /middleware/humble/setup.sh
 fi
 export AMENT_PREFIX_PATH="/app/joyin:${AMENT_PREFIX_PATH:-}"
 export PYTHONPATH="/app/joyin/local/lib/python3.10/dist-packages:${PYTHONPATH:-}"
-export LD_LIBRARY_PATH="/middleware/pub/lib:/app/joyin/lib:/app/joyin/lib/thirdparty:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/middleware/pub/lib:/app/joyin/lib:/app/joyin/lib/thirdparty:/usr/hobot/lib:${LD_LIBRARY_PATH:-}"
 
 mkdir -p "$ROOT/logs" "$ROOT/data/ros_home_input"
 nohup "$PY" "$ROOT/src/input_main.py" </dev/null >>"$ROOT/logs/input_console.log" 2>&1 &

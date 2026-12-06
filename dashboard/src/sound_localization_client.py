@@ -20,6 +20,7 @@ class SoundLocalizationClient:
         self.timeout = float(config.get("request_timeout_seconds", 0.7))
         self.interval = max(0.1, float(config.get("poll_interval_seconds", 0.2)))
         self.stale_after_ms = max(100, float(config.get("stale_after_ms", 600)))
+        self.gaze_source = config.get("gaze_source", "recent_observation")
         self.transport = transport or self._http_request
         self.clock = clock
         self.lock = threading.RLock()
@@ -130,6 +131,10 @@ class SoundLocalizationClient:
     def gaze_snapshot(self):
         """Return only the small recent-bearing view needed by sound gaze."""
         with self.lock:
+            if self.gaze_source == "vendor_doa":
+                result = {"online": self.cache.get("online"), "capture": self.cache.get("capture"),
+                          "recent_observation": (self.cache.get("vendor_doa") or {}).get("recent_observation")}
+                return {"recent_observation": self._recent_snapshot(result, max(0, self.clock() - self.cache_at) * 1000)}
             result = {key: copy.deepcopy(self.cache.get(key)) for key in (
                 "online", "capture", "noise_profile_id", "processing_version", "recent_observation")}
             elapsed_ms = max(0, self.clock() - self.cache_at) * 1000

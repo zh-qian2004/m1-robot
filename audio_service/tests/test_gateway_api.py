@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from api import audio_routes
 from api.audio_routes import _stream_stats, create_audio_router
 from audio_gateway import AudioGateway
 from input.audio_frame import AudioFormat, make_frame
@@ -329,6 +330,55 @@ def test_stream_stats_expose_low_overhead_capture_timing():
     assert before_mono <= payload["server_sent_mono"] <= after_mono
     assert before <= payload["server_sent_at_ms"] <= after
     assert payload["ts"] == payload["server_sent_at_ms"] / 1000.0
+
+
+@pytest.mark.asyncio
+async def test_continuous_websocket_reports_history_when_send_blocks(caplog, monkeypatch):
+    monkeypatch.setattr(audio_routes, "WS_STATS_INTERVAL_SECONDS", 0.02)
+    gateway = await started_gateway()
+    route = next(route for route in create_audio_router(gateway, gateway.config).routes
+                 if route.path == "/ws/audio/input")
+    from fastapi import WebSocketDisconnect
+
+    class Socket:
+        query_params = {"delivery": "continuous"}
+        client = None
+        stats = []
+
+        async def accept(self):
+            pass
+
+        async def send_bytes(self, _data):
+            if len(self.stats) == 1:
+                for sequence in range(10, 35):
+                    gateway._process_input(raw_frame(sequence))
+                await asyncio.sleep(0.06)
+
+        async def send_json(self, event):
+            if event["type"] == "audio_start":
+                return
+            self.stats.append(event)
+            if len(self.stats) == 1:
+                gateway._process_input(raw_frame(1))
+            if len(self.stats) == 3:
+                raise WebSocketDisconnect()
+
+    socket = Socket()
+    try:
+        await asyncio.wait_for(route.endpoint(socket), timeout=2)
+        _, backlog, recovery = socket.stats
+        assert "backlog_id" not in socket.stats[0]
+        assert backlog["dropped_frames"] > 0
+        assert "backlog_id" in backlog
+        assert "backlog_id" not in recovery
+        for _ in range(50):
+            if backlog["backlog_id"] in caplog.text:
+                break
+            await asyncio.sleep(0.01)
+        assert backlog["backlog_id"] in caplog.text
+        assert "'slowest_send_sequence': 1" in caplog.text
+    finally:
+        await gateway.stop()
 
 
 def test_websocket_pre_roll_seeds_history():

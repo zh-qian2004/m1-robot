@@ -56,6 +56,7 @@
   },
   "output": {
     "start_timeout_seconds": 5,
+    "prepare_timeout_seconds": 60,
     "idle_timeout_seconds": 5,
     "max_stream_seconds": 300,
     "buffer_limit_bytes": 384000,
@@ -126,6 +127,7 @@
   },
   "media_audio_bridge": {
     "enabled": true,
+    "relay_vendor_wake_events": false,
     "domain_id": 43,
     "node_name": "audio_service_media_bridge",
     "executor_threads": 2,

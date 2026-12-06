@@ -1,6 +1,6 @@
 # Zeroth M1 机器人集成
 
-从零部署请先阅读仓库根 [总手册](../../README.md)。本页保留开发机启动与组件接口说明；默认部署方案为根手册中的端侧 Gateway/Connector。
+从零部署请先阅读仓库根 [总手册](../../../../README.md)。本页保留开发机启动与组件接口说明；默认部署方案为根手册中的端侧 Gateway/Connector。
 
 本目录是 `feat/m1-robot` 分支的完整 M1 集成入口。它同时包含语音 Agent
 连接器、机器人音频网关、状态与运动控制 Dashboard、视觉能力网关、部署脚本以及
@@ -21,11 +21,11 @@ Dashboard `POST /api/expression` 接受 Connector 的租约快照，`GET /api/ex
 | 组件 | 目录 | 作用 |
 | --- | --- | --- |
 | M1 Agent Connector | 当前目录 | 在 `audio_service`、Dashboard 与 qwen-audio-agent Gateway 之间转发音频、事件、状态和工具调用 |
-| audio_service | [`audio_service/`](audio_service/) | 麦克风 PCM 输入、实时播放、TTS、播放仲裁及音频健康状态 |
-| Dashboard | [`dashboard/`](dashboard/) | ROS 状态、运动控制、传感器、音视频与 Agent 状态面板 |
-| vision_service | [`vision_service/`](vision_service/) | 视觉 Processor、检测结果归一化、状态与 WebSocket 输出 |
-| 部署文件 | [`deploy/`](deploy/) | 机器人启动脚本与厂商服务补丁 |
-| 调查文档 | [`docs/`](docs/) | 控制接口、动作验证、厂商控制台 API 与集成记录 |
+| audio_service | [`audio_service/`](../../../../audio_service/) | 麦克风 PCM 输入、实时播放、TTS、播放仲裁及音频健康状态 |
+| Dashboard | [`dashboard/`](../../../../dashboard/) | ROS 状态、运动控制、传感器、音视频与 Agent 状态面板 |
+| vision_service | [`vision_service/`](../../../../vision_service/) | 视觉 Processor、检测结果归一化、状态与 WebSocket 输出 |
+| 部署文件 | [`deploy/`](../../../../deploy/) | 机器人启动脚本与厂商服务补丁 |
+| 调查文档 | [`docs/`](../../../../docs/) | 控制接口、动作验证、厂商控制台 API 与集成记录 |
 
 运行架构：
 

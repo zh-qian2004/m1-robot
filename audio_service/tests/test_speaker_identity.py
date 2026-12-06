@@ -162,6 +162,71 @@ async def test_identity_event_is_emitted_after_speech(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "min_audio_ms, extra_frames, wait_while_open, matching_profile, expect_provisional",
+    [(500, 0, True, True, True), (1000, 0, True, True, True),
+     (1000, 10, True, True, True), (1000, 0, False, True, False),
+     (1000, 0, True, False, False)],
+)
+async def test_provisional_identity_preserves_final_decision(
+    tmp_path, monkeypatch, min_audio_ms, extra_frames, wait_while_open, matching_profile, expect_provisional
+):
+    cfg = config(tmp_path)
+    cfg.update(early_identification_enabled=True, min_audio_ms=min_audio_ms)
+    provider = FakeProvider()
+    provider.min_audio_ms = 500
+    service = SpeakerIdentityService(cfg, provider=provider)
+    assert await service.start()
+    service.profiles["owner"] = {
+        "speaker_id": "owner",
+        "display_name": "Owner",
+        "role": "owner",
+        "embedding": [1.0, 0.0, 0.0] if matching_profile else [0.0, 1.0, 0.0],
+    }
+    learning_calls = []
+    monkeypatch.setattr(service.learning, "observe", lambda *args, **kw: learning_calls.append(kw))
+    queue = service.subscribe()
+    min_frames = min_audio_ms // service.frame_ms
+    for sequence in range(1, min_frames):
+        await service.accept(frame(sequence))
+    started = queue.get_nowait()
+    assert started["type"] == "speaker.turn.started"
+    assert not service._inference_tasks
+    await service.accept(frame(min_frames))
+    assert len(service._inference_tasks) == 1
+
+    if wait_while_open:
+        await asyncio.wait_for(asyncio.gather(*service._inference_tasks), timeout=1)
+    if expect_provisional:
+        early = queue.get_nowait()
+        assert early["type"] == "speaker.identity.provisional"
+        assert early["status"] == "candidate"
+        assert early["speaker_turn_id"] == started["speaker_turn_id"]
+        assert early["speaker_id"] == "owner"
+        assert (early["audio_start_sequence"], early["audio_end_sequence"]) == (1, min_frames)
+        assert early["audio_ms"] == min_audio_ms
+    assert queue.empty()
+    assert not learning_calls
+    assert "identity" not in service._binding_turns[started["speaker_turn_id"]]
+    end_sequence = min_frames + 1 + extra_frames
+    for sequence in range(min_frames + 1, end_sequence):
+        await service.accept(frame(sequence))
+    await service.accept(frame(end_sequence, 0))
+    assert queue.get_nowait()["type"] == "speaker.turn.ended"
+    final = await asyncio.wait_for(queue.get(), timeout=1)
+    assert final["type"] == "speaker.identity"
+    assert final["speaker_turn_id"] == started["speaker_turn_id"]
+    assert final["status"] == ("verified" if matching_profile else "unknown")
+    assert final["audio_ms"] == min_audio_ms + service.frame_ms * extra_frames
+    assert final["final_after_last_voice_ms"] >= 0
+    assert final.get("embedding_reused", False) == (extra_frames == 0)
+    assert service.status()["latency"]["inference_count"] == (2 if extra_frames else 1)
+    assert len(learning_calls) == 1
+    assert queue.empty()
+    await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_benchmark_reports_realtime_factor(tmp_path):
     service = SpeakerIdentityService(config(tmp_path), provider=FakeProvider())
     assert await service.start()
@@ -176,6 +241,7 @@ async def test_benchmark_reports_realtime_factor(tmp_path):
 async def test_short_segments_accumulate_evidence_instead_of_being_discarded(tmp_path):
     cfg = config(tmp_path)
     cfg["evidence_target_ms"] = 1000
+    cfg["early_identification_enabled"] = True
     service = SpeakerIdentityService(cfg, provider=FakeProvider())
     assert await service.start()
     service.profiles["owner"] = {
@@ -198,6 +264,7 @@ async def test_short_segments_accumulate_evidence_instead_of_being_discarded(tmp
     identities = []
     for _ in range(6):
         event = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert event["type"] != "speaker.identity.provisional"
         if event["type"] == "speaker.identity":
             identities.append(event)
         if len(identities) == 2:

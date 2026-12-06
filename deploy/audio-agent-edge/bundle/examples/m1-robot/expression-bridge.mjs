@@ -16,6 +16,9 @@ export class ExpressionBridge {
     this.turnId = null
     this.voiceState = 'idle'
     this.sleeping = false
+    this.audioPreparing = false
+    this.audioPreparingHoldUntil = 0
+    this.audioPreparingTimer = null
     this.playbackId = null
     this.retiredResponses = new Set()
     this.currentResponses = new Set()
@@ -39,6 +42,7 @@ export class ExpressionBridge {
   stop() {
     clearInterval(this.timer)
     clearImmediate(this.scheduled)
+    this.#resetAudioPreparing()
     this.stopped = true
     this.pending = false
     // The server-side lease expires even if shutdown cannot reach Dashboard.
@@ -97,7 +101,11 @@ export class ExpressionBridge {
       this.#clearEmotion()
     } else if (type === 'voice.state') {
       if (event.turnId && this.turnId && event.turnId !== this.turnId) return
-      this.voiceState = event.state
+      // Only voice.sleep owns the sleep transition. A voice phase must never
+      // make the display show the sleeping animation by itself.
+      if (['idle', 'listening', 'processing', 'speaking'].includes(event.state)) {
+        this.voiceState = event.state
+      }
     } else if (type === 'response.started') {
       if (event.turnId && this.turnId && event.turnId !== this.turnId) return
       if (event.responseId) this.currentResponses.add(event.responseId)
@@ -145,8 +153,53 @@ export class ExpressionBridge {
     this.#schedule()
   }
 
+  setAudioPreparing(value, { minimumMs = 0, immediate = false } = {}) {
+    const preparing = value === true
+    const wasVisible = this.audioPreparing || this.now() < this.audioPreparingHoldUntil
+    clearTimeout(this.audioPreparingTimer)
+    this.audioPreparingTimer = null
+    if (preparing && minimumMs > 0) {
+      this.audioPreparingHoldUntil = Math.max(this.audioPreparingHoldUntil, this.now() + minimumMs)
+    }
+    this.audioPreparing = preparing
+    if (!preparing) {
+      if (immediate || this.now() >= this.audioPreparingHoldUntil) {
+        this.audioPreparingHoldUntil = 0
+      } else {
+        this.audioPreparingTimer = setTimeout(() => {
+          this.audioPreparingTimer = null
+          this.audioPreparingHoldUntil = 0
+          this.#schedule()
+        }, this.audioPreparingHoldUntil - this.now())
+        this.audioPreparingTimer.unref?.()
+      }
+    }
+    if (wasVisible !== (this.audioPreparing || this.now() < this.audioPreparingHoldUntil)) this.#schedule()
+  }
+
+  observeComponentStatus(status = {}) {
+    if (status.component !== 'audio_output') return
+    if (status.state === 'preconnecting' && status.reason !== 'next_response') {
+      this.setAudioPreparing(true, { minimumMs: 1_000 })
+    } else if (['connecting', 'starting'].includes(status.state)) {
+      this.setAudioPreparing(true)
+    } else if (['preconnected', 'ready'].includes(status.state)) {
+      this.setAudioPreparing(false)
+    } else if (['playing', 'idle', 'ended', 'cancelled', 'error', 'preconnect_error'].includes(status.state)) {
+      this.setAudioPreparing(false, { immediate: true })
+    }
+  }
+
+  #resetAudioPreparing() {
+    clearTimeout(this.audioPreparingTimer)
+    this.audioPreparingTimer = null
+    this.audioPreparingHoldUntil = 0
+    this.audioPreparing = false
+  }
+
   disconnected() {
     this.sleeping = false
+    this.#resetAudioPreparing()
     for (const id of this.currentResponses) this.#retire(id)
     this.currentResponses.clear()
     this.#retire(this.playbackId)
@@ -158,7 +211,7 @@ export class ExpressionBridge {
   }
 
   ready() {
-    this.voiceState = this.sleeping ? 'sleeping' : 'idle'
+    this.voiceState = 'idle'
     this.#schedule()
   }
 
@@ -166,6 +219,7 @@ export class ExpressionBridge {
     const sleeping = value === true
     if (this.sleeping === sleeping) return
     this.sleeping = sleeping
+    if (sleeping) this.#resetAudioPreparing()
     for (const id of this.currentResponses) this.#retire(id)
     this.currentResponses.clear()
     this.#retire(this.playbackId)
@@ -175,7 +229,7 @@ export class ExpressionBridge {
     this.analyzed.clear()
     this.userText = ''
     this.#clearEmotion()
-    this.voiceState = sleeping ? 'sleeping' : 'idle'
+    this.voiceState = 'idle'
     this.#schedule()
   }
 
@@ -204,10 +258,11 @@ export class ExpressionBridge {
   snapshot() {
     const remaining = Math.max(0, this.emotionUntil - this.now())
     const state = this.sleeping ? 'sleeping' : this.playbackId ? 'speaking'
-      : this.voiceState === 'listening' ? 'listening'
-        : this.activeTools.size || ['processing', 'speaking'].includes(this.voiceState) ? 'thinking'
-          : this.voiceState === 'sleeping' ? 'sleeping'
-            : this.voiceState === 'offline' ? 'offline' : 'idle'
+      : this.audioPreparing ? 'thinking'
+        : this.voiceState === 'listening' ? 'listening'
+          : this.now() < this.audioPreparingHoldUntil || this.activeTools.size
+          || ['processing', 'speaking'].includes(this.voiceState) ? 'thinking'
+          : this.voiceState === 'offline' ? 'offline' : 'idle'
     return {
       session_id: this.sessionId, sequence: ++this.sequence, turn_id: this.turnId,
       ...(this.analysis ? { analysis: this.analysis } : {}),

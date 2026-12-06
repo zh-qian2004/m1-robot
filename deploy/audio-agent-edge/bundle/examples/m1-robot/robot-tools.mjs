@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { DashboardError, enabledCommands } from './dashboard-client.mjs'
 import { M1_EMOTIONS } from './expression-bridge.mjs'
-import { ApproachToolContext, approachRequestId, resolveApproachUtterance } from './approach-context.mjs'
-import { ApproachLifecycle } from './approach-lifecycle.mjs'
+import { ApproachToolContext, approachRequestId } from './approach-context.mjs'
+import { ApproachLifecycle, approachEventPayload, approachFailureMessage } from './approach-lifecycle.mjs'
 
 const ACTION_ACK = '用户明确要求执行本动作时，禁止预先调用 m1_get_state、m1_get_motion_status、m1_get_vehicle_status 或其他状态查询工具；安全预检查由本动作工具和 Dashboard 内部完成。立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
 
@@ -21,29 +22,6 @@ const WHEELED_UNSUPPORTED_DIRECTIONS = new Set([
 const TERMINAL_MOTION_PHASES = new Set([
   'completed', 'timed_out', 'vendor_rejected', 'connection_failed',
   'state_mismatch', 'cancelled',
-])
-
-const COARSE_CALLER_MOVE_MS = Object.freeze({
-  // The wheeled base has a visible command-to-wheel ramp. A 1.5 s hold could
-  // be stopped before the cart had produced useful motion.
-  forward: 3_000,
-  strafe_left: 700,
-  strafe_right: 700,
-})
-
-// FullPlan acquisition can be accepted before asynchronous sensor pairing
-// finishes.  These terminal reasons mean the base never started and the
-// existing single-person visual fallback may still provide useful motion.
-// Safety, charging and ownership failures are intentionally excluded.
-const COARSE_CALLER_ACQUISITION_FALLBACKS = new Set([
-  'head_pose_feedback_gap',
-  'head_pose_stale',
-  'lidar_stale',
-  'native_target_unavailable',
-  'range_history_unavailable',
-  'scan_unavailable',
-  'sensor_time_mismatch',
-  'vision_stale',
 ])
 
 const VEHICLE_ACTIONS = Object.freeze({
@@ -200,6 +178,7 @@ function summarizeMotionStatus(status) {
       command_id: command.command_id ?? null,
       phase: command.phase ?? null,
       stop_requested: command.stop_requested === true,
+      stop_confirmation: command.stop_confirmation ?? null,
       detail: command.detail ?? null,
     },
     robot: {
@@ -432,24 +411,12 @@ function summarizeCallerPrelock(result) {
   }
 }
 
-function publicApproachReason(reason) {
-  if (!reason) return null
-  if (['not_on_vehicle', 'vehicle_state_unavailable'].includes(reason)) return 'robot_not_on_vehicle'
-  if (['on_charger', 'robot_charging', 'charging_state_unknown',
-    'charging_or_charger_state_unverified'].includes(reason)) return 'robot_on_charger'
-  if (reason === 'caller_behind_not_supported') return reason
-  if (reason === 'approach_busy') return 'already_handling_approach'
-  if (String(reason).startsWith('vendor_') || String(reason).includes('unavailable')) {
-    return 'approach_temporarily_unavailable'
-  }
-  return 'caller_not_found'
-}
-
 function callerUnavailable(reason = 'current_call_unavailable') {
   return {
-    status: 'not_found', caller_found: false, started: false,
+    status: 'failed', caller_found: false, started: false,
     completion_confirmed: false, reason,
-    user_message_rule: 'Say only that you could not use the current call and stayed stopped. Do not narrate internal state.',
+    failure_reason: reason, failure_message: approachFailureMessage(reason),
+    user_message_rule: 'Report only failure_message. Do not invent a cause involving path planning, space or obstacles.',
   }
 }
 
@@ -464,22 +431,29 @@ function callerSearching() {
 function summarizeCallerApproach(result) {
   const state = result?.state
   const arrived = state === 'arrived' && result?.completion_confirmed === true
-  const moving = result?.started === true && !arrived
   const terminalFailure = ['blocked', 'failed', 'cancelled', 'stop_unconfirmed'].includes(state)
-  const status = arrived ? 'arrived' : moving ? 'moving' : terminalFailure ? 'not_found' : 'searching'
+  const moving = result?.started === true && !arrived && !terminalFailure
+  const callerFound = result?.person_observed === true || Boolean(result?.target) || arrived || moving
+  const status = arrived ? 'arrived' : terminalFailure
+    ? state === 'cancelled' ? 'cancelled' : 'failed'
+    : moving ? 'moving' : callerFound ? 'preparing' : 'searching'
   return {
     status,
-    caller_found: arrived || moving || ['starting', 'approaching'].includes(state),
-    started: moving || arrived,
+    caller_found: callerFound,
+    started: result?.started === true || arrived,
     completion_confirmed: arrived,
-    reason: terminalFailure ? publicApproachReason(result?.reason) : null,
+    reason: terminalFailure ? result?.reason : null,
+    ...(terminalFailure ? { failure_reason: result?.reason,
+      failure_message: approachFailureMessage(result?.reason),
+      ...(result.physical_stop_confirmed === true ? { physical_stop_confirmed: true } : {}) } : {}),
     user_message_rule: arrived
       ? 'Say only that you arrived.'
       : moving
         ? 'Say only that you found the user and are coming over.'
         : terminalFailure
-          ? 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.'
-          : 'Say only that you are still looking for the user.',
+          ? 'Report only failure_message. Do not invent a cause involving path planning, space or obstacles.'
+          : callerFound ? 'Say that you can see the user and are preparing to move.'
+            : 'Say only that you are still looking for the user.',
   }
 }
 
@@ -500,9 +474,8 @@ export class M1RobotTools {
       dashboard, publishEvent: publishApproachEvent, startupMs: 10_000,
     })
     this.publishApproachEvent = publishApproachEvent
-    this.approachEventSequence = 0
-    // A voice tool call must acknowledge immediately.  Binding the completed
-    // utterance and preparing the vendor target can take several seconds, so
+    // A voice tool call must acknowledge immediately. Confirming the visible
+    // person and preparing the vendor target can take several seconds, so
     // keep that work in one background job per turn.  The deterministic path
     // joins the same job instead of issuing a second request.
     this.callerJobs = new Map()
@@ -644,6 +617,13 @@ export class M1RobotTools {
         }, additionalProperties: false,
       }, 'auto', 1))
       definitions.push(
+        tool('m1_set_sound_gaze_target', '用户要求锁定已登记的说话人作为自动转头对象时，直接调用本工具。例如“锁定一下小张”“只对小张的声音转头”用 action=set、display_name=小张；“清空转头目标”“恢复对任意声源转头”用 action=clear。只设置声源自动转头的对象，设置时不下发动作。工具内部查询本机档案，用户无需自报姓名、绑定声纹或重新登记。', {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['set', 'clear'] },
+            display_name: { type: 'string', minLength: 1, maxLength: 120, description: 'action=set 时填写指令中要锁定的档案名。' },
+          }, required: ['action'], additionalProperties: false,
+        }, 'auto', 1),
         tool('m1_bind_speaker_identity', '仅在说话人本人明确自报姓名或指定称呼时调用，例如“我叫小明”“我的名字是小明”“以后叫我小明”“My name is Alex”。display_name 使用其明确给出的姓名；默认对应当前介绍轮次，确知来源轮次时可传 turn_id。工具内部完成严格声纹核对，无需先查询身份。每轮调用一次。普通聊天、第三人姓名、转述、假设和询问姓名使用各自正常交互。bound 才表示姓名与该轮声纹已持久关联；pending 只表示声明已暂存，尚未绑定；conflict/unavailable 表示未完成。按返回状态回答，不启动enroll或要求朗读，后续自动注册沿本轮证据完成关联；绑定保留声纹ID和权限。', {
           type: 'object',
           properties: {
@@ -716,7 +696,7 @@ export class M1RobotTools {
     }
     if (this.speakers) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定只有一名静止用户且位于机器人前半球；工具绑定本轮讲话并优先使用厂家 FullPlan。若厂家头部接管明确失败但视觉仍看到单人，则按人物在画面左/中/右执行一次有限的厂家左移/前进/右移动作，保证初版产生实际运动；该降级动作不声称精确到达，也绝不静默退回固定向前。只按工具的 searching、moving、arrived、not_found 结果简短反馈，不播报传感器或内部规划状态。`, {
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定静止呼叫者位于机器人前半球、相机已朝向说话人；工具绑定本轮指令，优先确认当前画面中最靠近中心的人，再用视觉和雷达确定位置，使用厂家 FullPlan 靠近。若厂家头部接管明确失败但视觉仍看到单人，则按人物在画面左/中/右执行一次有限的厂家左移/前进/右移动作，保证初版产生实际运动；该降级动作不声称精确到达，也绝不静默退回固定向前。按工具实际结果简短反馈。失败时只说明 failure_message 给出的原因，缺少具体原因就明确说尚未确认；禁止猜测路径规划失败、空间不足或障碍物。`, {
           type: 'object',
           properties: {
             reason: { type: 'string', maxLength: 200 },
@@ -769,6 +749,7 @@ export class M1RobotTools {
         { maxAgeMs: Math.min(10_000, Math.max(100, Number(args.max_age_ms) || 2_000)) },
       )
       else if (name === 'm1_get_speaker' && this.speakers) output = await (this.speakers.querySpeakerWhenReady?.(args) ?? this.speakers.querySpeaker(args))
+      else if (name === 'm1_set_sound_gaze_target' && this.speakers) output = await this.#setSoundGazeTarget(args)
       else if (name === 'm1_bind_speaker_identity' && this.speakers) output = await this.speakers.bindSpeakerIdentity(args)
       else if (name === 'm1_get_utterance' && this.speakers) output = this.speakers.queryUtterance({ target: 'previous', ...args })
       else if (name === 'm1_manage_speaker' && this.speakers) output = await this.speakers.manage(args)
@@ -904,7 +885,7 @@ export class M1RobotTools {
 
   async #approachCaller(args) {
     const context = this.approachContext.take(args)
-    if (!context || !this.speakers?.approachUtterance) return callerUnavailable()
+    if (!context) return callerUnavailable()
     const queuedAt = Date.now()
     const pending = this.#callerJob({
       turnId: context.turnId,
@@ -927,23 +908,14 @@ export class M1RobotTools {
 
   async #publishCallerTerminal(result, turnId) {
     if (typeof this.publishApproachEvent !== 'function') return
-    const failed = result?.status === 'not_found'
-    const coarseMoved = result?.reason === 'coarse_visual_fallback' && result?.started === true
-    if (!failed && !coarseMoved) return
-    this.approachEventSequence += 1
-    const text = coarseMoved
-      ? 'Approach update: the robot physically moved toward the visible caller and the bounded move has stopped. Briefly tell the user it moved closer, but do not claim precise arrival.'
-      : 'Approach update: the robot could not physically confirm the requested approach and has stayed stopped or was told to stop. Briefly tell the user that movement failed; do not narrate internal sensors or task identifiers.'
-    await this.publishApproachEvent({
-      event_id: `m1-caller-${String(turnId || 'unknown')}-${this.approachEventSequence}`,
-      text,
-      delivery_hint: 'respond',
-    })
+    const event = approachEventPayload({ ...result, state: result?.status, person_observed: result?.caller_found,
+      operation_id: `caller-${turnId}` })
+    if (event) await this.publishApproachEvent(event)
   }
 
   async approachCallerForTurn({ turnId, reason } = {}) {
     const trustedTurnId = String(turnId || '').trim()
-    if (!trustedTurnId || !this.speakers?.approachUtterance) {
+    if (!trustedTurnId) {
       return callerUnavailable()
     }
     return this.#callerJob({ turnId: trustedTurnId, reason })
@@ -953,52 +925,30 @@ export class M1RobotTools {
     if (this.localApproachJob) return this.localApproachJob
     const pending = (async () => {
       const moveReason = reason || 'local explicit approach command for the single visible caller'
-      const captured = await this.#localIntentUtterance()
-      if (captured?.binding?.status === 'ready') {
-        return this.#startCallerApproach(
-          captured.binding, `local-intent:${captured.turnId}`, moveReason,
-        )
+      const turnId = this.approachContext.turnId
+      if (this.approachContext.currentViewUtterance(turnId, this.speakers?.turnStore?.sessionId)) {
+        return this.#callerJob({ turnId, reason: moveReason })
       }
-      return this.#coarseCallerMotion(moveReason)
-    })().catch(error => {
-      if (!(error instanceof DashboardError)) throw error
-      return callerUnavailable(publicApproachReason(error.code))
-    }).finally(() => {
+      const localTurnId = randomUUID()
+      const utterance = { session_id: 'local-approach', turn_id: localTurnId, selection_mode: 'current_view' }
+      const result = await this.#startCallerApproach({ utterance }, localTurnId, moveReason)
+      await this.#publishCallerTerminal(result, localTurnId).catch(() => {})
+      return result
+    })().finally(() => {
       if (this.localApproachJob === pending) this.localApproachJob = null
     })
     this.localApproachJob = pending
     return pending
   }
 
-  async #localIntentUtterance() {
-    const store = this.speakers?.turnStore
-    if (!store || !Array.isArray(store.turns) || !Array.isArray(store.segments)) return null
-    const deadline = Date.now() + 2_500
-    let result = null
-    do {
-      const turnId = this.approachContext.turnId
-      if (turnId) {
-        result = resolveApproachUtterance({
-          turns: store.turns, segments: store.segments,
-          sessionId: store.sessionId, turnId, now: store.now?.() ?? Date.now(),
-          requireTranscript: false,
-        })
-        if (result.status === 'ready') return { binding: result, turnId }
-      }
-      if (Date.now() >= deadline) return result ? { binding: result, turnId: this.approachContext.turnId } : null
-      await this.delay(100)
-    } while (true)
-  }
-
   #callerJob({ turnId, reason, isCurrent = null }) {
     const existing = this.callerJobs.get(turnId)
     if (existing) return existing
     const pending = (async () => {
-      const binding = await this.speakers.approachUtterance({ turnId })
-      if (binding.status !== 'ready') return callerUnavailable(
-        binding.status === 'pending' ? 'current_call_not_ready' : 'current_call_unavailable')
+      const utterance = this.approachContext.currentViewUtterance(turnId, this.speakers?.turnStore?.sessionId)
+      if (!utterance) return callerUnavailable()
       if (isCurrent && !isCurrent()) return callerUnavailable()
-      return this.#startCallerApproach(binding, `caller-turn:${turnId}`, reason)
+      return this.#startCallerApproach({ utterance }, `caller-turn:${turnId}`, reason)
     })()
     this.callerJobs.set(turnId, pending)
     pending.finally(() => {
@@ -1023,26 +973,11 @@ export class M1RobotTools {
           reason: String(reason || 'voice requested approach to the current caller').slice(0, 200),
           utterance: binding.utterance,
         })
-        // The voice-facing call has only reported "searching".  Let the
-        // lifecycle publish the later transition when movement really starts.
-        const observed = await this.approachLifecycle.startup(
-          operation, { startedReported: false },
-        )
-        if (observed?.started !== true && observed?.state === 'blocked'
-          && COARSE_CALLER_ACQUISITION_FALLBACKS.has(observed?.reason)) {
-          return this.#coarseCallerMotion(reason)
-        }
+        const observed = await this.approachLifecycle.startup(operation)
         return summarizeCallerApproach(observed)
       } catch (error) {
         if (!(error instanceof DashboardError)) throw error
-        if (error.code === 'head_tracking_busy') {
-          return this.#coarseCallerMotion(reason)
-        }
-        return {
-          status: 'not_found', caller_found: false, started: false,
-          completion_confirmed: false, reason: publicApproachReason(error.code),
-          user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
-        }
+        return callerUnavailable(error.code)
       }
     })()
     this.callerApproaches.set(clientRequestId, pending)
@@ -1050,76 +985,6 @@ export class M1RobotTools {
       this.callerApproaches.delete(this.callerApproaches.keys().next().value)
     }
     return pending
-  }
-
-  async #coarseCallerMotion(reason) {
-    const observation = await this.#locatePeople()
-    const candidates = Array.isArray(observation?.people)
-      ? observation.people.filter(person => person?.stable && person?.visible !== false
-        && Number.isFinite(Number(person?.location?.center_normalized?.x)))
-      : []
-    if (!observation?.ok || candidates.length === 0) return callerUnavailable('caller_not_visible')
-    const area = person => {
-      const box = person.location?.bbox_normalized || {}
-      return Math.max(0, Number(box.x2) - Number(box.x1))
-        * Math.max(0, Number(box.y2) - Number(box.y1))
-    }
-    const target = candidates.reduce((best, person) => area(person) > area(best) ? person : best)
-    const x = Number(target.location.center_normalized.x)
-    const preferredLateral = x < .43 ? 'strafe_left' : x > .62 ? 'strafe_right' : null
-    const directions = []
-    const movements = []
-    const moveReason = String(reason || 'coarse visual caller approach fallback').slice(0, 200)
-    if (preferredLateral && this.moveDirections.includes(preferredLateral)) {
-      directions.push(preferredLateral)
-      movements.push(await this.#verifiedBoundedMove({
-        direction: preferredLateral,
-        duration_ms: COARSE_CALLER_MOVE_MS[preferredLateral],
-        reason: moveReason,
-      }))
-    }
-    if (this.moveDirections.includes('forward')) {
-      directions.push('forward')
-      movements.push(await this.#verifiedBoundedMove({
-        direction: 'forward',
-        duration_ms: COARSE_CALLER_MOVE_MS.forward,
-        reason: moveReason,
-      }))
-    }
-    if (movements.length === 0) return callerUnavailable('motion_command_unavailable')
-    const movementObserved = movements.some(movement => movement.movement_observed === true)
-    const stopUnconfirmed = movements.some(movement => movement.movement_observed === true
-      && movement.stop_confirmed === false)
-    if (stopUnconfirmed) {
-      await this.stopActive('coarse caller fallback stop confirmation failed').catch(() => {})
-      return callerUnavailable('physical_stop_unconfirmed')
-    }
-    if (!movementObserved) return callerUnavailable('motion_not_observed')
-    return {
-      status: 'moving', caller_found: true,
-      started: true,
-      completion_confirmed: false, reason: 'coarse_visual_fallback',
-      direction: directions.join('_then_'), precise_arrival_confirmed: false,
-      user_message_rule: 'Say only that the robot started moving toward the visible caller; do not claim precise arrival.',
-    }
-  }
-
-  async #verifiedBoundedMove(args) {
-    const movement = await this.#move(args)
-    if (!movement.operation_id || typeof this.dashboard.motionStatus !== 'function') {
-      return { ...movement, movement_observed: false, stop_confirmed: false }
-    }
-    const verification = await this.#waitForMotion({
-      operation_id: movement.operation_id,
-      timeout_ms: Math.min(15_000, Number(args.duration_ms || 0) + 10_000),
-      poll_interval_ms: 200,
-    })
-    return {
-      ...movement,
-      movement_observed: verification?.motion_status?.movement?.observed === true,
-      stop_confirmed: verification?.outcome === 'completed',
-      verification_outcome: verification?.outcome || null,
-    }
   }
 
   async #assertLocomotionAllowed(direction) {
@@ -1230,6 +1095,36 @@ export class M1RobotTools {
       reason: args.reason || 'qwen audio agent emergency stop',
     })
     return summarizeOperation(result, { commandId: 'emergency_stop', interaction: 'trigger' })
+  }
+
+  async #setSoundGazeTarget({ action, display_name }) {
+    let target = null
+    if (action === 'set') {
+      const name = typeof display_name === 'string' ? display_name.normalize('NFKC').trim() : ''
+      if (!name || name.length > 120) {
+        throw new DashboardError('speaker_name_required', '要把谁设为声源转头目标？')
+      }
+      const { items } = await this.speakers.list()
+      const matches = (items || []).filter(profile => profile.speaker_id &&
+        profile.display_name?.normalize('NFKC').trim().toLowerCase() === name.toLowerCase())
+      if (!matches.length) {
+        throw new DashboardError('speaker_not_found', `声纹库里没有叫「${name}」的档案。`)
+      }
+      if (matches.length > 1) {
+        throw new DashboardError('ambiguous_speaker_name', `声纹库里有多个叫「${name}」的档案，请在 Dashboard 里选择。`)
+      }
+      target = matches[0]
+    } else if (action !== 'clear') {
+      throw new DashboardError('invalid_sound_gaze_action', '请指定要设置或清空声源转头目标。')
+    }
+    const speaker_id = target?.speaker_id ?? null
+    const result = await this.dashboard.setSoundGazeTarget(speaker_id)
+    if (result?.speaker_id !== speaker_id) {
+      throw new DashboardError('sound_gaze_target_unconfirmed', '声源转头目标未确认保存。')
+    }
+    return { status: target ? 'selected' : 'cleared', speaker_id,
+      display_name: target?.display_name ?? null,
+      user_message_rule: target ? '确认已设为声源转头对象。' : '确认已清空目标，恢复按有效声源转头。' }
   }
 
   async #setVolume(args) {

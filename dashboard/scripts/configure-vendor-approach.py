@@ -254,7 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("plan", "apply", "rollback", "verify"))
     parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG))
-    parser.add_argument("--distance", type=float, default=.3)
+    parser.add_argument("--distance", type=float, default=.5)
     parser.add_argument("--head-pitch", type=int, default=None,
                         help="optional integer command degrees for BOTH vendor head profiles; leaves yaw PID and realignment thresholds unchanged")
     parser.add_argument("--receipt", type=Path)

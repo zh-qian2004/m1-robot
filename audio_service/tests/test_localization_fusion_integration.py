@@ -46,6 +46,18 @@ def settle(engine, samples, frames=6):
     return [engine.process(samples) for _ in range(frames)]
 
 
+def test_fingerprint_weak_signal_can_be_disabled_without_blocking_normal_sound(quiet_profile):
+    options = config(quiet_profile, srp_phat_model=None, srp_fingerprint_fusion_model=None,
+                     steering_fingerprint_model=fingerprint(), fingerprint_weak_signal_enabled=False)
+    weak = settle(Localizer(options), signal(0, weak=True))[-1]
+    assert weak['reason'] == 'silence' and not weak['valid']
+    assert weak['activity_gates']['adaptive_weak_signal'] is False
+    assert weak['effective_thresholds']['fingerprint_weak_signal_enabled'] is False
+
+    normal = settle(Localizer(options), signal(0))[-1]
+    assert normal['valid'], normal
+
+
 @pytest.mark.parametrize('weak', [False, True])
 @pytest.mark.parametrize('angle', [-90, 0, 90, -180])
 def test_fused_stream_retains_warmup_fresh_confirmation_and_explicit_identity(quiet_profile, weak, angle):

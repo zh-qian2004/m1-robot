@@ -376,6 +376,14 @@
           <div><dt>Mic 2</dt><dd id="sound-localization-mic-2">—</dd></div>
           <div><dt>Mic 3</dt><dd id="sound-localization-mic-3">—</dd></div>
         </dl>
+        <div class="sound-gaze-target">
+          <label for="sound-gaze-speaker">声源转头对象</label>
+          <select id="sound-gaze-speaker" disabled>
+            <option value="">任意有效声源</option>
+          </select>
+          <button id="sound-gaze-speaker-refresh" class="btn-secondary" type="button">刷新档案</button>
+          <span id="sound-gaze-speaker-status" role="status">正在读取声纹档案</span>
+        </div>
         <div class="sound-calibration">
           <div class="sound-calibration-heading"><h4>三点方向标定</h4><span id="sound-calibration-model">尚未标定</span></div>
           <p>左右以机器人自身为准。依次站到机器人左前 45°、正前方、右前 45°，每次保持相近距离和说话高度，点击对应按钮后连续说话约 4 秒。机器人保持静止。</p>
@@ -391,7 +399,7 @@
             <button id="sound-calibration-reset" class="btn-secondary" type="button" disabled>重置本轮采样</button>
             <span id="sound-calibration-draft">本轮已采样：无</span>
           </div>
-          <small>重置只清除本轮采样，保留已生效的标定。定位结果不会自动驱动头部或底盘。</small>
+          <small>重置只清除本轮采样，保留已生效的标定。</small>
         </div>
         <p id="sound-localization-error" class="tts-error" role="alert" hidden></p>
       </article>

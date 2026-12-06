@@ -190,6 +190,7 @@ class AudioProxyWebSocketTest(unittest.TestCase):
             ws_connect=connect,
         )
         monitor.start()
+        monitor.stream_connected()
         try:
             deadline = time.monotonic() + 2.0
             while len(calls) < 2 and time.monotonic() < deadline:
@@ -200,6 +201,50 @@ class AudioProxyWebSocketTest(unittest.TestCase):
         self.assertGreaterEqual(monitor.reconnects, 1)
         self.assertIn("/ws/audio/input", calls[0])
         self.assertIn("delivery=continuous", calls[0])
+
+    def test_only_active_clients_keep_upstream_open(self):
+        connections = []
+        opened = threading.Event()
+        closed = threading.Event()
+        received = threading.Event()
+
+        class Connection(FakeConnection):
+            def recv(self, timeout=None):
+                if self.messages:
+                    return self.messages.pop(0)
+                received.set()
+                time.sleep(0.02)
+                raise TimeoutError
+
+            def __exit__(self, *args):
+                closed.set()
+
+        def connect(url, **kwargs):
+            connections.append(Connection([start_meta(), b"\x01\x00" * 320]))
+            opened.set()
+            return connections[-1]
+
+        monitor = AudioMonitor({}, http_get=fake_http(), ws_connect=connect)
+        monitor.start()
+        try:
+            self.assertFalse(opened.wait(0.1))
+            monitor.stream_connected()
+            monitor.stream_connected()
+            self.assertTrue(received.wait(2))
+            first = monitor.packet_after(0)
+            self.assertEqual(first["chunk_bytes"], 640)
+            monitor.stream_disconnected()
+            self.assertFalse(closed.wait(0.1))
+            monitor.stream_disconnected()
+            self.assertTrue(closed.wait(2))
+            self.assertIsNone(monitor.packet_after(0))
+            received.clear()
+            monitor.stream_connected()
+            self.assertTrue(received.wait(2))
+            self.assertEqual(len(connections), 2)
+            self.assertIsNotNone(monitor.packet_after(first["sequence"]))
+        finally:
+            monitor.stop()
 
     def test_ws_url_derives_from_http_base(self):
         monitor = AudioMonitor({"base_url": "http://127.0.0.1:8091"})

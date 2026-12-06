@@ -42,11 +42,11 @@ Connector 监听交互事件和实际播放回执，旁路发送回答的首个�
 | 组件 | 目录 | 作用 |
 | --- | --- | --- |
 | M1 Agent Connector | 当前目录 | 在 `audio_service`、Dashboard 与 qwen-audio-agent Gateway 之间转发音频、事件、状态和工具调用 |
-| audio_service | [`audio_service/`](audio_service/) | 麦克风 PCM 输入、实时播放、TTS、播放仲裁及音频健康状态 |
-| Dashboard | [`dashboard/`](dashboard/) | ROS 状态、运动控制、传感器、音视频与 Agent 状态面板 |
-| vision_service | [`vision_service/`](vision_service/) | 视觉 Processor、检测结果归一化、状态与 WebSocket 输出 |
-| 部署文件 | [`deploy/`](deploy/) | 机器人启动脚本与厂商服务补丁 |
-| 调查文档 | [`docs/`](docs/) | 控制接口、动作验证、厂商控制台 API 与集成记录 |
+| audio_service | [`audio_service/`](../../audio_service/) | 麦克风 PCM 输入、实时播放、TTS、播放仲裁及音频健康状态 |
+| Dashboard | [`dashboard/`](../../dashboard/) | ROS 状态、运动控制、传感器、音视频与 Agent 状态面板 |
+| vision_service | [`vision_service/`](../../vision_service/) | 视觉 Processor、检测结果归一化、状态与 WebSocket 输出 |
+| 部署文件 | [`deploy/`](../../deploy/) | 机器人启动脚本与厂商服务补丁 |
+| 调查文档 | [`docs/`](../../docs/) | 控制接口、动作验证、厂商控制台 API 与集成记录 |
 
 运行架构：
 

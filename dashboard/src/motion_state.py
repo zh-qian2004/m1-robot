@@ -66,7 +66,6 @@ ANGULAR_RATE_THRESHOLD = 0.5
 HEAD_ANGLE_THRESHOLD = 0.5
 JOINT_ANGLE_THRESHOLD = 2.0
 SETTLE_SECONDS = 0.6
-STOP_MISMATCH_SECONDS = 2.5
 
 
 class MotionState:
@@ -251,7 +250,11 @@ class MotionState:
                 self._enter_phase("completed", "emergency stop accepted; no ROS motion expected")
                 return
             if self.command["command_id"] == "motion_stop":
-                self._enter_phase("observing", "MOTION_STOP accepted; checking locomotion feedback")
+                self.command["stop_confirmation"] = "vendor_accepted"
+                self._enter_phase(
+                    "completed",
+                    "MOTION_STOP accepted; locomotion feedback remains diagnostic",
+                )
                 return
             if not self.command["expects_motion"]:
                 self._enter_phase("vendor_accepted", "command accepted", source="vendor",
@@ -274,25 +277,25 @@ class MotionState:
                 self.command["stop_requested"] = True
                 self.command["stop_requested_at"] = response.responded_at
                 self.command["stop_accepted_at"] = response.responded_at
+                self.command["stop_confirmation"] = "vendor_accepted"
                 self.command["_stop_requested_mono"] = mono
                 self.command["stop_request_id"] = stop_request_id
                 self._emit("vendor", "stop_accepted",
                            f"MOTION_STOP HTTP {response.http_status} in {response.latency_ms:.1f}ms",
                            request_id=self.command["request_id"], http_status=response.http_status)
                 if self.command.get("interaction") == "workflow":
-                    if (self.command.get("phase") in ("observing", "observed_stopped")
-                            and not self.command.get("motion_observed_at")):
-                        self.command["observation_result"] = "cancelled"
-                        self._enter_phase(
-                            "cancelled",
-                            "vendor accepted stop; workflow cancelled before movement was confirmed",
-                        )
+                    self.command["observation_result"] = "cancelled"
+                    self._enter_phase(
+                        "cancelled",
+                        "vendor accepted stop; workflow cancellation acknowledged",
+                    )
                     return
-                if self.command.get("phase") == "observing" and not self.command.get("motion_observed_at"):
-                    # Remain in observing. A vendor MOVE may reach the wheel
-                    # controller after its HTTP response and after this stop.
-                    # tick() owns physical movement/stop confirmation.
-                    self.command["observation_result"] = "pending"
+                if not self.command.get("motion_observed_at"):
+                    self.command["observation_result"] = "not_confirmed"
+                self._enter_phase(
+                    "completed",
+                    "vendor accepted stop; physical stop telemetry is diagnostic",
+                )
 
     def mark_vendor_error(self, error, phase=None):
         with self._lock:
@@ -340,18 +343,6 @@ class MotionState:
                 observation, baseline, previous, effect, expects_motion, phase == "observing")
             command["_last_seen"] = copy.deepcopy(observation)
 
-            if command.get("command_id") == "motion_stop":
-                if not self._locomotion_active(observation):
-                    self._enter_phase("observed_stopped", "locomotion feedback is stationary")
-                    self._enter_phase("completed", "stop confirmed by ROS feedback")
-                elif command.get("_accepted_mono") and now_mono - command["_accepted_mono"] > STOP_MISMATCH_SECONDS:
-                    command["error"] = {
-                        "code": "state_mismatch",
-                        "message": "MOTION_STOP accepted but wheel feedback still reports motion",
-                    }
-                    self._enter_phase("state_mismatch", command["error"]["message"], source="ros")
-                return
-
             fall = observation.get("fall_state")
             baseline_fall = baseline.get("fall_state")
             if fall not in (None, 0) and baseline_fall in (None, 0) and command.get("command_id") != "get_up":
@@ -360,26 +351,6 @@ class MotionState:
                     "message": f"fall state changed to {fall} while command was active",
                 }
                 self._enter_phase("state_mismatch", command["error"]["message"], source="ros")
-                return
-
-            if (command.get("interaction") == "workflow"
-                    and command.get("stop_requested")
-                    and command.get("stop_accepted_at") is not None):
-                if not self._locomotion_active(observation):
-                    command["observation_result"] = "cancelled"
-                    self._enter_phase(
-                        "cancelled",
-                        "vendor accepted stop and locomotion feedback is stationary",
-                        source="ros",
-                    )
-                    return
-                stopped_for = now_mono - (command.get("_stop_requested_mono") or now_mono)
-                if stopped_for > STOP_MISMATCH_SECONDS:
-                    command["error"] = {
-                        "code": "state_mismatch",
-                        "message": "stop accepted but wheel feedback still reports motion",
-                    }
-                    self._enter_phase("state_mismatch", command["error"]["message"], source="ros")
                 return
 
             completion = command.get("_completion")
@@ -450,13 +421,6 @@ class MotionState:
                     if now_mono - last >= SETTLE_SECONDS:
                         self._enter_phase("observed_stopped", "motion settled", source="ros")
                         command["stopped_at"] = time.time()
-                if command.get("stop_requested") and motion:
-                    if now_mono - (command.get("_stop_requested_mono") or now_mono) > STOP_MISMATCH_SECONDS:
-                        command["error"] = {
-                            "code": "state_mismatch",
-                            "message": "stop requested but wheel feedback still reports motion",
-                        }
-                        self._enter_phase("state_mismatch", command["error"]["message"], source="ros")
                 if command.get("_accepted_mono") and now_mono - command["_accepted_mono"] > command.get("timeout_seconds", 30):
                     self._enter_phase("timed_out", "command exceeded its configured timeout", source="ros")
                     command["error"] = {"code": "timed_out", "message": "command did not settle before timeout"}
@@ -693,9 +657,11 @@ class MotionState:
         # slow walking accumulates enough joint change to be observed. Once running,
         # compare adjacent samples so a settled pose can still be detected.
         reference = baseline if compare_to_baseline or not previous else previous
+        cart = observation.get("is_on_car") in (1, True)
         if effect.get("base") or effect.get("legs"):
             if self._base_moving(observation):
                 reasons.append("wheel telemetry indicates motion")
+        if (effect.get("base") or effect.get("legs")) and not cart:
             control_mode = observation.get("control_mode")
             gait_type = observation.get("gait_type")
             if control_mode != reference.get("control_mode"):
@@ -723,7 +689,7 @@ class MotionState:
                                       ARM_JOINT_INDICES)
             if delta >= JOINT_ANGLE_THRESHOLD:
                 reasons.append(f"arm joint moved Δ{delta:.1f}°")
-        if effect.get("legs"):
+        if effect.get("legs") and not cart:
             delta = self._joint_delta(observation.get("joint_angles"), reference.get("joint_angles"), None)
             if delta >= JOINT_ANGLE_THRESHOLD:
                 reasons.append(f"joint moved Δ{delta:.1f}°")

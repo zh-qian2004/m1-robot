@@ -5,6 +5,7 @@ import unittest
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from interaction_ros import VendorInteractionSessionTransport
@@ -95,6 +96,33 @@ def feedback(value, code):
 
 
 class InteractionTest(unittest.TestCase):
+    def test_polar_target_reports_latest_message_and_receipt_age(self):
+        transport = VendorInteractionSessionTransport()
+        self.assertFalse(transport.polar_target()["valid"])
+        with patch("interaction_ros.time.monotonic", return_value=10.0):
+            transport._on_polar_observed(NS(data='{"angle":12,"distance":1.13,"head_buffer":123}'))
+        with patch("interaction_ros.time.monotonic", return_value=10.25):
+            self.assertEqual(transport.polar_target(), {"valid": True, "distance_m": 1.13, "azimuth_deg": 12.,
+                                                      "received_mono": 10., "age_ms": 250.})
+            transport._on_polar_observed(NS(data='{"angle":12,"distance":1.13,"head_buffer":-1}'))
+            self.assertTrue(transport.polar_target()["valid"])
+            transport._on_polar_observed(NS(data='{"angle":12,"distance":-1,"head_buffer":-1}'))
+            self.assertFalse(transport.polar_target()["valid"])
+            transport._on_polar_observed(NS(data='{"angle":12,"distance":1.13,"valid":false}'))
+            self.assertFalse(transport.polar_target()["valid"])
+            transport._on_polar_observed(NS(data='malformed'))
+            self.assertFalse(transport.polar_target()["valid"])
+
+    def test_follow_identity_tracks_only_valid_vendor_boxes(self):
+        transport = VendorInteractionSessionTransport()
+        data = [7., -.03, .1, .5, .6, 0., 0., 0., 0., 0., 0.]
+        with patch("interaction_ros.time.monotonic", return_value=10.):
+            transport._on_follow_observed(NS(data=data))
+            self.assertEqual(transport.follow_identity(), (7, 10.))
+        with patch("interaction_ros.time.monotonic", return_value=10.2):
+            transport._on_follow_observed(NS(data=[7.]))
+            self.assertEqual(transport.follow_identity(), (None, 10.2))
+
     def test_start_ack_keeps_session_owned_and_does_not_claim_arrival(self):
         value = transport(Handle(terminal=result()))
         state = value.start_interaction()

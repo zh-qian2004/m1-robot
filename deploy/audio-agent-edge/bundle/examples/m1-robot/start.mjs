@@ -213,6 +213,7 @@ async function main() {
       console.log('[m1-start] reusing existing Gateway')
     } else if (config.gateway.startLocal) {
       let gatewayEnv = buildGatewayEnv(config.gateway)
+      gatewayEnv.QWEN_AUDIO_AGENT_ASSISTANT_MAX_CHARS ??= '4500'
       gatewayEnv = addBackendMcpServer(gatewayEnv, {
         name: 'm1-robot',
         type: 'stdio',
@@ -220,12 +221,22 @@ async function main() {
         args: [join(scriptDir, 'backend-mcp.mjs')],
         env: [
           { name: 'M1_DASHBOARD_URL', value: config.connector.dashboardUrl },
+          { name: 'M1_GATEWAY_URL', value: config.gateway.url },
           ...Object.entries(config.connector.environment)
-            .filter(([name]) => name.startsWith('M1_') && name !== 'M1_DASHBOARD_URL')
+            .filter(([name]) => name.startsWith('M1_') && !['M1_DASHBOARD_URL', 'M1_GATEWAY_URL'].includes(name))
             .map(([name, value]) => ({ name, value })),
         ],
       })
       const realtimeCredential = canonicalRealtimeCredential(gatewayEnv)
+      gatewayEnv = addBackendMcpServer(gatewayEnv, {
+        name: 'm1-image', type: 'stdio', command: process.execPath,
+        args: [join(scriptDir, 'image-mcp.mjs')],
+        env: [
+          { name: 'M1_IMAGE_API_KEY', value: gatewayEnv.M1_IMAGE_API_KEY || gatewayEnv.OPENAI_API_KEY || realtimeCredential },
+          { name: 'M1_IMAGE_DIRECTORY', value: join(gatewayEnv.QWAUDIO_DATA_DIR || join(userConfigDirectory(gatewayEnv, homedir()), 'data'), 'generated-images') },
+          ...['M1_IMAGE_MODEL', 'M1_IMAGE_ENDPOINT'].filter(name => gatewayEnv[name]).map(name => ({ name, value: gatewayEnv[name] })),
+        ],
+      })
       if (realtimeCredential) gatewayEnv.QWEN_AUDIO_REALTIME_API_KEY = realtimeCredential
       if (config.gateway.buildBeforeStart) await runBuild(gatewayEnv)
       gateway = spawnService(

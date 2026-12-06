@@ -22,7 +22,7 @@ set -a
 # shellcheck disable=SC1091
 source <(tr -d '\r' < "$base/config/edge-credentials.env")
 set +a
-export OPENAI_API_KEY="$QWEN_AUDIO_REALTIME_API_KEY"
+export OPENAI_API_KEY="${QWEN_AUDIO_AGENT_BACKEND_API_KEY:-$QWEN_AUDIO_REALTIME_API_KEY}"
 
 cd "$release"
 exec timeout --signal=TERM --kill-after=5s 60s \

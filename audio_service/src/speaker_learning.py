@@ -40,6 +40,7 @@ class SpeakerLearning:
         for key, minimum in (("min_samples", 2), ("max_candidates", 1),
                              ("max_profiles", 1), ("max_samples", 1), ("history_limit", 1)):
             c[key] = max(minimum, int(c[key]))
+        c["candidate_max_samples"] = max(1, int(c.get("candidate_max_samples", c["max_samples"])))
         c["update_weight"] = min(0.10, max(0.001, float(c["update_weight"])))
         self.candidates = {}
         self.counts = Counter()
@@ -115,7 +116,7 @@ class SpeakerLearning:
             return None
         candidate["updated_at"] = now
         candidate["last_end"] = end_sequence
-        if len(candidate["samples"]) >= c["max_samples"]:
+        if len(candidate["samples"]) >= c["candidate_max_samples"]:
             return None
         candidate["samples"].append(embedding)
         if speaker_turn_id:

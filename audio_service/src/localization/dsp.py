@@ -158,6 +158,9 @@ class Localizer:
             raise ValueError("SRP weak bounds must be below the regular finite level/SNR thresholds")
         self.fingerprint_min_score = float(c.get("fingerprint_min_score", 0.55))
         self.fingerprint_min_margin = float(c.get("fingerprint_min_margin", 0.04))
+        self.fingerprint_weak_signal_enabled = c.get("fingerprint_weak_signal_enabled", True)
+        if type(self.fingerprint_weak_signal_enabled) is not bool:
+            raise ValueError("fingerprint_weak_signal_enabled must be a boolean")
         self.fingerprint_weak_min_level_dbfs = float(c.get("fingerprint_weak_min_level_dbfs", -70))
         self.fingerprint_weak_min_snr_db = float(c.get("fingerprint_weak_min_snr_db", 2.5))
         self.fingerprint_weak_min_score = float(c.get("fingerprint_weak_min_score", 0.62))
@@ -166,6 +169,12 @@ class Localizer:
             raise ValueError("fingerprint weak-signal floor must be below min_level_dbfs")
         if not 0 <= self.fingerprint_weak_min_snr_db < self.min_snr_db:
             raise ValueError("fingerprint weak-signal SNR must be below min_snr_db")
+        fingerprint_signal_only = (c.get("fingerprint_signal_only") is True
+                                   and c.get("noise_profile") is not None
+                                   and c.get("steering_fingerprint_model") is not None)
+        if fingerprint_signal_only:
+            self.fingerprint_min_score = self.fingerprint_weak_min_score = 0.0
+            self.fingerprint_min_margin = self.fingerprint_weak_min_margin = 0.0
         self.spectral_smoothing_frames = 1
         if c.get("noise_profile") is not None:
             from localization.noise_profile import validate_profile
@@ -199,6 +208,9 @@ class Localizer:
                 raise ValueError("profile temporal_confirmation_frames must be an integer between two and ten")
             self.temporal_confirmation_frames = requested
         self.temporal_policy = "fresh_consecutive_v1" if self._noise_profile is not None else "legacy_consecutive_v1"
+        if fingerprint_signal_only:
+            self.temporal_confirmation_frames = 1
+            self.temporal_policy = "fingerprint_signal_only_v1"
         self._configure_candidates()
         if self.srp_weak_signal_enabled and self._srp is None:
             raise ValueError("SRP weak-signal policy requires a geometry SRP model and noise profile")
@@ -415,7 +427,7 @@ class Localizer:
             values.append(float(np.clip((a+fraction*(b-a))/max(math.sqrt(energies[first]*energies[second]), 1e-15), 0, 1)))
         return values
 
-    def _profile_curves(self, values):
+    def _profile_curves(self, values, voice_samples=None):
         if len(values) != self._noise_profile["frame_samples"]:
             raise ValueError("noise profile PCM frame length does not match its preprocessing metadata")
         parameters = self._window_parameters(len(values))
@@ -427,10 +439,12 @@ class Localizer:
             self._spectral_power_sum = np.zeros_like(power)
             self._spectral_cross_sum = np.zeros_like(cross)
         if len(self._spectral_history) == self.spectral_smoothing_frames:
-            old_power, old_cross, _ = self._spectral_history.pop(0)
+            old_power, old_cross, _, _ = self._spectral_history.pop(0)
             self._spectral_power_sum -= old_power
             self._spectral_cross_sum -= old_cross
-        self._spectral_history.append((power, cross, float(np.mean(np.abs(values) >= 32700/32768))))
+        self._spectral_history.append(
+            (power, cross, float(np.mean(np.abs(values) >= 32700/32768)), voice_samples)
+        )
         self._spectral_power_sum += power
         self._spectral_cross_sum += cross
         count = len(self._spectral_history)
@@ -563,6 +577,13 @@ class Localizer:
         width = (spans[0] + spans[1] + 2) * self._resolution_deg / 2.0
         return float(np.clip(width, self._resolution_deg, 90.0))
 
+    def shared_window_pcm(self, expected_samples):
+        chunks = [item[3] for item in self._spectral_history]
+        if (not chunks or any(chunk is None for chunk in chunks)
+                or sum(len(chunk) for chunk in chunks) != expected_samples):
+            return None
+        return np.concatenate(chunks).astype("<i2", copy=False).tobytes()
+
     def process(self, samples):
         values = _float_pcm(samples)
         powers = np.mean((values - np.mean(values, axis=0))**2, axis=0)
@@ -570,8 +591,11 @@ class Localizer:
         level = float(np.median(levels))
         clip_ratio = float(np.mean(np.abs(values) >= 32700.0 / 32768))
         if self._noise_profile is not None:
+            column = self.config.get("shared_speaker_column")
+            pcm = np.asarray(samples) if column is not None else None
+            voice_samples = pcm[:, column] if pcm is not None and pcm.dtype == np.int16 else None
             (curves, lags, raw_delays, coherences, pair_ratios, band_powers,
-             spectral_bins, raw_spatial_diagnostics) = self._profile_curves(values)
+             spectral_bins, raw_spatial_diagnostics) = self._profile_curves(values, voice_samples)
         else:
             curves, lags, raw_delays, coherences, pair_ratios, band_powers, spectral_bins = self._curves(values)
             raw_spatial_diagnostics = True
@@ -588,7 +612,7 @@ class Localizer:
         activity_gates = {"absolute_level": bool(band_level >= self.min_level_dbfs),
                           "snr": bool(snr >= self.min_snr_db),
                           "spectral": bool(spectral_bins >= self.min_spectral_bins)}
-        weak_signal_candidate = bool(fingerprint_mode and not warmup
+        weak_signal_candidate = bool(fingerprint_mode and self.fingerprint_weak_signal_enabled and not warmup
             and band_level < self.min_level_dbfs
             and band_level >= self.fingerprint_weak_min_level_dbfs
             and snr >= self.fingerprint_weak_min_snr_db and activity_gates["spectral"])
@@ -670,6 +694,7 @@ class Localizer:
                 "pair_weights": np.round(self._pair_weights, 6).tolist(),
                 "fingerprint_min_score": self.fingerprint_min_score,
                 "fingerprint_min_margin": self.fingerprint_min_margin,
+                "fingerprint_weak_signal_enabled": self.fingerprint_weak_signal_enabled,
                 "fingerprint_weak_min_level_dbfs": self.fingerprint_weak_min_level_dbfs,
                 "fingerprint_weak_min_snr_db": self.fingerprint_weak_min_snr_db,
                 "fingerprint_weak_min_score": self.fingerprint_weak_min_score,

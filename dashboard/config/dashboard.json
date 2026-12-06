@@ -9,8 +9,11 @@
     "max_duration_seconds": 15,
     "max_distance_m": 3.0,
     "target_max_age_ms": 1000,
-    "scan_max_age_ms": 1000,
-    "stop_distance_m": 0.3,
+    "stop_distance_m": 0.5,
+    "visual_head_follow": {
+      "enabled": true,
+      "pitch_feedback_offset_deg": 3.51
+    },
     "range_tolerance_m": 0.05,
     "head_search": {
       "pitch_command_deg": 25,
@@ -18,13 +21,13 @@
       "feedback_pitch_tolerance_deg": 2.0
     },
     "arrival_contract": {
-      "target_distance_m": 0.3,
+      "target_distance_m": 0.5,
       "target_tolerance_m": 0.05,
-      "vendor_stop_hold_distance_m": 0.3,
+      "vendor_stop_hold_distance_m": 0.5,
       "vendor_head_buffer_stop_enabled": false,
       "vendor_head_buffer_stop_threshold_px": 70,
       "vendor_evidence_kind": "installed_configuration_not_measured_stop",
-      "vendor_evidence_source": "artifacts/approach-distance03-20261129/report.md"
+      "vendor_evidence_source": "artifacts/vendor-stop-config-20261129/pitch-profile-audit.md"
     },
     "minimum_clearance_m": 0.2,
     "verified_max_speed_m_s": 0.30,
@@ -44,11 +47,13 @@
     "development_native_target": {
       "enabled": true,
       "scope": "single_person_front_hemisphere_development",
-      "evidence_id": "vendor-fullplan-polar-contract:20261129",
+      "evidence_id": "vendor-local-planner-polar-coordinate:20261204",
       "angle_field": "angle",
       "angle_unit": "degrees",
       "angle_sign": 1,
       "angle_offset_deg": 0,
+      "angle_reference": "head",
+      "head_yaw_zero_deg": 0.3,
       "distance_field": "distance",
       "distance_unit": "m",
       "frame": "base_link",
@@ -56,12 +61,12 @@
       "distance_tolerance_m": 0.5,
       "max_time_skew_ms": 300,
       "latency_bound_ms": 120,
-      "basis": "installed FullPlan config uses metre thresholds; vendor binary logs dist in m and angle in deg; saved single-person frame confirms positive angle is robot-left"
+      "basis": "Installed FullPlan adds hardware yaw minus head_yaw_compensation to the raw head-relative angle. The robot's joint_compensation.head_yaw_compensation is 0.3 degrees."
     },
     "development_motion": {
       "enabled": true,
       "scope": "single_static_caller_front_hemisphere",
-      "perception_mode": "post_vendor_head_aim_prelock",
+      "perception_mode": "vendor_polar",
       "backend": "vendor_fullplan",
       "requires_native_target_lock": true,
       "allow_fullplan_target_acquisition_probe": true,
@@ -84,7 +89,7 @@
     "ros": {
       "scan_topic": "/HardwareLidar_topic",
       "camera_info_topic": "/camera/camera_info",
-      "odom_topic": "/odom_combined",
+      "odom_topic": "/audio_track/odom_combined",
       "camera_header_history_size": 300,
       "lidar_recovery": {
         "stale_seconds": 0.8,
@@ -200,17 +205,21 @@
       "vendor_kw_detect": {"priority": 10, "ttl_seconds": 2.0}
     }
   },
+  "sound_localization_service": {
+    "gaze_source": "recent_observation"
+  },
   "sound_gaze": {
     "enabled": true,
     "poll_interval_seconds": 0.1,
     "max_observation_age_ms": 1500,
+    "target_speaker_min_score": 0.45,
     "confirm_tolerance_deg": 15,
     "deadband_deg": 4,
     "max_step_deg": 76,
     "min_command_interval_seconds": 0.1,
     "target_filter_alpha": 0.35,
     "playback_check_interval_seconds": 0.5,
-    "pitch_command_deg": 25
+    "pitch_command_deg": -25
   },
   "sensors": {
     "lidar": {"label": "2D LiDAR", "topic_key": "lidar", "presence_topic": "/HardwareLidar_topic"},

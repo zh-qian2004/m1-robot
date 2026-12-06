@@ -100,11 +100,9 @@ try {
   assert.equal(resolveApproachUtterance(recovered).status, 'ready', 'old Gateway turn survived restart')
   report.cases.push({ name: 'restart_with_orphan_turn', scope: 'recorded_timing_with_injected_fault', status: 'ready' })
 
-  for (const scenario of ['arrival', 'target_lost', 'head_not_found',
-    'zero_latency_receipts', 'zero_latency_target_lost', 'bounded_sweep', 'bounded_sweep_target_changed',
-    'current_view_visual', 'current_view_visual_target_changed',
-    'vendor_concurrent_visual', 'vendor_concurrent_visual_target_changed',
-    'vendor_concurrent_visual_stop_reset', 'vendor_concurrent_visual_stop_reset_target_changed']) {
+  // Exercise the live caller route with factory arrival, missing acquisition,
+  // and loss after the FullPlan session starts.
+  for (const scenario of ['arrival', 'native_missing', 'target_lost']) {
     const binding = resolveApproachUtterance(recorded)
     const reset = await bridge.request('POST', '/__replay/reset', {
       scenario, start_mono: binding.utterance.end_captured_mono + 1,
@@ -117,10 +115,13 @@ try {
       delay: async ms => { now += ms }, schedule: () => null, unschedule: () => {},
       publishEvent: async event => { events.push(event); return { accepted: true } } })
     const tools = new M1RobotTools({ dashboard, approachLifecycle: lifecycle,
-      speakers: { approachUtterance: async ({ turnId }) => {
-        assert.equal(turnId, recorded.turnId)
-        return resolveApproachUtterance(recorded)
-      } } })
+      speakers: {
+        turnStore: { sessionId: recorded.sessionId },
+        approachUtterance: async ({ turnId }) => {
+          assert.equal(turnId, recorded.turnId)
+          return resolveApproachUtterance(recorded)
+        },
+      } })
     tools.approachContext.now = () => now
     try {
       await tools.initialize()
@@ -142,63 +143,32 @@ try {
       }
       const final = await dashboard.approachStatus()
       const details = (await bridge.request('GET', '/__replay/report')).body
-      if (['arrival', 'zero_latency_receipts', 'bounded_sweep',
-        'current_view_visual', 'vendor_concurrent_visual', 'vendor_concurrent_visual_stop_reset'].includes(scenario)) {
+      assert.equal(final.perception_mode, 'vendor_polar')
+      assert.equal(details.physical_success_evidence, false)
+      assert.equal(details.search_replays.length, 0)
+      if (scenario === 'arrival') {
         assert.equal(final.state, 'arrived', JSON.stringify({ final, details }))
         assert.equal(final.started, true)
         assert.equal(final.completion_confirmed, true)
         assert.equal(final.physical_stop_confirmed, true)
-        assert.ok(events.some(event => event.text.includes('已经到达')) || startup.status === 'arrived')
+        assert.equal(final.native_feedback, 11)
+        assert.equal(final.target.source, '/audio_track/polar_target')
+        assert.ok(events.some(event => event.text.includes('「我到了。」')) || startup.status === 'arrived')
       } else {
         assert.equal(final.completion_confirmed, false)
-        assert.ok(['failed', 'blocked', 'cancelled'].includes(final.state), JSON.stringify({ final, details }))
-        assert.ok(events.every(event => !event.text.includes('已经到达')))
-        if (scenario === 'head_not_found') assert.equal(final.started, false)
+        const missing = scenario === 'native_missing'
+        assert.equal(final.state, missing ? 'blocked' : 'failed', JSON.stringify({ final, details }))
+        assert.equal(final.reason, 'native_target_unavailable')
+        assert.equal(details.native_calls.some(call => call.action === 'FullPlan.start'), !missing)
+        assert.equal(details.motion_calls.some(call => call.action === 'MOTION_STOP'), !missing)
+        const speech = missing ? '这次没能确认要靠近的人。' : '刚才跟丢了，我已经停下了。'
+        assert.ok(events.some(event => event.text.includes(`「${speech}」`)), JSON.stringify({
+          events, started: final.started, person_observed: final.person_observed,
+          physical_stop_confirmed: final.physical_stop_confirmed,
+        }))
       }
-      if (/^(current_view|vendor_concurrent)_visual/.test(scenario)) {
-        const stopReset = scenario.includes('_stop_reset')
-        const source = stopReset ? 'calibrated_visual_centering' :
-          scenario.startsWith('current_view') ? 'current_view_visual' : 'vendor_concurrent_visual'
-        const replay = details.search_replays[0]
-        assert.equal(replay.result.evidence_source, source)
-        // The public lifecycle status intentionally projects a smaller
-        // head-search summary; the full centering receipt remains in the
-        // replay diagnostic only.
-        for (const field of ['visual_evidence', 'vendor_started', 'timings', 'post_stop_correction', 'visual_checks']) {
-          assert.deepEqual(final.head_search[field], replay.result[field])
-        }
-        assert.notEqual(replay.result.feedback, 5)
-        assert.equal(details.physical_success_evidence, false)
-        const headMoves = details.head_calls.filter(call => call.action === 'head_move')
-        assert.equal(headMoves.length, stopReset ? 1 : 0)
-        if (stopReset) {
-          const correction = replay.result.post_stop_correction
-          assert.equal(replay.result.visual_centering.commanded, true)
-          assert.equal(replay.result.visual_centering.confirmed, true)
-          assert.equal(correction.attempted, true)
-          assert.equal(correction.confirmed, true)
-          assert.equal(correction.head_before.pitch, -4.21)
-          assert.equal(correction.target_pitch_deg, 25)
-          assert.equal(headMoves[0].yaw, correction.target_yaw_deg)
-          assert.ok(correction.elapsed_ms >= 600)
-          assert.equal(replay.result.visual_evidence.track_id, 7)
-        }
-        const actionCalls = details.head_calls.filter(call => /HeadOnly\.(start|stop)/.test(call.action))
-        if (scenario.startsWith('current_view')) {
-          assert.equal(actionCalls.length, 0)
-          assert.ok(replay.simulated_duration_ms < 2000)
-        } else {
-          assert.deepEqual(actionCalls.map(call => call.action), ['HeadOnly.start', 'HeadOnly.stop'])
-          assert.equal(actionCalls[0].goal_id, actionCalls[1].goal_id)
-          assert.ok(replay.simulated_duration_ms < (stopReset ? 15000 : 6000))
-        }
-        if (scenario.endsWith('_target_changed')) {
-          assert.equal(final.started, false)
-          assert.equal(final.reason, 'head_search_target_changed')
-          assert.ok(details.native_calls.every(call => call.action !== 'FullPlan.start'))
-        }
-      }
-      assert.ok(events.every(event => !/sensor_time|lidar|FullPlan|operation_id/.test(event.text)))
+      assert.equal(events.length, 1, JSON.stringify(events))
+      assert.ok(!/正在过去|开始靠近|sensor_time|lidar|FullPlan|operation_id/.test(events[0].text))
       report.cases.push({ name: scenario, scope: 'software_chain_simulated_hardware',
         initial: initial.output, final_state: final.state, reason: final.reason,
         completion_confirmed: final.completion_confirmed, lifecycle_events: events.map(event => event.text), details })

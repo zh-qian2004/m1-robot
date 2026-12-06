@@ -16,6 +16,27 @@ def finite(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def visible_people(frame):
+    return [track for track in frame.get("tracks") or [] if isinstance(track, dict)
+            and track.get("label") == "person" and track.get("track_state") == "confirmed"
+            and track.get("missed_frames", 0) == 0]
+
+
+def closest_to_image_center(people):
+    if len(people) == 1:
+        return people[0]
+    ranked = []
+    for person in people:
+        box = person.get("bbox_normalized")
+        if not isinstance(box, dict):
+            continue
+        x1, y1, x2, y2 = (box.get(key) for key in ("x1", "y1", "x2", "y2"))
+        if all(finite(v) for v in (x1, y1, x2, y2)) and 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1:
+            distance = ((x1 + x2) / 2 - .5) ** 2 + ((y1 + y2) / 2 - .5) ** 2
+            ranked.append((distance, str(person["track_id"]), person))
+    return min(ranked, key=lambda entry: entry[:2])[2] if ranked else None
+
+
 class BoundedHeadSweep:
     """Try each front-facing head pose once; require post-settle visual evidence.
 
@@ -114,20 +135,17 @@ class BoundedHeadSweep:
         # The tracker intentionally retains lost/tentative history in the
         # frame.  Those entries are not additional visible people and must
         # not hide one current confirmed caller during the bounded sweep.
-        tracks = [track for track in frame["tracks"] if isinstance(track, dict)
-                  and track.get("label") == "person"
-                  and track.get("track_state") == "confirmed"
-                  and track.get("missed_frames", 0) == 0]
-        if len(tracks) != 1:
-            return None, None
-        track = tracks[0]
-        if track.get("track_id") is None:
+        track = self._pick_person(visible_people(frame), frame.get("tracking_epoch"))
+        if track is None or track.get("track_id") is None:
             return None, None
         return {**settled, "track_id":track["track_id"], "tracking_epoch":track.get("tracking_epoch"),
                 "source_frame_sequence":sequence, "received_monotonic":stamp,
                 "source_capture_mono":captured,
                 "timestamp_kind":"post_settle_capture_and_receipt" if captured is not None
                                   else "post_settle_receipt_single_person_development"}, None
+
+    def _pick_person(self, tracks, epoch):
+        return tracks[0] if len(tracks) == 1 else None
 
     def run(self, deadline, cancelled, *, initial_yaw=None):
         result = {"attempted":True, "person_observed":False, "poses":[], "visual_evidence":None,
@@ -255,10 +273,13 @@ class CurrentViewObserver(BoundedHeadSweep):
 
     Callers can poll while waiting for quiet playback or a vendor Action. A
     candidate needs post-start fresh pose samples, a stable calibrated head,
-    and a newer unique-person frame. It is not a caller or movement lock.
+    and a newer frame. Current view can select by image center and later
+    probes can keep that exact track while other people remain visible.
     """
     def __init__(self, observe, vision, clock, *, after_mono, feedback_pitch,
-                 feedback_pitch_tolerance_deg=.5):
+                 feedback_pitch_tolerance_deg=.5, prefer_center=False, selected_identity=None):
+        self.prefer_center = prefer_center
+        self.selected_identity = selected_identity
         self.frame_epoch = None
         self.last_check = {"reason":"not_polled"}
         self.frame_metadata = {}
@@ -288,13 +309,27 @@ class CurrentViewObserver(BoundedHeadSweep):
     def diagnostics(self):
         return {**self.last_check, "frame":self.frame_metadata}
 
+    def _pick_person(self, tracks, epoch):
+        if self.selected_identity is not None:
+            track_id, expected_epoch = self.selected_identity
+            matching = [t for t in tracks if t.get("track_id") == track_id
+                        and t.get("tracking_epoch") == expected_epoch and epoch == expected_epoch]
+            return matching[0] if len(matching) == 1 else None
+        if self.prefer_center:
+            candidates = [t for t in tracks if t.get("track_id") is not None and t.get("tracking_epoch") == epoch]
+            person = closest_to_image_center(candidates)
+            if person is not None and len(candidates) > 1:
+                self.selected_identity = (person["track_id"], epoch)
+            return person
+        return super()._pick_person(tracks, epoch)
+
     def poll(self):
         pose, now = self.observe(), self.clock()
         age = (pose.get("ages") or {}).get("head")
         actual = (pose.get("head_yaw"), pose.get("head_pitch"))
         self.last_check = {"checked_mono":now, "head_age_seconds":age,
                            "head_yaw_deg":actual[0], "head_pitch_deg":actual[1]}
-        good = (self.feedback_pitch is not None and finite(age) and 0 <= age <= .5
+        good = (finite(age) and 0 <= age <= .5
                 and now-age > self.after_mono and all(finite(x) for x in actual)
                 and -45 <= actual[0] <= 45 and self._pitch_matches(actual[1]))
         if not good:
@@ -317,4 +352,7 @@ class CurrentViewObserver(BoundedHeadSweep):
             self.last_check.update(reason="visual_frame_not_eligible", **self.settled)
             return None
         self.last_check.update(reason="unique_person_observed", **self.settled)
+        if self.selected_identity is not None:
+            self.last_check.update(reason="selected_person_observed", person_selection="image_center")
+            person["person_selection"] = "image_center"
         return person

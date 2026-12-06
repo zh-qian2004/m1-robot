@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
+
+const INPUT_TIMING_HISTORY = 8
 
 function addListener(socket, type, listener) {
   if (typeof socket.on === 'function') socket.on(type, listener)
@@ -60,11 +63,11 @@ export class RemoteClockEstimator {
 
 export class AudioInputForwarder {
   constructor({ url, WebSocketImpl, sendGateway, gatewayState, onStatus = () => {},
-    onTelemetry = () => {}, now = Date.now, clockEstimator = new RemoteClockEstimator(),
+    onTelemetry = () => {}, onPcm = null, now = Date.now, clockEstimator = new RemoteClockEstimator(),
     reconnectMinMs = 500, reconnectMaxMs = 5_000, maxGatewayBufferedBytes = 262_144 } = {}) {
     if (!url || !WebSocketImpl || !sendGateway || !gatewayState) throw new TypeError('AudioInputForwarder configuration is incomplete')
     Object.assign(this, { url, WebSocketImpl, sendGateway, gatewayState, onStatus, onTelemetry, now, clockEstimator,
-      reconnectMinMs, reconnectMaxMs, maxGatewayBufferedBytes })
+      reconnectMinMs, reconnectMaxMs, maxGatewayBufferedBytes, onPcm })
     this.socket = null
     this.stopped = true
     this.suppressed = false
@@ -72,6 +75,11 @@ export class AudioInputForwarder {
     this.reconnectDelay = reconnectMinMs
     this.reconnectTimer = null
     this.metrics = { frames: 0, bytes: 0, dropped: 0, reconnects: 0 }
+    this.loopDelay = monitorEventLoopDelay({ resolution: 100 })
+    this.inputTiming = []
+    this.lastPcmAt = null
+    this.pcmGapMs = 0
+    this.pcmCount = 0
   }
 
   start() {
@@ -85,6 +93,7 @@ export class AudioInputForwarder {
     clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     this.ready = false
+    this.loopDelay.disable()
     const socket = this.socket
     this.socket = null
     socket?.close?.()
@@ -102,6 +111,12 @@ export class AudioInputForwarder {
     this.socket = socket
     addListener(socket, 'open', () => {
       if (this.socket !== socket || this.stopped) return
+      this.inputTiming.length = 0
+      this.lastPcmAt = null
+      this.pcmGapMs = 0
+      this.pcmCount = 0
+      this.loopDelay.reset()
+      this.loopDelay.enable()
       this.reconnectDelay = this.reconnectMinMs
       this.onStatus({ component: 'audio_input', state: 'connected' })
     })
@@ -118,16 +133,18 @@ export class AudioInputForwarder {
         } else if (event?.type === 'audio_stats') this.#reportTiming(event)
         return
       }
+      const pcmAt = performance.now()
+      if (this.lastPcmAt !== null) this.pcmGapMs = Math.max(this.pcmGapMs, pcmAt - this.lastPcmAt)
+      this.lastPcmAt = pcmAt
+      this.pcmCount += 1
       const pcm = asBuffer(data)
       if (!this.ready || this.suppressed || !this.gatewayState().ready
         || this.gatewayState().bufferedAmount > this.maxGatewayBufferedBytes) {
         this.metrics.dropped += 1
         return
       }
-      if (this.sendGateway({ type: 'input_audio_buffer.append', audio: pcm.toString('base64') })) {
-        this.metrics.frames += 1
-        this.metrics.bytes += pcm.length
-      } else this.metrics.dropped += 1
+      if (this.onPcm) this.onPcm(pcm, frame => this.#forward(frame))
+      else this.#forward(pcm)
     })
     addListener(socket, 'error', error => {
       if (this.socket === socket) this.onStatus({ component: 'audio_input', state: 'error', error })
@@ -136,6 +153,7 @@ export class AudioInputForwarder {
       if (this.socket !== socket) return
       this.socket = null
       this.ready = false
+      this.loopDelay.disable()
       if (this.stopped) return
       this.onStatus({ component: 'audio_input', state: 'disconnected' })
       this.metrics.reconnects += 1
@@ -148,6 +166,16 @@ export class AudioInputForwarder {
     })
   }
 
+  #forward(pcm) {
+    const state = this.gatewayState()
+    if (this.ready && !this.stopped && !this.suppressed && state.ready
+      && state.bufferedAmount <= this.maxGatewayBufferedBytes
+      && this.sendGateway({ type: 'input_audio_buffer.append', audio: pcm.toString('base64') })) {
+      this.metrics.frames += 1
+      this.metrics.bytes += pcm.length
+    } else this.metrics.dropped += 1
+  }
+
   #reportTiming(event) {
     const receivedAtMs = this.now()
     const serverSentAtMs = Number(event.server_sent_at_ms ?? Number(event.ts) * 1_000)
@@ -155,6 +183,26 @@ export class AudioInputForwarder {
     if (!Number.isFinite(serverSentAtMs) || !Number.isFinite(captureToRobotSendMs)) return
     const timing = this.clockEstimator.observe(serverSentAtMs, receivedAtMs)
     if (!timing) return
+    this.inputTiming.push({
+      server_sent_at_ms: serverSentAtMs,
+      connector_received_at_ms: receivedAtMs,
+      server_sent_frames: event.sent_frames ?? null,
+      server_dropped_frames: event.dropped_frames ?? null,
+      server_queue_depth: event.queue_depth ?? null,
+      pcm_frames: this.pcmCount,
+      max_pcm_gap_ms: roundMs(this.pcmGapMs),
+      event_loop_max_interval_ms: this.loopDelay.count ? roundMs(this.loopDelay.max / 1e6) : null,
+    })
+    if (this.inputTiming.length > INPUT_TIMING_HISTORY) this.inputTiming.shift()
+    this.loopDelay.reset()
+    this.pcmCount = 0
+    this.pcmGapMs = 0
+    if (typeof event.backlog_id === 'string') {
+      const windows = this.inputTiming.slice()
+      setImmediate(() => this.onTelemetry({
+        event: 'audio.input_backlog', backlog_id: event.backlog_id, windows,
+      }))
+    }
     this.onTelemetry({
       event: 'audio.input_latency',
       direction: 'robot_to_agent',
@@ -189,6 +237,10 @@ export class AudioOutputBridge {
     this.connectPromise = null
     this.connectResolve = null
     this.connectReject = null
+    this.preconnectPromise = null
+    this.preconnectRequested = false
+    this.preconnected = false
+    this.awake = false
     this.stopped = false
     this.record = null
     this.pending = new Map()
@@ -205,8 +257,42 @@ export class AudioOutputBridge {
     else if (event.type === 'response.interrupted') this.cancel(event.reason || 'response_interrupted', event.responseId)
   }
 
+  preconnect(reason = 'wake') {
+    this.awake = true
+    if (this.stopped || this.record) return Promise.resolve(false)
+    if (this.preconnected && isOpen(this.socket)) return Promise.resolve(true)
+    if (this.preconnectPromise) return this.preconnectPromise
+    if (this.preconnectRequested && isOpen(this.socket)) return Promise.resolve(true)
+    this.preconnectRequested = true
+    this.onStatus({ component: 'audio_output', state: 'preconnecting', reason })
+    this.preconnectPromise = this.#ensureSocket().then(socket => {
+      if (this.stopped || this.record || !isOpen(socket) || this.socket !== socket) return false
+      socket.send(JSON.stringify({ type: 'output_prepare', reason }))
+      return true
+    }).catch(error => {
+      this.preconnectRequested = false
+      if (!this.stopped) {
+        this.onStatus({ component: 'audio_output', state: 'preconnect_error', error })
+      }
+      return false
+    }).finally(() => {
+      this.preconnectPromise = null
+    })
+    return this.preconnectPromise
+  }
+
+  releasePreconnect(reason = 'sleep') {
+    this.awake = false
+    if (this.record) return false
+    if (!this.socket && !this.connectPromise) return false
+    this.#disconnectSocket(`preconnect released: ${reason}`)
+    this.onStatus({ component: 'audio_output', state: 'idle', reason })
+    return true
+  }
+
   stop() {
     this.stopped = true
+    this.awake = false
     this.#cancelPending('connector_stopped')
     this.#finishCancelled('connector_stopped')
     this.#disconnectSocket('connector stopped')
@@ -373,6 +459,8 @@ export class AudioOutputBridge {
     record.streamId = `m1_${randomUUID().replaceAll('-', '')}`
     record.activatedAtMs = this.now()
     this.record = record
+    this.preconnectRequested = false
+    this.preconnected = false
     this.onStatus({ component: 'audio_output', state: 'connecting', responseId })
     this.#ensureSocket().then(() => {
       if (this.record !== record || record.cancelRequested || !isOpen(this.socket)) return
@@ -436,6 +524,13 @@ export class AudioOutputBridge {
   }
 
   #serviceEvent(event) {
+    if (event.type === 'output_prepared') {
+      if (!this.record) {
+        this.preconnected = true
+        this.onStatus({ component: 'audio_output', state: 'preconnected' })
+      }
+      return
+    }
     const record = this.record
     if (!record || !idsMatch(record, event)) return
     if (event.type === 'output_ready') {
@@ -539,6 +634,7 @@ export class AudioOutputBridge {
     this.onPlayback(false, record)
     this.onStatus({ component: 'audio_output', state, responseId: record.responseId, reason })
     this.#startNext()
+    if (this.awake && !this.record && !this.stopped) void this.preconnect('next_response')
   }
 
   #startNext() {
@@ -555,6 +651,8 @@ export class AudioOutputBridge {
     this.connectPromise = null
     this.connectResolve = null
     this.connectReject = null
+    this.preconnectRequested = false
+    this.preconnected = false
     if (reject) reject(new Error(reason))
     socket?.close?.()
   }
@@ -568,6 +666,12 @@ export class M1AudioBridge {
   }
   start() { this.input.start() }
   stop() { this.input.stop(); this.output.stop() }
-  handleGateway(event) { this.output.handleGateway(event) }
+  handleGateway(event) {
+    if (event?.type === 'voice.sleep') {
+      if (event.state === 'awake') void this.output.preconnect('wake')
+      else if (event.state === 'sleeping') this.output.releasePreconnect('sleep')
+    }
+    this.output.handleGateway(event)
+  }
   setPlaybackActive(active) { if (this.halfDuplex) this.input.setSuppressed(active) }
 }

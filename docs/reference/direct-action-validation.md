@@ -4,7 +4,7 @@
 
 - **调查日期**: 2026-11-09 21:40 – 22:30 CST
 - **调查方式**: SSH 只读检查。**未发布任何控制消息、未调用任何 Service/Action、未修改任何进程或文件**；机器人在整个调查期间保持充电桩静止状态。
-- **输入材料**: [control-interface-inventory.md](control-interface-inventory.md)、[ros2-topics.txt](artifacts/control-interface-inventory/ros2-topics.txt)、[ros2-services-actions-nodes.txt](artifacts/control-interface-inventory/ros2-services-actions-nodes.txt)、机器人端只读复核（见证据节）。
+- **输入材料**: [控制接口清单](control-interface-inventory.md)、`artifacts/control-interface-inventory/ros2-topics.txt`、`artifacts/control-interface-inventory/ros2-services-actions-nodes.txt`（两份原始枚举未随仓库发布）、机器人端只读复核（见证据节）。
 - **交付物**: 本报告 + [action-catalog.yaml](action-catalog.yaml)（机器可读动作目录）
 
 ---

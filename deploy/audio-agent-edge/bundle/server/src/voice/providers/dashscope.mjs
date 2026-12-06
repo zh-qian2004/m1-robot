@@ -16,6 +16,13 @@ import { isRecoverableRealtimeInactivityError, RealtimeConfigurationError } from
 import { openAiCompatibleProtocol } from './openai-compatible-protocol.mjs'
 
 const connection = providerRuntimeConfiguration('dashscope')
+const TURN_DETECTION_TYPES = new Set(['server_vad', 'smart_turn', 'smart_turn_v2'])
+const INPUT_LANGUAGES = new Set(['zh', 'en', 'ja', 'ko', 'vi', 'th', 'id', 'ar', 'fr', 'de', 'es', 'pt', 'ru', 'it'])
+
+function sessionTurnDetection(sessionOptions, fallback) {
+  const type = String(sessionOptions?.turnDetection || '').trim()
+  return type ? { type } : fallback
+}
 
 function classifyError(message) {
   if (isRecoverableRealtimeInactivityError(message)) return 'inactivity'
@@ -60,6 +67,16 @@ function responseModalities(profile) {
 
 function validateSessionOptions({ sessionOptions = {} } = {}) {
   const profile = activeModelProfile()
+  const turnDetection = String(sessionOptions.turnDetection || '').trim()
+  const inputLanguage = String(sessionOptions.inputLanguage || '').trim()
+  if (inputLanguage && !INPUT_LANGUAGES.has(inputLanguage)) {
+    throw new RealtimeConfigurationError(`不支持的 Qwen Audio 输入语言：${inputLanguage}`)
+  }
+  if (turnDetection && !TURN_DETECTION_TYPES.has(turnDetection)) {
+    throw new RealtimeConfigurationError(
+      `不支持的 Qwen Audio 断句模式：${turnDetection}`,
+    )
+  }
   if (profile.sessionConstraints.workspaceEndpoint) {
     // This API requires a workspace endpoint. Reject the known incompatible public
     // endpoints, but allow user-managed proxies instead of enforcing a host allowlist.
@@ -151,8 +168,11 @@ export const dashscopeProvider = {
         }
       }
       session.turn_detection = profile.transportCapabilities.audioInput
-        ? profile.sessionDefaults.turnDetection
+        ? sessionTurnDetection(sessionOptions, profile.sessionDefaults.turnDetection)
         : null
+      if (profile.id.startsWith('qwen-audio-3.1-') && sessionOptions?.inputLanguage) {
+        session.input_audio_transcription = { language: sessionOptions.inputLanguage }
+      }
     }
     return session
   },

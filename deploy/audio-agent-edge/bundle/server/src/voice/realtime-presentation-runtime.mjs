@@ -86,6 +86,7 @@ export class RealtimePresentationRuntime {
     announcementQuietMs,
     responseContextCleanupMs,
     turnCitations = null,
+    evidencePolicy = null,
   }) {
     this.ownerId = ownerId
     this.sessionId = sessionId
@@ -104,6 +105,7 @@ export class RealtimePresentationRuntime {
     this.announcementQuietMs = announcementQuietMs
     this.responseContextCleanupMs = responseContextCleanupMs
     this.turnCitations = turnCitations
+    this.evidencePolicy = evidencePolicy
     this.contexts = new Map()
     this.playbackTurns = new Map()
     this.lastCorrectionTurn = null
@@ -232,6 +234,31 @@ export class RealtimePresentationRuntime {
   handle(event) {
     if (!PRESENTATION_RESPONSE_EVENTS.has(event?.type)) return false
     if (event.type === 'response.created') return true
+    const context = this.#contextFor(event)
+    if (this.evidencePolicy?.enabled && context && this.evidencePolicy.tracks(context.turnId)
+      && ['model', 'agent'].includes(context.origin)) {
+      if (!this.evidencePolicy.known(context.turnId)) {
+        context.evidencePending ||= []
+        context.evidencePending.push(event)
+        if (!context.evidenceTimer) {
+          context.evidenceTimer = setTimeout(() => {
+            this.send({ type: GatewayServerEvent.ERROR, message: '本轮没有形成有效转写，请再说一次。' })
+            this.send({ type: GatewayServerEvent.TRANSCRIPT_DISCARD, role: 'user',
+              turnId: context.turnId, reason: 'evidence_transcript_timeout' })
+          }, 1500)
+          context.evidenceTimer.unref?.()
+        }
+        if (context.evidencePending.length > 128) {
+          this.send({ type: GatewayServerEvent.TRANSCRIPT_DISCARD, role: 'user',
+            turnId: context.turnId, reason: 'evidence_buffer_limit' })
+        }
+        return true
+      }
+      if (event.type !== 'response.done' && (context.evidenceBlocked || this.evidencePolicy.blocked(context.turnId))) {
+        context.evidenceBlocked = true
+        return true
+      }
+    }
     if (
       event.type === 'response.audio.delta'
       || event.type === 'response.output_audio.delta'
@@ -255,6 +282,17 @@ export class RealtimePresentationRuntime {
       this.#responseDone(event)
     }
     return true
+  }
+
+  releaseEvidence(turnId) {
+    for (const context of this.contexts.values()) {
+      if (context.turnId !== turnId || !context.evidencePending?.length) continue
+      clearTimeout(context.evidenceTimer)
+      context.evidenceTimer = null
+      const pending = context.evidencePending
+      context.evidencePending = []
+      for (const event of pending) this.handle(event)
+    }
   }
 
   #contextFor(event) {
@@ -361,6 +399,15 @@ export class RealtimePresentationRuntime {
   #responseDone(event) {
     const id = realtimeResponseId(event)
     const context = this.contexts.get(id)
+    const evidenceBlocked = this.evidencePolicy?.enabled && context
+      && (context.evidenceBlocked || this.evidencePolicy.blocked(context.turnId))
+    const evidenceCorrection = evidenceBlocked && !context.hasFunctionCall
+      ? this.evidencePolicy.correction(context.turnId) : null
+    if (evidenceBlocked && !context.hasFunctionCall) {
+      context.suppressed = true
+      // An unheard unsupported answer must not become provider-side memory.
+      this.getFrontend()?.discardResponseConversation?.(id)
+    }
     const awaitsPlayback = this.getPlaybackReceipts()
     const terminalToolResponse = this.toolCalls.consumeTerminalToolResponse(id)
     const responseTurnId = context?.turnId || this.turns.turnId
@@ -379,7 +426,7 @@ export class RealtimePresentationRuntime {
       && !suppressToolFollowUp,
     )
     if (context) context.awaitsToolFollowUp = toolFollowUpPending
-    const guardDecision = evaluateResponseGuards({
+    const guardDecision = evidenceCorrection || evaluateResponseGuards({
       origin: context?.origin || 'model',
       hasFunctionCall: Boolean(context?.hasFunctionCall),
       failed,

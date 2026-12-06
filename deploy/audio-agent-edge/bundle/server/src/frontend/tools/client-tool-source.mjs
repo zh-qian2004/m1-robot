@@ -20,7 +20,11 @@ export class ClientToolSource {
       definition: { type: 'function', function: {
         name: tool.name, description: tool.description, parameters: tool.inputSchema,
       } },
-      policy: { responseOnSuccess: tool.response_on_success || 'auto' },
+      policy: {
+        responseOnSuccess: tool.response_on_success || 'auto',
+        ...(tool.max_calls_per_turn === undefined
+          ? {} : { maxCallsPerTurn: tool.max_calls_per_turn }),
+      },
     }]))
   }
 

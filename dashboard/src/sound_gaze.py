@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import copy
+import json
+import logging
 import math
 import threading
 import time
+from pathlib import Path
+
+
+LOG = logging.getLogger("dashboard.sound_gaze")
 
 
 def finite(value):
@@ -19,7 +25,7 @@ class SoundGazeController:
     """Turn only the head toward a confirmed, recent front-hemisphere sound."""
 
     def __init__(self, localization, observe, head_move, playback_reader, control_status,
-                 config=None, *, clock=time.monotonic):
+                 config=None, *, preference_path=None, clock=time.monotonic):
         config = config or {}
         self.localization = localization
         self.observe = observe
@@ -30,6 +36,7 @@ class SoundGazeController:
         self.enabled = config.get("enabled", True) is True
         self.interval = max(.1, float(config.get("poll_interval_seconds", .2)))
         self.max_age_ms = min(1500., max(100., float(config.get("max_observation_age_ms", 700))))
+        self.target_speaker_min_score = float(config.get("target_speaker_min_score", .45))
         self.confirm_tolerance_deg = min(30., max(5., float(config.get("confirm_tolerance_deg", 15))))
         self.deadband_deg = min(20., max(3., float(config.get("deadband_deg", 10))))
         # 76 degrees spans the complete documented yaw envelope (-38..38).
@@ -46,9 +53,21 @@ class SoundGazeController:
             raise ValueError("sound gaze pitch must be within head command limits")
         self.lock = threading.RLock()
         self.operations = threading.RLock()
+        self.preference_path = Path(preference_path) if preference_path else None
+        self.target_speaker_id = None
+        if self.preference_path and self.preference_path.is_file():
+            try:
+                value = json.loads(self.preference_path.read_text(encoding="utf-8"))["speaker_id"]
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("invalid sound gaze speaker preference")
+                self.target_speaker_id = value or None
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("Could not read sound gaze preference", exc_info=True)
+        self.last_speaker_window_mono = self.clock()
         self.stop_event = threading.Event()
         self.thread = None
-        self.yielded_until = 0.
+        self.head_yields = {}
+        self.next_yield_id = 0
         self.state = "disabled" if not self.enabled else "starting"
         self.reason = "config_disabled" if not self.enabled else "startup"
         self.pending = None
@@ -73,15 +92,77 @@ class SoundGazeController:
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=self.interval + 2.)
-        self.thread = None
+        with self.operations:
+            self.thread = None
+
+    def set_target_speaker(self, speaker_id):
+        with self.operations, self.lock:
+            if self.target_speaker_id == speaker_id:
+                return self.snapshot()
+            if self.preference_path:
+                self.preference_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.preference_path.with_suffix(".tmp")
+                temporary.write_text(json.dumps({"speaker_id": speaker_id}), encoding="utf-8")
+                temporary.replace(self.preference_path)
+            self.target_speaker_id = speaker_id
+            self.last_speaker_window_mono = self.clock()
+            self.pending = self.tracking_target = self.last_observation_id = None
+            if self.enabled:
+                self._set_state("idle", "waiting_for_target_speaker" if speaker_id else "waiting_for_sound")
+            return self.snapshot()
+
+    def observe_speaker(self, event):
+        with self.operations:
+            if (not self.enabled or self.stop_event.is_set() or self.target_speaker_id is None
+                    or event.get("type") != "speaker.identity.localized_candidate"
+                    or event.get("status") != "candidate"
+                    or event.get("speaker_id") != self.target_speaker_id
+                    or event.get("audio_timing_source") != "alsa_shared_capture"):
+                return
+            confidence = event.get("confidence")
+            if not finite(confidence) or confidence < self.target_speaker_min_score:
+                return
+            captured = event.get("audio_end_captured_mono")
+            angle = event.get("azimuth_deg")
+            identifier = event.get("window_id")
+            if (not finite(captured) or captured <= self.last_speaker_window_mono
+                    or not finite(angle) or not isinstance(identifier, str) or not identifier):
+                return
+            now = self.clock()
+            age_ms = (now - captured) * 1000
+            if not 0 <= age_ms <= self.max_age_ms:
+                return
+            self.last_speaker_window_mono = captured
+            if abs(angle) > 90.:
+                self._set_state("blocked", "sound_behind_not_supported")
+                return
+            self._tick({"id": identifier, "azimuth_deg": angle, "age_ms": age_ms,
+                        "source": "localized_speaker", "speaker_id": self.target_speaker_id,
+                        "confidence": confidence, "captured_mono": captured})
 
     def yield_head(self, seconds):
         if finite(seconds) and seconds > 0:
             with self.operations:
                 with self.lock:
-                    self.yielded_until = max(self.yielded_until, self.clock() + float(seconds))
+                    self.next_yield_id += 1
+                    token = self.next_yield_id
+                    self.head_yields[token] = self.clock() + float(seconds)
                     self.pending = None
                     self.tracking_target = None
+                    self.last_observation_id = None
+                    return token
+        return None
+
+    def release_head(self, token):
+        with self.operations:
+            with self.lock:
+                self.head_yields.pop(token, None)
+
+    def _yielded(self):
+        now = self.clock()
+        self.head_yields = {token: deadline for token, deadline in self.head_yields.items()
+                            if now < deadline}
+        return bool(self.head_yields)
 
     def _set_state(self, state, reason):
         with self.lock:
@@ -106,10 +187,15 @@ class SoundGazeController:
 
     def _blocked(self, observation, control):
         with self.lock:
-            if self.clock() < self.yielded_until:
+            if self._yielded():
                 return "other_head_command"
-        if control.get("approach_active"):
-            return "approach_active"
+        if control.get("approach_state") in {"starting", "approaching", "stopping"}:
+            return "fullplan_starting_or_active"
+        fullplan = control.get("fullplan_owner") or {}
+        if any(fullplan.get(key) is True for key in (
+                "active", "pending_start", "owns_session", "acceptance_outstanding",
+                "cleanup_pending", "external_full_active")):
+            return "vendor_head_owner"
         owner = control.get("head_owner") or {}
         if any(owner.get(key) for key in ("full_tracking_active", "active", "owns_session", "pending_start")):
             return "vendor_head_owner"
@@ -127,13 +213,19 @@ class SoundGazeController:
             return "head_feedback_unavailable"
         return None
 
-    def _tick(self):
+    def _tick(self, speaker_sound=None):
         with self.lock:
             self.metrics["polls"] += 1
         if not self.enabled:
             self._set_state("disabled", "config_disabled")
             return
-        sound = self._fresh_sound()
+        if self.target_speaker_id is not None and speaker_sound is None:
+            if (self.clock() - self.last_speaker_window_mono) * 1000 > self.max_age_ms:
+                with self.lock:
+                    self.pending = self.tracking_target = None
+                self._set_state("idle", "waiting_for_target_speaker")
+            return
+        sound = speaker_sound if speaker_sound is not None else self._fresh_sound()
         if sound is None:
             with self.lock:
                 self.pending = None
@@ -146,8 +238,10 @@ class SoundGazeController:
         blocked = self._blocked(observation, control)
         if blocked:
             with self.lock:
-                self.pending = None
-                self.tracking_target = None
+                if blocked != "head_feedback_unavailable":
+                    self.pending = None
+                    self.tracking_target = None
+                    self.last_observation_id = None
             self._set_state("blocked", blocked)
             return
         with self.lock:
@@ -156,7 +250,7 @@ class SoundGazeController:
                 self.last_observation_id = sound["id"]
                 self.metrics["fresh_observations"] += 1
                 pending = copy.deepcopy(self.pending)
-                if (sound.get("source") != "vendor_kw_detect" and
+                if (speaker_sound is None and sound.get("source") != "vendor_continuous_doa" and
                         (pending is None or abs(angular_error(
                         sound["azimuth_deg"], pending["azimuth_deg"])) > self.confirm_tolerance_deg)):
                     self.pending = sound
@@ -200,7 +294,9 @@ class SoundGazeController:
                     active = self.last_playback_active
             if active:
                 with self.lock:
+                    self.pending = None
                     self.tracking_target = None
+                    self.last_observation_id = None
                 self._set_state("blocked", "playback")
                 return
         except Exception as error:
@@ -246,8 +342,12 @@ class SoundGazeController:
             self._set_state("tracking", "continuous_command_in_flight")
             return
         try:
+            options = {}
+            if speaker_sound is not None:
+                deadline = speaker_sound["captured_mono"] + self.max_age_ms / 1000
+                options["cancelled"] = lambda: self.stop_event.is_set() or self.clock() > deadline
             receipt = self.head_move(yaw=target, pitch=self.pitch_deg, timeout=1.5,
-                                     actor="sound_gaze")
+                                     actor="sound_gaze", **options)
             with self.lock:
                 self.last_command_mono = self.clock()
                 self.last_command = {"target_yaw_deg": target, "target_pitch_deg": self.pitch_deg,
@@ -281,13 +381,15 @@ class SoundGazeController:
     def snapshot(self):
         with self.lock:
             return {"enabled": self.enabled, "state": self.state, "reason": self.reason,
+                    "target_speaker_id": self.target_speaker_id,
                     "pending": copy.deepcopy(self.pending),
                     "tracking_target": copy.deepcopy(self.tracking_target),
                     "last_command": copy.deepcopy(self.last_command),
                     "last_error": self.last_error, "metrics": copy.deepcopy(self.metrics),
-                    "yielded": self.clock() < self.yielded_until,
+                    "yielded": self._yielded(),
                     "config": {"poll_interval_seconds": self.interval,
                                "max_observation_age_ms": self.max_age_ms,
+                               "target_speaker_min_score": self.target_speaker_min_score,
                                "confirm_tolerance_deg": self.confirm_tolerance_deg,
                                "deadband_deg": self.deadband_deg,
                                "max_step_deg": self.max_step_deg,

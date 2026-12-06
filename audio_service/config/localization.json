@@ -14,6 +14,15 @@
     ],
     "chunk_frames": 1024
   },
+  "vendor_doa": {
+    "enabled": false,
+    "min_level_dbfs": -62
+  },
+  "shared_speaker_window": {
+    "enabled": true,
+    "port": 8096,
+    "channel": 0
+  },
   "algorithm": {
     "sample_rate": 16000,
     "microphones_m": null,
@@ -41,6 +50,8 @@
     "noise_profile_path": "data/localization-noise-profile.npz",
     "spectral_smoothing_frames": 5,
     "fingerprint_smoothing_frames": 6,
+    "fingerprint_signal_only": true,
+    "fingerprint_weak_signal_enabled": false,
     "fingerprint_runtime_step_deg": 5,
     "fingerprint_weak_min_level_dbfs": -70,
     "fingerprint_weak_min_snr_db": 2.5,
@@ -54,7 +65,7 @@
     "max_tdoa_mad_samples": 0.7
   },
   "playback": {
-    "url": "http://127.0.0.1:8091/api/audio/status",
+    "url": "http://127.0.0.1:8091/api/audio/playback",
     "poll_seconds": 0.3,
     "tail_seconds": 0.8
   },

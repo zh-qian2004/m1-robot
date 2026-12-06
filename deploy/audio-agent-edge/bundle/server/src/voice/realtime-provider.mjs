@@ -367,6 +367,7 @@ export class RealtimeFrontend {
     if (!this.capabilities.restoreConversationContext) return
     const recent = buildRecentConversationContext(
       this.agentContext.recentMessages,
+      { maxAgeMs: this.sessionOptions?.historyMaxAgeMs || 0 },
     )
     if (!recent) return
     const item = this.protocol.userTextItem([

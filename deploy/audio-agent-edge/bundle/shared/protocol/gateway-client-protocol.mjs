@@ -125,13 +125,15 @@ export const GatewayServerEnvelopeSchema = GatewayClientEnvelopeSchema.extend({
 })
 
 // Tool descriptions reuse name/description/inputSchema. GCP is the transport,
-// not an MCP server; response_on_success is a GCP presentation policy.
+// not an MCP server; response_on_success and max_calls_per_turn are GCP
+// presentation/execution policies.
 export const GatewayClientToolSchema = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
   description: z.string().trim().min(1).max(4_000),
   inputSchema: z.object({ type: z.literal('object') }).passthrough()
     .refine(value => new TextEncoder().encode(JSON.stringify(value)).length <= 16_384, 'Tool schema too large'),
-  response_on_success: z.enum(['auto', 'none']).optional(),
+  response_on_success: z.enum(['auto', 'none', 'if_silent']).optional(),
+  max_calls_per_turn: z.number().int().min(1).max(12).optional(),
 }).strict()
 
 export const GatewayClientToolsSchema = z.array(GatewayClientToolSchema).max(32)

@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 
+from head_search import closest_to_image_center
 from person_fusion import PersonFusion, _bearing_center, _bearing_interval, FusionUnavailable
 
 
@@ -103,6 +104,11 @@ def _people(vision):
             and track.get("track_state") == "confirmed" and track.get("missed_frames") == 0]
 
 
+def _matching_people(people, identity):
+    return [person for person in people if person.get("track_id") == identity["track_id"]
+            and person.get("tracking_epoch") == identity["tracking_epoch"]]
+
+
 def _select(value, keys):
     return {key: copy.deepcopy(value[key]) for key in keys if key in value}
 
@@ -129,9 +135,10 @@ def _tf_matrix(value):
 
 class ApproachPerception:
     def __init__(self, vision_client, sound_client, ros_transport, native_target_provider,
-                 profile_path=None, config=None, *, clock=time.monotonic):
+                 profile_path=None, config=None, *, motion_target_provider=None, clock=time.monotonic):
         self.vision, self.sound, self.ros = vision_client, sound_client, ros_transport
         self.native_target_provider = native_target_provider
+        self.motion_target_provider = motion_target_provider or native_target_provider
         self.config, self.clock = dict(config or {}), clock
         self.interval = max(.05, min(.5, float(self.config.get("poll_seconds", .1))))
         self.history_seconds = max(2., min(30., float(self.config.get("history_seconds", 30.))))
@@ -170,6 +177,36 @@ class ApproachPerception:
         return {"available": False, "reason": reason, "blocking_reasons": [reason], "target": None,
                 "target_lock_verified": False, "native_target_lock_verified": False,
                 "native_target_evidence": None, "identity_verified": False, **extra}
+
+    def vendor_target(self, *, since_mono):
+        """Read the factory target directly for FullPlan motion supervision."""
+        if self.closed:
+            return self._unavailable("perception_closed")
+        value = self.motion_target_provider()
+        distance, age_ms = value.get("distance_m"), value.get("age_ms")
+        if value.get("valid") is not True or not _finite(distance) or distance <= 0:
+            return self._unavailable("native_target_unavailable")
+        now = self.clock()
+        if (not _finite(age_ms) or not 0 <= age_ms <= self.config.get("target_max_age_ms", 700)
+                or now - age_ms / 1000 < since_mono):
+            return self._unavailable("native_target_time_mismatch")
+        return {"available": True, "target": {
+            "source": "/audio_track/polar_target", "range_scope": "vendor_fullplan_polar_target",
+            "distance_m": distance, "age_ms": age_ms, "identity_verified": False,
+            "azimuth_deg": value.get("azimuth_deg"), "received_mono": value.get("received_mono"),
+        }}
+
+    def fixed_goal_bearing(self, target, head):
+        """Project a stationary factory target using the existing polar contract."""
+        mapping = self.config.get("development_native_target") or {}
+        raw_angle, received = target.get("azimuth_deg"), target.get("received_mono")
+        skew = mapping.get("max_time_skew_ms")
+        if (mapping.get("enabled") is not True or not mapping.get("evidence_id")
+                or mapping.get("angle_unit") not in ("degrees", "radians")
+                or mapping.get("angle_sign") not in (-1, 1) or not _finite(mapping.get("angle_offset_deg"))
+                or not _finite(raw_angle) or not _finite(received) or not _finite(skew) or skew <= 0):
+            raise ValueError("fixed_goal_polar_mapping_unavailable")
+        return self._native_base_bearing(raw_angle, mapping, {"sensors": {"head": head}}, received, skew / 1000, {})
 
     def start(self):
         with self.lock:
@@ -668,6 +705,30 @@ class ApproachPerception:
                 if isinstance(sample, dict):
                     yield sample
 
+    def _native_base_bearing(self, raw_angle, mapping, record, received, max_skew, evidence):
+        angle = ((math.degrees(raw_angle) if mapping["angle_unit"] == "radians" else raw_angle)
+                 * mapping["angle_sign"] + mapping["angle_offset_deg"])
+        reference = mapping.get("angle_reference", "base")
+        evidence.update(raw_angle=raw_angle, angle_reference=reference)
+        if reference == "head":
+            zero = mapping.get("head_yaw_zero_deg")
+            if not _finite(zero):
+                raise ValueError("native_target_mapping_invalid")
+            # FullPlan uses the last hardware yaw received when it handles
+            # the polar message. The vision frame can have a different yaw.
+            head = max((sample for sample in self._sensor_samples((record,), "head")
+                        if _finite(sample.get("yaw_deg")) and _finite(sample.get("received_mono"))
+                        and received-max_skew <= sample["received_mono"] <= received+.001),
+                       key=lambda sample: sample["received_mono"], default=None)
+            if head is None:
+                raise ValueError("head_yaw_frame_unavailable")
+            yaw = head["yaw_deg"]-zero
+            angle += yaw
+            evidence.update(head_yaw_deg=yaw, head_feedback_mono=head["received_mono"])
+        elif reference != "base":
+            raise ValueError("native_target_mapping_invalid")
+        return (angle+180)%360-180
+
     def _sound_observation(self, payload, utterance_id, corrected_window=None):
         if (payload.get("valid") is not True or payload.get("calibrated", (payload.get("calibration") or {}).get("calibrated")) is not True
                 or payload.get("warmup") is True or payload.get("dsp_processed") is False
@@ -762,6 +823,9 @@ class ApproachPerception:
             return fail("visual_aim_frame_unavailable")
         vision, head = matched
         people, latest_people = _people(vision), _people(latest_vision)
+        if evidence.get("person_selection") == "image_center":
+            people = _matching_people(people, evidence)
+            latest_people = _matching_people(latest_people, evidence)
         for candidate_vision, candidates in ((vision, people), (latest_vision, latest_people)):
             if (candidate_vision.get("available") is not True or candidate_vision.get("stale") is True
                     or len(candidates) != 1 or candidates[0].get("track_id") != evidence["track_id"]
@@ -829,6 +893,7 @@ class ApproachPerception:
             return None
         angle = float(yaw)*sign
         identity = None
+        person_selection = None
         if visual:
             evidence = ((search.get("sweep") or {}).get("visual_evidence") if sweep
                         else search.get("visual_evidence")) or {}
@@ -842,6 +907,8 @@ class ApproachPerception:
                     or not _finite(evidence.get("head_yaw_deg"))
                     or abs(evidence["head_yaw_deg"]-yaw) > 3):
                 return None
+            if direct_visual and evidence.get("person_selection") == "image_center":
+                person_selection = "image_center"
             if direct_visual:
                 captured = evidence.get("source_capture_mono")
                 if (not _finite(after.get("pitch")) or not _finite(evidence.get("head_pitch_deg"))
@@ -883,6 +950,8 @@ class ApproachPerception:
             for vision, historical_head in reversed(frames):
                 frame = _frame(vision)
                 people = _people(vision)
+                if person_selection:
+                    people = _matching_people(people, evidence)
                 if (vision.get("available") is True and vision.get("stale") is not True
                         and frame.get("source_frame_sequence") == evidence.get("source_frame_sequence")
                         and frame.get("received_monotonic") == received
@@ -947,6 +1016,7 @@ class ApproachPerception:
                 "frame": frame, "utterance_id": uid, "sound_measurements": 0,
                 "direction_source": direction_source,
                 "search_target_identity": identity,
+                **({"person_selection": person_selection} if person_selection else {}),
                 "association_anchor_mono": float(completed),
                 "timing_scope": ("local_visual_search_single_person_development" if direct_visual
                                  else "local_vendor_headonly_single_person_development"),
@@ -955,7 +1025,7 @@ class ApproachPerception:
                              "calibrated_visual_centering" if centered else
                              "bounded_head_sweep" if sweep else "vendor_headonly_action",
                     "action": None if source == "current_view_visual" else
-                              "/ControlHeadMotion_topic" if sweep or centered else "AudioLocationHeadControl",
+                              "/ControlHeadMotion_topic" if sweep or centered else "/start_to_control_head",
                     "expected_yaw_deg": angle,
                     "commanded_by_repository": (search["visual_centering"]["commanded"] if centered
                                                 else source != "current_view_visual"),
@@ -964,16 +1034,7 @@ class ApproachPerception:
                 }}
 
     def resolve_sound_direction(self, utterance, *, vendor_head_search=None):
-        """Bind the command turn to one coarse front-hemisphere direction.
-
-        This boundary intentionally does not require a visible person.  The
-        vendor wake pipeline has already used the microphone angle to aim the
-        head; the repository only records which direction belongs to this call
-        and whether it is inside the supported front hemisphere.  Historical
-        ``recent_observation`` values retain their original analysis windows,
-        so they can be used only when that window is contained in this exact
-        utterance—not merely because they are the latest value.
-        """
+        """Bind a current caller-search result or a separately queried acoustic bearing."""
         event_id = call_event_id(utterance)
         base = {
             "schema": CALL_DIRECTION_SCHEMA,
@@ -988,23 +1049,27 @@ class ApproachPerception:
             return {**base, "reason": "perception_closed"}
         if not isinstance(utterance, dict) or event_id is None:
             return {**base, "reason": "captured_utterance_required"}
+        if utterance.get("selection_mode") == "current_view":
+            # The trusted current command identifies this request. Person
+            # identity and freshness come from the controller's own visual
+            # observation, independently of speaker audio segmentation.
+            if (not isinstance(vendor_head_search, dict) or vendor_head_search.get("evidence_source")
+                    not in ("current_view_visual", "vendor_concurrent_visual", "calibrated_visual_centering",
+                            "bounded_head_sweep")):
+                return {**base, "reason": "current_view_person_unavailable"}
+            direction = self._vendor_head_direction(utterance, vendor_head_search, base)
+            return direction if direction is not None else {**base, "reason": "vendor_head_direction_unavailable"}
         start, end = utterance.get("start_captured_mono"), utterance.get("end_captured_mono")
         if (not _finite(start) or not _finite(end) or not 0 <= start < end <= self.clock()+.001
                 or end-start > self.max_utterance_seconds or self.clock()-end > self.history_seconds
                 or utterance.get("discontinuity") is not False):
             return {**base, "reason": "utterance_capture_interval_invalid"}
-        # The vendor HeadOnly action already consumed its live microphone
-        # direction. Once its out-of-band result is bound to this call and
-        # passes the existing person/pose evidence checks, use it directly.
-        # A summon receipt never falls back to repository localization and
-        # repository sound observations can never veto this result.
-        vendor_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
-        if vendor_direction is not None:
-            return vendor_direction
         if vendor_head_search is not None:
-            # Summon operations always carry their owned vendor search receipt.
-            # An invalid receipt is a vendor-search failure; never substitute a
-            # second, independently computed repository acoustic direction.
+            # The local search inspects the current view first. Carry its
+            # verified person identity and bearing into visual/LiDAR prelock.
+            direction = self._vendor_head_direction(utterance, vendor_head_search, base)
+            if direction is not None:
+                return direction
             return {**base, "reason": "vendor_head_direction_unavailable"}
         records = self._sound_records()
         if not records:
@@ -1101,7 +1166,7 @@ class ApproachPerception:
             return {**base, "reason": "caller_behind_not_supported",
                     "azimuth_deg": angle, "sound_measurements": len(observations),
                     "frame": observations[0].get("frame")}
-        result = {**base,
+        return {**base,
                 "available": True, "reason": None, "azimuth_deg": angle,
                 "sector": "left" if angle > 15 else "right" if angle < -15 else "front",
                 "frame": observations[0].get("frame"), "utterance_id": uid,
@@ -1110,38 +1175,27 @@ class ApproachPerception:
                                            max(item["analysis_end_mono"] for item in observations)],
                 "timing_scope": "single_person_development" if development_timing else "verified",
                 "vendor_head_aim": {
-                    "owner": "vendor_audio_wake_pipeline",
-                    "action": "AudioLocationHeadControl",
+                    "owner": None,
+                    "action": None,
                     "expected_yaw_deg": max(-38.0, min(38.0, angle)),
                     "commanded_by_repository": False,
                 }}
-        if (isinstance(vendor_head_search, dict) and vendor_head_search.get("evidence_source")
-                in ("current_view_visual", "vendor_concurrent_visual", "calibrated_visual_centering")):
-            # The acoustic bearing remains authoritative when available, but
-            # it must not erase the visual identity already selected locally.
-            visual_direction = self._vendor_head_direction(utterance, vendor_head_search, base)
-            if visual_direction is None:
-                return {**base, "reason": "head_search_visual_evidence_invalid"}
-            if visual_direction.get("available") is not True:
-                return visual_direction
-            tolerance = self.profile.get("fusion_config", {}).get("sound_bearing_tolerance_deg", 30.)
-            if (not _finite(tolerance) or not 0 < tolerance <= 180 or
-                    abs((angle-visual_direction["azimuth_deg"]+180)%360-180) > tolerance):
-                return {**base, "reason": "head_search_sound_direction_mismatch"}
-            result.update(search_target_identity=visual_direction["search_target_identity"],
-                          association_anchor_mono=visual_direction["association_anchor_mono"],
-                          vendor_head_aim=visual_direction["vendor_head_aim"],
-                          direction_source="bound_utterance_sound",
-                          visual_search_source=visual_direction["direction_source"])
-        return result
 
     def prelock_call(self, utterance, *, vendor_head_search=None):
-        """Resolve the caller after the vendor wake pipeline has aimed the head.
-
-        This is a no-base, single-person development boundary.  It consumes
-        fresh post-aim visual/head/LiDAR observations, while the sound angle
-        remains tied to the original call event.
-        """
+        """Associate the caller with fresh visual, head-pose and LiDAR observations."""
+        if (isinstance(utterance, dict) and utterance.get("selection_mode") == "current_view"
+                and vendor_head_search is None):
+            event_id = call_event_id(utterance)
+            if self.closed or event_id is None:
+                return self._remember(self._unavailable(
+                    "perception_closed" if self.closed else "captured_utterance_required"))
+            result = self._current_view_lock(direction={
+                "call_event_id": event_id,
+                "utterance_id": f'{utterance["session_id"]}:{utterance["turn_id"]}',
+            })
+            result.update(call_event_id=event_id,
+                          status="locked" if result["available"] else "not_found")
+            return self._remember(result)
         direction = self.resolve_sound_direction(utterance, vendor_head_search=vendor_head_search)
         result = {
             "schema": "m1-caller-prelock/v1",
@@ -1189,13 +1243,16 @@ class ApproachPerception:
         # from being relabelled as a post-aim lock.
         evaluation_time = self.clock()
         identity = direction.get("search_target_identity")
+        selected_by_center = direction.get("person_selection") == "image_center"
         if identity and records:
             latest_vision = records[-1].get("vision", {})
             latest_people = _people(latest_vision)
+            if selected_by_center:
+                latest_people = _matching_people(latest_people, identity)
             if (len(latest_people) != 1 or latest_people[0].get("track_id") != identity["track_id"]
                     or _frame(latest_vision).get("tracking_epoch") != identity["tracking_epoch"]):
-                transition = self._stable_prelock_identity_transition(
-                    direction, records, sound_end)
+                transition = (None if selected_by_center else
+                              self._stable_prelock_identity_transition(direction, records, sound_end))
                 if transition is None:
                     result["reason"] = "head_search_target_changed"
                     self._remember(self._unavailable(result["reason"]))
@@ -1203,30 +1260,35 @@ class ApproachPerception:
                 identity = transition["to_identity"]
                 direction["search_target_identity"] = copy.deepcopy(identity)
                 direction["prelock_identity_transition"] = transition
-        # The development FullPlan producer already publishes the polar target
-        # consumed by its planner. Once the post-search view contains one
-        # stable person and that producer agrees with the bound call direction,
-        # do not hold motion behind a second reconstruction of old camera,
-        # head and LiDAR timestamps. The strict geometric path below remains
-        # the fallback and diagnostic path.
+        # A locally selected person needs a range from the current LiDAR scan.
+        # The polar-only shortcut remains available for callers without that
+        # visual receipt. With a receipt, use the visual/LiDAR probe or fusion.
         if records and records[-1].get("collected_mono", 0) > sound_end:
-            association = self._fast_vendor_polar_lock(
-                records[-1], direction=direction, identity=identity,
-                now=evaluation_time)
-            if association.get("available"):
-                result.update(
-                    status="locked", available=True, reason=None, association=association,
-                    target_lock_verified=True, native_target_lock_verified=True,
-                    motion_ready=True, target=copy.deepcopy(association["target"]),
-                    head_pose=None, lock_context=copy.deepcopy(association["lock_context"]),
-                    native_target_evidence=copy.deepcopy(association["native_target_evidence"]))
-                self._remember(association)
-                return result
-            failures.append(association.get("reason"))
+            if identity is None:
+                association = self._fast_vendor_polar_lock(records[-1], direction=direction, now=evaluation_time)
+                if association.get("available"):
+                    result.update(
+                        status="locked", available=True, reason=None, association=association,
+                        target_lock_verified=True, native_target_lock_verified=True,
+                        motion_ready=True, target=copy.deepcopy(association["target"]),
+                        head_pose=None, lock_context=copy.deepcopy(association["lock_context"]),
+                        native_target_evidence=copy.deepcopy(association["native_target_evidence"]))
+                    self._remember(association)
+                    return result
+                failures.append(association.get("reason"))
             probe = self._fullplan_probe_lock(
                 records[-1], direction=direction, identity=identity,
                 now=evaluation_time)
             if probe.get("available"):
+                if identity is not None:
+                    newest = records[-1]
+                    _, comparison = self._native_match(newest, probe["target"], newest.get("vision") or {},
+                        self.profile.get("transforms") or {}, evaluation_time, development=True)
+                    if comparison["reason"] == "native_target_geometric_mismatch":
+                        result.update(reason=comparison["reason"], native_target_evidence=comparison)
+                        self._remember(self._unavailable(result["reason"], native_target_evidence=comparison))
+                        return result
+                    probe["native_target_evidence"]["visual_lidar_comparison"] = comparison
                 result.update(
                     status="locked", available=True, reason=None, association=probe,
                     target_lock_verified=True, native_target_lock_verified=False,
@@ -1243,7 +1305,7 @@ class ApproachPerception:
                 # usable, let the controller retry after the perception
                 # poller publishes another one; never fall back to an older
                 # target record merely because it still exists in history.
-                result["reason"] = probe.get("reason") or association.get("reason")
+                result["reason"] = probe.get("reason") or next((reason for reason in failures if reason), None)
                 result["blocking_reasons"] = sorted({reason for reason in failures if reason})
                 self._remember(self._unavailable(
                     result["reason"] or "fresh_post_aim_observation_unavailable",
@@ -1268,7 +1330,8 @@ class ApproachPerception:
                     continue
             association = self._resolve_record(
                 record, records, sound=sound, now=evaluation_time,
-                development=True, association_mode="post_vendor_head_aim")
+                development=True, association_mode="post_vendor_head_aim",
+                selected_identity=identity if selected_by_center else None)
             if association.get("available"):
                 probe_start = (association.get("native_target_lock_verified") is not True
                     and (association.get("native_target_evidence") or {}).get("reason") ==
@@ -1366,9 +1429,6 @@ class ApproachPerception:
                 or not _finite(mapping.get("angle_offset_deg"))
                 or mapping.get("frame") != (self.profile.get("transforms") or {}).get("base_frame")):
             return fail("native_target_mapping_invalid")
-        angle = ((math.degrees(angle) if mapping["angle_unit"] == "radians" else angle)
-                 * mapping["angle_sign"] + mapping["angle_offset_deg"])
-        angle = (angle+180)%360-180
         distance *= units[mapping["distance_unit"]]
         latency = mapping.get("latency_bound_ms")
         native_age = value.get("age_ms")
@@ -1381,6 +1441,12 @@ class ApproachPerception:
         total_age_ms = native_age+latency+record_age_ms
         if total_age_ms > age_limit*1000:
             return fail("native_target_time_mismatch")
+        native_observation_mono = collected-native_age/1000
+        try:
+            angle = self._native_base_bearing(angle, mapping, record, native_observation_mono,
+                                              self.fusion.max_skew, evidence)
+        except ValueError as error:
+            return fail(str(error))
         tolerance = mapping.get("bearing_tolerance_deg")
         distance_tolerance = mapping.get("distance_tolerance_m")
         if (not _finite(tolerance) or not 0 < tolerance <= 30
@@ -1408,7 +1474,6 @@ class ApproachPerception:
                 sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
         else:
             association_id = lock_context.get("association_evidence_id")
-        native_observation_mono = collected-native_age/1000
         observation_mono = min(received, native_observation_mono)
         context = {
             "schema": "m1-vendor-polar-person-lock/v1",
@@ -1460,8 +1525,25 @@ class ApproachPerception:
             "native_target_evidence": evidence,
         }
 
+    def _current_view_lock(self, *, direction=None, lock_context=None):
+        with self.lock:
+            record = self.history[-1] if self.history else None
+        if record is None:
+            return self._unavailable("vision_stale")
+        vision = record.get("vision") or {}
+        frame = _frame(vision)
+        capture = frame.get("source_capture_mono")
+        frame_time = capture if _finite(capture) else frame.get("received_monotonic")
+        heads = [head for head in self._sensor_samples((record,), "head")
+                 if _finite(head.get("received_mono")) and _finite(head.get("yaw_deg"))]
+        if heads and _finite(frame_time):
+            head = min(heads, key=lambda sample: abs(sample["received_mono"]-frame_time))
+            record = {**record, "sensors": {**(record.get("sensors") or {}), "head": head}}
+        return self._fullplan_probe_lock(record, direction=direction, lock_context=lock_context,
+                                         current_view=True)
+
     def _fullplan_probe_lock(self, record, *, direction=None, identity=None,
-                             lock_context=None, now=None):
+                             lock_context=None, now=None, current_view=False):
         """Create a bounded FullPlan-start lock from unique vision + current LiDAR.
 
         The lock does not claim that the vendor selected the target. It permits
@@ -1476,11 +1558,15 @@ class ApproachPerception:
         evaluation_time = self.clock() if now is None else now
         vision = record.get("vision") or {}
         frame = _frame(vision)
-        people = _people(vision)
         if vision.get("available") is not True or vision.get("stale") is True:
             return self._unavailable("vision_stale")
+        people = _people(vision)
+        if current_view and not people:
+            return self._unavailable("locked_target_lost" if lock_context else "current_view_person_unavailable")
         epoch = frame.get("tracking_epoch")
         expected = identity or lock_context or {}
+        selected_by_center = ((direction or {}).get("person_selection") == "image_center"
+                              or (lock_context or {}).get("person_selection") == "image_center")
         reassociated = False
         if expected.get("track_id") is not None:
             expected_epoch = expected.get("tracking_epoch", expected.get("epoch"))
@@ -1495,6 +1581,7 @@ class ApproachPerception:
                                 and candidate.get("track_state") == "confirmed"
                                 and candidate.get("missed_frames") == 0]
                 allow_reassociation = (lock_context is not None
+                    and not (selected_by_center or current_view)
                     and motion.get("allow_unique_track_reassociation") is True
                     and epoch == expected_epoch and len(replacements) == 1)
                 if not allow_reassociation:
@@ -1503,9 +1590,9 @@ class ApproachPerception:
                 person = replacements[0]
                 reassociated = True
         else:
-            if len(people) != 1:
+            person = closest_to_image_center(people) if current_view else people[0] if len(people) == 1 else None
+            if person is None:
                 return self._unavailable("native_target_visual_selection_ambiguous")
-            person = people[0]
         track_id = person.get("track_id")
         if track_id is None or not epoch or person.get("tracking_epoch") != epoch:
             return self._unavailable("target_identity_unavailable")
@@ -1519,6 +1606,8 @@ class ApproachPerception:
         if (not _finite(age_limit) or not 0 < age_limit <= 1.
                 or not _finite(target_max_age_ms) or not 0 < target_max_age_ms <= 1000):
             return self._unavailable("fullplan_probe_freshness_invalid")
+        if not _finite(head_received) or not _finite(head.get("yaw_deg")):
+            return self._unavailable("head_yaw_frame_unavailable", person_observed=True)
         # The probe is handed straight to ApproachController, whose target
         # freshness check is authoritative for starting motion. Never create a
         # lock that perception accepts but the controller immediately rejects.
@@ -1526,35 +1615,38 @@ class ApproachPerception:
         if (not all(_finite(value) for value in (received, scan_received, head_received))
                 or any(evaluation_time-value < -.001 or evaluation_time-value > age_limit
                        for value in (received, scan_received, head_received))):
-            return self._unavailable("fullplan_probe_observation_stale")
+            return self._unavailable("fullplan_probe_observation_stale", person_observed=True)
         if scan.get("timestamp_valid") is not True:
-            return self._unavailable("scan_unavailable")
+            return self._unavailable("scan_unavailable", person_observed=True)
+        if current_view:
+            capture = frame.get("source_capture_mono")
+            frame_time = capture if _finite(capture) else received
+            if abs(frame_time-head_received) > self.fusion.max_skew:
+                return self._unavailable("head_yaw_frame_unavailable", person_observed=True)
+            if abs(received-scan_received) > self.fusion.max_skew:
+                return self._unavailable("sensor_time_mismatch", person_observed=True)
 
         transforms = self.profile.get("transforms") or {}
         camera = self.profile.get("camera") or {}
         reference = transforms.get("head_reference") or {}
         compensation = transforms.get("head_yaw_compensation") or {}
-        pitch_tolerance = (self.config.get("development_perception") or {}).get(
-            "head_pitch_tolerance_deg", 1.)
         if (compensation.get("enabled") is not True
                 or compensation.get("scope") != "single_person_development"
                 or compensation.get("yaw_sign") not in (-1, 1)
-                or not all(_finite(value) for value in (
-                    head.get("yaw_deg"), head.get("pitch_deg"), reference.get("yaw_deg"),
-                    reference.get("pitch_deg"), pitch_tolerance))
-                or abs(head["pitch_deg"]-reference["pitch_deg"]) > pitch_tolerance):
-            return self._unavailable("head_pose_stale")
+                or not _finite(reference.get("yaw_deg"))):
+            return self._unavailable("head_yaw_calibration_unavailable", person_observed=True)
         yaw_offset = ((head["yaw_deg"]-reference["yaw_deg"])
                       * compensation["yaw_sign"])
-        if abs(yaw_offset) > compensation.get("max_abs_yaw_deg", 45.):
-            return self._unavailable("head_pose_outside_development_scope")
         try:
             interval = _bearing_interval(person, frame, camera, yaw_offset)
             visual_bearing = _bearing_center(person, frame, camera, yaw_offset)
             relaxed = motion.get("allow_relaxed_visual_lidar_probe") is True
+            if not -90 < visual_bearing < 90:
+                return self._unavailable("caller_behind_not_supported", person_observed=True)
             margin = float(motion.get("probe_bearing_margin_deg", 0.))
             if not 0 <= margin <= 20:
                 raise FusionUnavailable("invalid_fullplan_probe_bearing_margin")
+            front_interval = [max(-90., interval[0]), min(90., interval[1])]
             probe_interval = [max(-90., interval[0]-margin), min(90., interval[1]+margin)]
             policy = (self.profile.get("fusion_config") or {}).get(
                 "range_association_profile") or self.profile.get("range_association_profile") or {}
@@ -1562,20 +1654,32 @@ class ApproachPerception:
                     or policy.get("camera_calibration_id") != camera.get("calibration_id")
                     or policy.get("transform_calibration_id") != transforms.get("calibration_id")):
                 raise FusionUnavailable("range_association_unverified")
-            candidate = self.fusion._range_bearing(
-                scan, probe_interval, transforms, transforms.get("T_base_from_lidar"), policy,
-                allow_unbounded_surface=relaxed, reference_bearing=visual_bearing)
+            lidar_transform = transforms.get("T_base_from_lidar")
+            needs_native_range = False
+            try:
+                candidate = self.fusion._range_bearing(
+                    scan, front_interval if current_view else probe_interval, transforms, lidar_transform, policy,
+                    allow_unbounded_surface=relaxed and not current_view, reference_bearing=visual_bearing)
+            except FusionUnavailable:
+                if not (current_view and relaxed):
+                    raise
+                candidate = self.fusion._range_bearing(
+                    scan, probe_interval, transforms, lidar_transform, policy,
+                    allow_unbounded_surface=True, reference_bearing=visual_bearing)
+                needs_native_range = True
         except (FusionUnavailable, TypeError, KeyError, ValueError, OverflowError) as error:
-            return self._unavailable(str(error))
+            return self._unavailable(str(error), person_observed=True)
         direction_angle = None if direction is None else direction.get("azimuth_deg")
         tolerance = float(motion.get("probe_direction_tolerance_deg", 15.))
         candidate_bearing = math.degrees(math.atan2(
             candidate["point"][1], candidate["point"][0]))
         if (not 0 < tolerance <= 30
-                or (_finite(direction_angle)
+                or (identity is None and not current_view and _finite(direction_angle)
                     and abs((candidate_bearing-direction_angle+180)%360-180) > tolerance)):
             return self._unavailable("fullplan_probe_direction_mismatch")
         point = candidate["point"]
+        if point[0] <= 0:
+            return self._unavailable("caller_behind_not_supported", person_observed=True)
         association_id = ((lock_context or {}).get("association_evidence_id")
                           if lock_context is not None else None)
         if not association_id:
@@ -1597,7 +1701,10 @@ class ApproachPerception:
             "last_observation_mono": observation_mono,
             "last_position_base_m": {"x": point[0], "y": point[1]},
             "provider_profile_fingerprint": self.profile_fingerprint,
+            **({"person_selection": "image_center"} if selected_by_center else {}),
         }
+        if current_view:
+            context["mode"] = "current_view_fullplan"
         target = {
             "track_id": track_id, "tracking_epoch": epoch, "epoch": epoch,
             "position_base_m": {"x": point[0], "y": point[1]},
@@ -1627,12 +1734,22 @@ class ApproachPerception:
             "local_lidar_boundaries": copy.deepcopy(candidate.get("boundaries") or []),
             "track_id": track_id, "tracking_epoch": epoch,
         }
+        native_ok = False
+        if current_view:
+            native_ok, comparison = self._native_match(
+                record, target, vision, transforms, evaluation_time, development=True)
+            native_evidence["visual_lidar_comparison"] = comparison
+            native_evidence.update(verified=native_ok, reason=comparison["reason"])
+            if (comparison["reason"] == "native_target_geometric_mismatch"
+                    or ((needs_native_range or len(people) != 1) and not native_ok)):
+                return self._unavailable(comparison["reason"], native_target_evidence=native_evidence,
+                                         person_observed=True)
         return {
             "available": True, "reason": None, "blocking_reasons": [],
             "target": target, "lock_context": context,
             "association_scope": target["association_scope"],
             "identity_verified": False, "target_lock_verified": True,
-            "native_target_lock_verified": False,
+            "native_target_lock_verified": native_ok,
             "native_target_evidence": native_evidence,
             "fullplan_probe_start": True, "reassociated": reassociated,
         }
@@ -1725,7 +1842,7 @@ class ApproachPerception:
         }
 
     def _resolve_record(self, record, records, sound=None, lock_context=None, now=None,
-                        development=False, association_mode=None):
+                        development=False, association_mode=None, selected_identity=None):
         try:
             vision, scan, camera, transforms = self._inputs(record, records, development=development)
             evaluation_time = record["collected_mono"] if now is None else now
@@ -1733,6 +1850,12 @@ class ApproachPerception:
             # later poll.  Evaluate freshness when all selected evidence was
             # actually available, not before the later receipt existed.
             frame = _frame(vision)
+            if selected_identity is not None:
+                matches = _matching_people(_people(vision), selected_identity)
+                if len(matches) != 1 or frame.get("tracking_epoch") != selected_identity["tracking_epoch"]:
+                    return self._unavailable("head_search_target_changed")
+                frame = {**frame, "tracks": matches}
+                vision = {**vision, "result": frame} if "result" in vision else frame
             availability = [evaluation_time, frame.get("received_monotonic"), scan.get("received_mono")]
             evaluation_time = max(value for value in availability if _finite(value))
             reference = transforms.get("head_reference") or {}
@@ -1812,7 +1935,6 @@ class ApproachPerception:
                 or mapping.get("distance_unit") not in units or mapping.get("angle_sign") not in (-1, 1)
                 or not _finite(mapping.get("angle_offset_deg")) or mapping.get("frame") != transforms.get("base_frame")):
             return fail("native_target_mapping_invalid")
-        angle = (math.degrees(angle) if mapping["angle_unit"] == "radians" else angle)*mapping["angle_sign"]+mapping["angle_offset_deg"]
         distance *= units[mapping["distance_unit"]]
         timing = mapping.get("timing") or {}
         age = value.get("age_ms")
@@ -1823,7 +1945,8 @@ class ApproachPerception:
         if not timing_ready:
             return fail("native_target_capture_timing_unverified")
         bound = latency_bound/1000
-        captured = record["collected_mono"]-age/1000-bound/2
+        received = record["collected_mono"]-age/1000
+        captured = received-bound/2
         max_skew = float(mapping.get("max_time_skew_ms", 250))/1000
         age_limit = self.fusion.max_age
         development_age = (self.config.get("development_perception") or {}).get(
@@ -1832,6 +1955,10 @@ class ApproachPerception:
             age_limit = float(development_age)
         if now-captured+bound/2 > age_limit or abs(captured-target["observation_mono"])+bound/2 > max_skew:
             return fail("native_target_time_mismatch")
+        try:
+            angle = self._native_base_bearing(angle, mapping, record, received, max_skew, evidence)
+        except ValueError as error:
+            return fail(str(error))
         tolerance = mapping.get("bearing_tolerance_deg")
         distance_tolerance = mapping.get("distance_tolerance_m")
         if not (_finite(tolerance) and 0 < tolerance <= 30 and _finite(distance_tolerance) and 0 < distance_tolerance <= .5):
@@ -1841,7 +1968,7 @@ class ApproachPerception:
         evidence.update(mapped_bearing_deg=angle, mapped_distance_m=distance,
             bearing_error_deg=angle_error, distance_error_m=range_error,
             captured_interval_mono=[captured-bound/2,captured+bound/2],
-            track_id=target["track_id"], tracking_epoch=target["tracking_epoch"],
+            track_id=target["track_id"], tracking_epoch=target_epoch,
             identity_verified=False, scope="unique_visible_geometric_candidate_only")
         if angle_error > tolerance or range_error > distance_tolerance:
             return fail("native_target_geometric_mismatch")
@@ -2038,16 +2165,33 @@ class ApproachPerception:
             return self._remember(self._unavailable("perception_closed"))
         if not isinstance(lock_context, dict) or lock_context.get("provider_profile_fingerprint") != self.profile_fingerprint:
             return self._remember(self._unavailable("target_lock_profile_mismatch"))
+        if development and lock_context.get("mode") == "current_view_fullplan":
+            return self._remember(self._current_view_lock(lock_context=lock_context))
         recent_seconds = max(self.fusion.max_age+self.fusion.max_skew, self.fusion.max_lock_age)+2*self.interval
         records = self._records(recent_seconds=recent_seconds)
         if not records:
             return self._remember(self._unavailable("perception_history_unavailable"))
         now = self.clock()
         if development and lock_context.get("mode") == "vendor_polar_fast_start":
+            local = self._fullplan_probe_lock(records[-1], lock_context=lock_context, now=now,
+                                             current_view=True)
+            if local.get("reason") == "native_target_geometric_mismatch":
+                return self._remember(local)
             result = self._fast_vendor_polar_lock(
                 records[-1], lock_context=lock_context, now=now)
             return self._remember(result)
         if development and lock_context.get("mode") == "fullplan_target_acquisition_probe":
+            if lock_context.get("person_selection") == "image_center":
+                newest = records[-1]
+                result = self._fullplan_probe_lock(newest, lock_context=lock_context, now=now)
+                if result.get("available"):
+                    native_ok, comparison = self._native_match(newest, result["target"], newest.get("vision") or {},
+                        self.profile.get("transforms") or {}, now, development=True)
+                    if comparison["reason"] == "native_target_geometric_mismatch":
+                        return self._remember(self._unavailable(comparison["reason"], native_target_evidence=comparison))
+                    result["native_target_lock_verified"] = native_ok
+                    result["native_target_evidence"]["visual_lidar_comparison"] = comparison
+                return self._remember(result)
             native = self._fast_vendor_polar_lock(
                 records[-1], lock_context=lock_context, now=now)
             if native.get("available"):

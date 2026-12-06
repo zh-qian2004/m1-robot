@@ -1,5 +1,6 @@
 // MCP surface used by the coordinator to manage independent ACP Sessions.
 import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { createServer as createHttpServer } from 'node:http'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import {
@@ -135,8 +136,10 @@ export class AcpSessionToolServer {
   constructor({
     host = '127.0.0.1',
     createServer = createHttpServer,
+    stdioBridge = false,
   } = {}) {
     this.host = host
+    this.stdioBridge = stdioBridge
     this.createServer = createServer
     this.server = null
     this.startPromise = null
@@ -185,7 +188,14 @@ export class AcpSessionToolServer {
     })
     let released = false
     return {
-      descriptor: {
+      descriptor: this.stdioBridge ? {
+        type: 'stdio', name: ACP_SESSION_TOOL_SERVER, command: process.execPath,
+        args: [fileURLToPath(new URL('./session-tools-stdio.mjs', import.meta.url))],
+        env: [
+          { name: 'QWAUDIO_SESSION_MCP_URL', value: `http://${this.host}:${this.port}/mcp` },
+          { name: 'QWAUDIO_SESSION_MCP_TOKEN', value: token },
+        ],
+      } : {
         type: 'http',
         name: ACP_SESSION_TOOL_SERVER,
         url: `http://${this.host}:${this.port}/mcp`,

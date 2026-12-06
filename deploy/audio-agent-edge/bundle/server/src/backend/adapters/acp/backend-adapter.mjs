@@ -209,7 +209,7 @@ export class AcpBackendAdapter {
       model: this.model,
     })
     this.registry = new AcpSessionRegistry({ filePath: sessionStatePath })
-    this.sessionToolServer = sessionToolServer || new AcpSessionToolServer()
+    this.sessionToolServer = sessionToolServer || new AcpSessionToolServer({ stdioBridge: this.protocol === 'qwen' })
     // Baseline stdio MCP servers (e.g. open-computer-use) injected into every
     // Session; backends spawn and connect to them on their own.
     this.builtinMcp = this.profile.sessionMcp === false

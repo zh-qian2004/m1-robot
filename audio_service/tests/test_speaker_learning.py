@@ -75,6 +75,18 @@ def test_candidates_expire_and_are_bounded():
     assert next(iter(learner.candidates.values()))["updated_at"] == 1100
 
 
+@pytest.mark.parametrize("settings, cap", [({}, 12), ({"candidate_max_samples": 20}, 20)])
+def test_candidate_sample_cap_preserves_legacy_configs_and_profile_limit(settings, cap):
+    learner = SpeakerLearning({"enabled": True, "target_audio_ms": 100000, **settings})
+    profiles = {}
+    for i in range(21):
+        assert learn(learner, profiles, start_sequence=i * 200 + 1, end_sequence=i * 200 + 125) is None
+    candidate = next(iter(learner.candidates.values()))
+    assert len(candidate["samples"]) == cap
+    assert candidate["audio_ms"] == cap * 2500
+    assert learner.config["max_samples"] == 12
+
+
 @pytest.mark.asyncio
 async def test_enhancement_persistence_and_rollback(tmp_path):
     cfg = config(tmp_path)
@@ -119,18 +131,20 @@ async def test_empty_registry_auto_registers_through_real_identification_pipelin
     import asyncio
     import time
     cfg = config(tmp_path)
-    cfg["learning"] = {"enabled": True}
+    cfg["learning"] = {"enabled": True, "target_audio_ms": 5000, "candidate_max_samples": 20}
     service = SpeakerIdentityService(cfg, provider=FakeProvider())
     await service.start()
     for i in range(4):
         await service._complete_segment(
-            pcm=b"\x10\x00" * 40000, turn_id=f"test-{i}", started_at=time.monotonic(),
-            start_sequence=i * 200 + 1, end_sequence=i * 200 + 125,
-            audio_ms=2500, voiced_dbfs=[-20], playback_frames=0,
-            near_end_frames=0, segment_ms=2500,
+            pcm=b"\x10\x00" * 32000, turn_id=f"test-{i}", started_at=time.monotonic(),
+            start_sequence=i * 200 + 1, end_sequence=i * 200 + 100,
+            audio_ms=2000, voiced_dbfs=[-20], playback_frames=0,
+            near_end_frames=0, segment_ms=2000,
         )
         await asyncio.gather(*service._inference_tasks)
+        assert len(service.profiles) == (1 if i == 3 else 0)
     assert len(service.profiles) == 1
+    assert next(iter(service.profiles.values()))["voiced_ms"] == 8000
     assert any(e["type"] == "speaker.auto_registered" for e in service._events)
     assert not any(e.get("status") == "failed" for e in service._events)
     await service.stop()

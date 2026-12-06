@@ -44,3 +44,17 @@ test('readiness inspection only reads and explains missing calibration and mount
   assert.deepEqual(calls, [['/api/approach/preflight']]);
   assert.match(h.get('approach-check-detail').textContent, /联合标定.*尚未上小车.*充电桩/);
 });
+
+test('vendor motion displays vendor distance and ignores diagnostic calibration gates', async () => {
+  const h = harness(async () => ({ ok: true, json: async () => ({
+    controller: { perception_mode: 'vendor_polar' }, native_session: { ready: true },
+    perception: { blocking_reasons: ['perception_profile_unavailable'] },
+    sensors: { business: { is_on_car: 1, is_on_charger: 0, is_charging: 0 } },
+  }) }));
+  await h.panel.inspect();
+  assert.equal(h.get('approach-check-detail').textContent, '基础条件已就绪，发起后由厂家获取人物目标');
+  h.panel.render({ state: 'arrived', completion_confirmed: true, physical_stop_confirmed: true,
+    target: { source: '/audio_track/polar_target', distance_m: .33 } });
+  assert.equal(h.get('approach-distance').textContent, '厂家约 0.33 米');
+  assert.equal(h.get('approach-detail').textContent, '厂家报告到达，底盘已确认停稳');
+});

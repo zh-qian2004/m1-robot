@@ -23,7 +23,7 @@
 
 ## 设备访问
 
-通过 USB ADB 登录机器人，然后在设备上的开发者工作空间中工作。请参阅 [jrobot_adb_setup.md](jrobot_adb_setup.md) 设置 ADB 环境（[中文版](jrobot_adb_setup_cn.md)）。
+通过 USB ADB 登录机器人，然后在设备上的开发者工作空间中工作。原文引用的 `jrobot_adb_setup.md` 和 `jrobot_adb_setup_cn.md` 未包含在本仓库。
 
 ### 1. 通过 ADB shell 连接
 

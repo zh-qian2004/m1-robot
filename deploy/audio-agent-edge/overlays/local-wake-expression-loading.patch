@@ -1,0 +1,9 @@
+diff --git a/examples/m1-robot/main.mjs b/examples/m1-robot/main.mjs
+--- a/examples/m1-robot/main.mjs
++++ b/examples/m1-robot/main.mjs
+@@ -105,4 +105,5 @@
+     ...(error ? { error: String(error) } : {}),
+   }
++  expressions.observeComponentStatus(status)
+   console.info(`[m1] ${status.component || 'gateway'} ${status.state}${error ? `: ${error}` : ''}`)
+ }

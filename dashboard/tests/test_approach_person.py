@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from approach_perception import ApproachPerception
 from approach_person import ApproachController, ApproachError
 
 
@@ -36,6 +37,9 @@ class Ros:
 
     def status(self):
         return {"ros_online": True, "ready": False, "blocking_reasons": ["map_unavailable", "map_pose_unavailable"]}
+
+    def motion_ros_online(self):
+        return True
 
     def fresh_stopped(self, sequence, *, since_mono):
         self.calls.append((sequence, since_mono))
@@ -168,19 +172,6 @@ class DevelopmentPerception(Perception):
 
 
 class ApproachControllerTest(unittest.TestCase):
-    def test_scan_budget_is_separate_and_failure_preserves_triggering_sample(self):
-        self.controller.config["scan_max_age_ms"] = 1000
-        self.running()
-        self.ros.sensors["scan"]["age_ms"] = 850
-        self.assertEqual(self.step()["state"], "approaching")
-        self.ros.sensors["scan"]["age_ms"] = 1001
-        result = self.step()
-        self.assertEqual(result["reason"], "scan_unavailable")
-        self.assertEqual(result["failure_sensors"]["scan"]["age_ms"], 1001)
-        self.assertEqual(result["failure_sensor_limits"]["scan_max_age_ms"], 1000)
-        self.ros.sensors["vehicle"]["received_age_ms"] = 701
-        self.assertIn("vehicle_feedback_unavailable", self.controller._safety(self.ros.sensors))
-
     def setUp(self):
         self.clock = Clock()
         self.ros, self.session, self.motion = Ros(self.clock), Session(), Motion()
@@ -211,6 +202,163 @@ class ApproachControllerTest(unittest.TestCase):
     def confirm_stop(self):
         self.session.confirmed, self.session.active, self.ros.confirmed = True, False, True
 
+    def vendor_motion(self, polar):
+        config = {"stop_distance_m": .3, "arrival_contract": {"vendor_stop_hold_distance_m": .3},
+                  "development_motion": {"enabled": True, "perception_mode": "vendor_polar"}}
+        self.ros.sensors.pop("scan")
+        perception = ApproachPerception(None, None, None, lambda: polar, config=config, clock=self.clock)
+        self.controller = ApproachController(perception, self.session, self.ros, self.motion,
+                                             config=config, clock=self.clock, auto_run=False)
+
+    def fixed_navigation(self):
+        polar = {"valid": True, "distance_m": 1., "age_ms": 0., "azimuth_deg": 0., "received_mono": 100.}
+        self.vendor_motion(polar)
+        self.controller.perception.config["development_native_target"] = {
+            "enabled": True, "evidence_id": "test-polar", "angle_unit": "degrees", "angle_sign": 1,
+            "angle_offset_deg": 0., "angle_reference": "head", "head_yaw_zero_deg": .3,
+            "max_time_skew_ms": 300,
+        }
+        self.ros.sensors["pose"] = {"frame_id": "map", "position": [2., 3., 0.],
+            "quaternion": [0., 0., 0., 1.], "received_mono": 100., "timestamp_valid": True, "age_ms": 0., "sequence": 1}
+        self.ros.head_sample = mock.Mock(return_value={"yaw_deg": .3, "received_mono": 100.})
+        self.ros.status = lambda: {"ready": True, "blocking_reasons": []}
+        self.session.follow_identity = mock.Mock(side_effect=lambda: (7, self.clock.value))
+        self.ros.navigate = mock.Mock(return_value={"id": "vendor-goal", "accepted": True})
+        nav = {"id": "vendor-goal", "state": "executing"}
+        self.ros.navigation_snapshot = mock.Mock(return_value=nav)
+        self.ros.cancel = mock.Mock(return_value={"requested": True})
+        return polar, nav
+
+    def test_fixed_goal_uses_one_frozen_point_and_confirms_physical_stop(self):
+        polar, nav = self.fixed_navigation()
+        op = self.start(fixed_goal=True)
+        self.controller.tick()
+        run = self.controller.snapshot()
+        self.assertEqual(run["state"], "approaching", run)
+        goal = {"frame_id": "map", "x": 2.7, "y": 3., "yaw": 0.}
+        self.ros.navigate.assert_called_once_with(goal, timeout=2, owner_id=op["operation_id"])
+        self.ros.head_sample.assert_called_once_with(at_or_before=100.)
+        self.assertEqual(run["fixed_person"]["x"], 3.)
+        self.assertFalse(self.session.calls)
+        polar.update(distance_m=1.8, azimuth_deg=-30.)
+        self.assertEqual(self.step()["fixed_goal"], goal)
+        self.ros.navigate.assert_called_once()
+        self.ros.head_sample.assert_called_once()
+        self.ros.sensors["pose"].update(position=[2.7, 3., 0.], sequence=2)
+        nav["state"] = "succeeded"
+        self.session.follow_identity.side_effect = lambda: (None, self.clock.value)
+        self.assertEqual(self.step()["state"], "stopping")
+        self.confirm_stop()
+        result = self.step(.6)
+        self.assertEqual(result["state"], "arrived", result)
+        self.assertAlmostEqual(result["fixed_goal_stop_distance_m"], .3)
+        self.assertTrue(result["physical_stop_confirmed"])
+
+    def test_fixed_goal_stops_on_identity_loss_without_starting_fullplan(self):
+        _, nav = self.fixed_navigation()
+        op = self.start(fixed_goal=True)
+        self.controller.tick()
+        self.session.follow_identity.side_effect = lambda: (None, self.clock.value)
+        self.assertEqual(self.step()["reason"], "fixed_goal_target_lost")
+        self.ros.cancel.assert_called_once_with(owner_id=op["operation_id"])
+        self.ros.navigate.assert_called_once()
+        self.assertFalse(self.session.calls)
+        self.assertEqual(self.motion.calls[0][0], "stop")
+        nav["state"] = "canceled"
+        self.confirm_stop()
+        self.assertEqual(self.step(.6)["state"], "failed")
+
+    def test_fixed_goal_blocks_before_target_acquisition_when_navigation_has_no_map(self):
+        self.fixed_navigation()
+        self.ros.status = lambda: {"ready": False, "blocking_reasons": ["map_pose_unavailable"]}
+        result = self.start(fixed_goal=True)
+        self.assertEqual(result["reason"], "fixed_goal_navigation_unavailable")
+        self.assertEqual(result["blocking_reasons"], ["map_pose_unavailable"])
+        self.ros.navigate.assert_not_called()
+        self.assertFalse(self.session.calls)
+
+    def test_vendor_target_motion_uses_vendor_arrival_and_fresh_physical_stop(self):
+        polar = {"valid": True, "distance_m": 1.02, "age_ms": 0.}
+        self.vendor_motion(polar)
+        with self.assertRaisesRegex(ApproachError, "configured stop distance"):
+            self.start(stop_distance_m=1.2)
+        started = self.running()
+        self.assertEqual(started["target"]["source"], "/audio_track/polar_target")
+        polar["distance_m"] = .3
+        self.ros.sensors["vehicle"]["left_speed_raw"] = 1
+        self.ros.sensors["vehicle"]["received_mono"] = self.clock.value
+        self.assertEqual(self.step()["state"], "approaching")
+        self.assertEqual(self.motion.calls, [])
+
+        polar["valid"] = False  # FullPlan may drop the visual target as it stops.
+        self.session.feedback = 11
+        self.assertEqual(self.step()["state"], "stopping")
+        self.assertFalse(self.step()["completion_confirmed"])
+        self.assertEqual(self.motion.calls[0][0], "stop")
+        self.confirm_stop()
+        self.assertEqual(self.step(.5)["state"], "arrived")
+
+    def test_motion_checks_feedback_without_waiting_on_diagnostic_ros_queries(self):
+        polar = {"valid": True, "distance_m": 1.02, "age_ms": 0.}
+        self.vendor_motion(polar)
+        self.ros.status = lambda: self.fail("motion consulted diagnostic ROS discovery")
+        self.running()
+        self.ros.sensors["vehicle"]["received_age_ms"] = 699.
+        self.assertEqual(self.step(.1)["state"], "approaching")
+
+        self.ros.sensors["vehicle"]["received_age_ms"] = 701.
+        stopped = self.step(.1)
+        self.assertEqual(stopped["reason"], "vehicle_feedback_unavailable")
+        self.assertEqual(stopped["failure_sensors"]["vehicle"]["received_age_ms"], 701.)
+        self.assertEqual(self.motion.calls[0][0], "stop")
+
+    def test_vendor_target_must_be_fresh_for_call_and_remain_available(self):
+        polar = {"valid": True, "distance_m": 1.02, "age_ms": 500.}
+        self.vendor_motion(polar)
+        self.assertTrue(self.start()["accepted"])
+        self.assertEqual(self.step(.1)["last_acquire_retry_reason"], "native_target_time_mismatch")
+        self.assertEqual(self.session.calls, [])
+        polar["age_ms"] = 0.
+        self.assertEqual(self.step()["state"], "approaching")
+        polar["valid"] = False
+        self.ros.sensors["vehicle"].update(left_speed_raw=1, received_mono=self.clock())
+        stopped = self.step()
+        self.assertEqual(stopped["state"], "stopping")
+        self.assertEqual(stopped["reason"], "native_target_unavailable")
+        self.assertEqual(self.motion.calls[0][0], "stop")
+
+    def test_vendor_fullplan_tolerates_visual_restart_while_stationary(self):
+        polar = {"valid": True, "distance_m": 1.12, "age_ms": 0.}
+        self.vendor_motion(polar)
+        self.running()
+        polar["age_ms"] = 1100.
+        self.assertEqual(self.step(1.1)["state"], "approaching")
+        polar["valid"] = False
+        self.assertEqual(self.step(.1)["state"], "approaching")
+        polar.update(valid=True, distance_m=1.13, age_ms=0.)
+        self.assertEqual(self.step(.1)["target"]["distance_m"], 1.13)
+        self.assertEqual(self.motion.calls, [])
+        polar["age_ms"] = 1100.
+        self.assertEqual(self.step(.8)["reason"], "native_target_time_mismatch")
+
+    def test_vendor_target_not_found_stops_during_startup(self):
+        polar = {"valid": True, "distance_m": 1.12, "age_ms": 0.}
+        self.vendor_motion(polar)
+        self.running()
+        polar["valid"] = False
+        self.session.feedback = 12
+        self.assertEqual(self.step(.1)["reason"], "native_target_not_found")
+
+    def test_fullplan_started_requires_fresh_wheel_motion(self):
+        accepted = self.running()
+        self.assertTrue(accepted["native_start_accepted"])
+        self.assertFalse(accepted["started"])
+        self.assertFalse(self.step()["started"])
+        self.ros.sensors["vehicle"].update(left_speed_raw=15, received_mono=99.)
+        self.assertFalse(self.step()["started"])
+        self.ros.sensors["vehicle"]["received_mono"] = self.clock() + .25
+        self.assertTrue(self.step()["started"])
+
     def test_stop_distance_bounds_include_requested_thirty_centimetres(self):
         for distance in (.29, 2.01, float("nan")):
             with self.assertRaises(ApproachError) as raised:
@@ -236,7 +384,8 @@ class ApproachControllerTest(unittest.TestCase):
         self.controller.tick()
         running=self.controller.snapshot()
         self.assertEqual(running["state"],"approaching",running)
-        self.assertTrue(running["started"],running)
+        self.assertTrue(running["native_start_accepted"], running)
+        self.assertFalse(running["started"])
         self.assertTrue(running["fullplan_probe_start"],running)
         self.assertEqual(self.session.calls,[('start',2)])
 
@@ -264,7 +413,7 @@ class ApproachControllerTest(unittest.TestCase):
         result = self.step(.75)
 
         self.assertEqual(result["state"], "approaching", result)
-        self.assertTrue(result["started"])
+        self.assertTrue(result["native_start_accepted"])
         self.assertEqual(self.session.calls, [("start", 2)])
 
     def test_development_unique_track_reassociation_renews_same_lock(self):
@@ -305,9 +454,9 @@ class ApproachControllerTest(unittest.TestCase):
         config_path = Path(__file__).resolve().parents[1] / "config" / "dashboard.json"
         self.controller.config = json.loads(config_path.read_text(encoding="utf-8"))["person_approach"]
         contract = self.controller.snapshot()["arrival_contract"]
-        self.assertEqual(contract["configured_stop_distance_m"], .3)
-        self.assertEqual(contract["target_range_m"], [.25, .35])
-        self.assertEqual(contract["vendor_stop_hold_distance_m"], .3)
+        self.assertEqual(contract["configured_stop_distance_m"], .5)
+        self.assertEqual(contract["target_range_m"], [.45, .55])
+        self.assertEqual(contract["vendor_stop_hold_distance_m"], .5)
         self.assertTrue(contract["target_contract_compatible"])
         self.assertEqual(contract["mismatch_reasons"], [])
         self.assertEqual(contract["evidence_scope"], "configuration_only")
@@ -348,7 +497,7 @@ class ApproachControllerTest(unittest.TestCase):
         controller.tick()
         running=controller.snapshot()
         self.assertEqual(running["state"],"approaching",running)
-        self.assertTrue(running["started"])
+        self.assertTrue(running["native_start_accepted"])
         self.assertEqual(running["backend"],"vendor_fullplan")
         self.assertEqual(perception.calls[0][0],"prelock")
         self.assertEqual(perception.calls[0][2],search)
@@ -395,7 +544,7 @@ class ApproachControllerTest(unittest.TestCase):
                 controller.tick()
                 running = controller.snapshot()
                 self.assertEqual(running["state"], "approaching", running)
-                self.assertTrue(running["started"])
+                self.assertTrue(running["native_start_accepted"])
                 self.assertEqual(self.session.calls, [("start", 2)])
 
     def test_development_prelock_retries_transient_sensor_pairing_gap(self):
@@ -463,7 +612,7 @@ class ApproachControllerTest(unittest.TestCase):
         controller.tick()
         running = controller.snapshot()
         self.assertEqual(running["state"], "approaching", running)
-        self.assertTrue(running["started"])
+        self.assertTrue(running["native_start_accepted"])
         self.assertEqual(self.session.calls, [("start", 2)])
 
     def test_development_prelock_does_not_retry_native_geometry_conflict(self):
@@ -690,6 +839,8 @@ class ApproachControllerTest(unittest.TestCase):
         result = self.step(.6)
         self.assertEqual(result["state"], "failed")
         self.assertEqual(result["reason"], "scan_unavailable")
+        self.assertEqual(result["failure_sensors"]["scan"]["age_ms"], 1000)
+        self.assertEqual(result["failure_sensor_limits"]["scan_max_age_ms"], 700)
 
     def test_cancellation_stops_whole_session_once_and_requires_post_request_feedback(self):
         self.running()
@@ -769,11 +920,45 @@ class ApproachControllerTest(unittest.TestCase):
         self.ros.sensors.pop("odometry")
         self.assertEqual(self.step(.1)["reason"], "odometry_unavailable")
 
+    def test_fullplan_receipt_timed_odometry_replaces_elapsed_budget_for_covered_motion(self):
+        self.vendor_motion({"valid": True, "distance_m": .8, "age_ms": 0.})
+        self.controller.config.update(max_distance_m=3., verified_max_speed_m_s=.3,
+            motion_profile_evidence={"verified": True, "evidence_id": "test-speed-bound"})
+        self.controller.config["development_motion"]["allow_time_bound_without_odom"] = True
+        odom = self.ros.sensors["odometry"]
+        odom.update(topic="/audio_track/odom_combined", header_stamp_seconds=0., timestamp_valid=False,
+                    received_age_ms=0., received_mono=99.9, position=[2., 0., 0.])
+        self.running()
+        self.assertEqual(self.step(.1)["travel_limit_method"], "vendor_config_time_upper_bound")
+
+        odom.update(received_mono=self.clock.value+.1, position=[0., 0., 0.])
+        self.step(.1)
+        for index in range(1, 21):
+            odom.update(received_mono=self.clock.value+.5, position=[index*.075, 0., 0.])
+            result = self.step(.5)
+        self.assertEqual(result["state"], "approaching", result)
+        self.assertAlmostEqual(result["distance_travelled_m"], 1.5)
+        self.assertAlmostEqual(result["travel_upper_bound_m"], 1.56)
+        self.assertEqual(result["travel_limit_method"], "vendor_odometry_with_time_bound_for_gaps")
+
+        odom["received_age_ms"] = 1000
+        result = self.step(1.)
+        self.assertAlmostEqual(result["travel_upper_bound_m"], 1.86)
+        odom.update(received_age_ms=0., received_mono=self.clock.value+.1, position=[1.6, 0., 0.])
+        result = self.step(.1)
+        self.assertAlmostEqual(result["travel_upper_bound_m"], 1.89)
+        self.session.feedback = 11
+        self.step(.1)
+        self.confirm_stop()
+        result = self.step(.6)
+        self.assertEqual(result["state"], "arrived")
+        self.assertAlmostEqual(result["travel_upper_bound_m"], 2.1)
+
     def test_limits_include_time_waiting_for_native_acceptance(self):
         self.controller.config.update(max_duration_seconds=1)
         self.session.start_hook = lambda: setattr(self.clock, "value", self.clock.value + 1.5)
         self.running()
-        self.assertEqual(self.step(.1)["reason"], "approach_timeout")
+        self.assertEqual(self.step(.1)["reason"], "fullplan_no_wheel_motion")
 
     def test_ros_provider_exception_still_requests_stop_and_reaches_bounded_emergency(self):
         self.running()
@@ -806,7 +991,7 @@ class ApproachControllerTest(unittest.TestCase):
     def test_elapsed_deadline_and_too_close_target_issue_stop(self):
         self.controller.config["max_duration_seconds"] = .1
         self.running()
-        self.assertEqual(self.step(.2)["reason"], "approach_timeout")
+        self.assertEqual(self.step(.2)["reason"], "fullplan_no_wheel_motion")
         self.setUp()
         self.running()
         self.perception.distance = .4

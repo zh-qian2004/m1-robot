@@ -6,3 +6,5 @@
 - [2026-11-29](2026-11-29/README.md)
 - [2026-11-30](2026-11-30/README.md)
 
+2026-11-30 的旧 [工程 TODO](2026-11-30/TODO-snapshot.md) 与 [现场 TODO](2026-11-30/FIELD_TODO-snapshot.md) 作为时间快照保留；当前任务以仓库根目录的 [TODO](../../TODO.md) 和 [FIELD_TODO](../../FIELD_TODO.md) 为准。
+

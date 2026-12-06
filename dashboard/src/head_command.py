@@ -108,20 +108,20 @@ class HeadCommand:
                     time.sleep(min(.05, max(0., deadline-self.clock())))
             # Do not wait indefinitely behind a concurrent stop operation.
             locked = False
+            self.audit.write({**record, "event": "head_command_request"})
             try:
                 while not locked:
                     self._check(deadline, cancelled)
                     locked = self._submission_lock.acquire(timeout=min(.05, max(0., deadline-self.clock())))
                 self._check(deadline, cancelled)
-                self.audit.write({**record, "event": "head_command_request"})
                 self._publisher(data)
                 result = {**record, "submitted": True, "accepted": True,
                           "acceptance_scope": "ros_publish_only", "submitted_mono": self.clock()}
-                self.audit.write({**result, "event": "head_command_submitted"})
-                return result
             finally:
                 if locked:
                     self._submission_lock.release()
+            self.audit.write({**result, "event": "head_command_submitted"})
+            return result
         except Exception as error:
             self.audit.write({**record, "event": "head_command_rejected", "accepted": False,
                               "reason": getattr(error, "code", "head_command_transport_error"),

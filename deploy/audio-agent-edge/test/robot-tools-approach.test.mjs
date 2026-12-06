@@ -86,6 +86,7 @@ function dashboardFixture() {
 
 function speakerFixture() {
   return {
+    turnStore: { sessionId: 'session-1' },
     async approachUtterance({ turnId }) {
       return { status: 'ready', utterance: {
         session_id: 'session-1', turn_id: turnId,
@@ -148,11 +149,11 @@ test('approach-caller acknowledges immediately and starts the caller-bound vendo
   assert.equal(completed.completion_confirmed, false)
 })
 
-test('approach-caller tool result does not wait for speaker binding', async () => {
+test('approach-caller starts current-view confirmation without waiting for speaker binding', async () => {
   const dashboard = dashboardFixture()
-  let releaseBinding
   const speakers = {
-    approachUtterance: () => new Promise(resolve => { releaseBinding = resolve }),
+    turnStore: { sessionId: 'session-1' },
+    approachUtterance: () => { throw new Error('current view must not require speaker binding') },
   }
   const tools = new M1RobotTools({ dashboard, speakers })
   await tools.initialize()
@@ -161,12 +162,12 @@ test('approach-caller tool result does not wait for speaker binding', async () =
 
   const result = await tools.handle({ name: 'm1_approach_caller', arguments: args })
   assert.equal(result.output.status, 'searching')
-  assert.equal(dashboard.calls.length, 0)
+  assert.equal(dashboard.calls.length, 1)
 
-  releaseBinding((await speakerFixture().approachUtterance({ turnId: 'turn-1' })))
   const completed = await tools.approachCallerForTurn({ turnId: 'turn-1' })
   assert.equal(completed.status, 'moving')
   assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls[0].approach.utterance.selection_mode, 'current_view')
 })
 
 test('deterministic intent starts the same caller-bound vendor path', async () => {
@@ -174,6 +175,7 @@ test('deterministic intent starts the same caller-bound vendor path', async () =
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
 
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-deterministic' })
   const result = await tools.approachCallerForTurn({
     turnId: 'turn-deterministic',
     reason: 'explicit voice request',
@@ -262,16 +264,13 @@ test('overlapping model and local ASR paths share one turn-bound Dashboard reque
   assert.equal(dashboard.calls.length, 1)
 })
 
-test('deterministic retry recovers after the model call races caller evidence', async () => {
+test('model and deterministic paths share a current-view request when audio binding fails', async () => {
   const dashboard = dashboardFixture()
   let bindingCalls = 0
   const speakers = speakerFixture()
-  const ready = speakers.approachUtterance
-  speakers.approachUtterance = async value => {
+  speakers.approachUtterance = async () => {
     bindingCalls += 1
-    return bindingCalls === 1
-      ? { status: 'needs_target', reason: 'speaker_segment_not_ready' }
-      : ready(value)
+    return { status: 'needs_target', reason: 'ambiguous_utterance_audio' }
   }
   const tools = new M1RobotTools({ dashboard, speakers })
   await tools.initialize()
@@ -281,13 +280,14 @@ test('deterministic retry recovers after the model call races caller evidence', 
   const first = await tools.handle({ name: 'm1_approach_caller', arguments: args })
   assert.equal(first.output.status, 'searching')
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(dashboard.calls.length, 0)
+  assert.equal(dashboard.calls.length, 1)
 
   const retried = await tools.approachCallerForTurn({
     turnId: 'turn-1', reason: 'deterministic retry after evidence arrived',
   })
   assert.equal(retried.status, 'moving')
   assert.equal(dashboard.calls.length, 1)
+  assert.equal(bindingCalls, 0)
 })
 
 test('approach-caller without an exact current tool-call binding never falls back to moving', async () => {
@@ -301,7 +301,7 @@ test('approach-caller without an exact current tool-call binding never falls bac
   })
 
   assert.equal(result.status, 'completed')
-  assert.equal(result.output.status, 'not_found')
+  assert.equal(result.output.status, 'failed')
   assert.equal(result.output.reason, 'current_call_unavailable')
   assert.equal(dashboard.calls.length, 0)
 })
@@ -318,14 +318,37 @@ test('background caller failure publishes one user-facing terminal update', asyn
     type: 'tool.call', name: 'm1_approach_caller', callId: 'call-feedback',
     turnId: 'turn-feedback', status: 'received', arguments: {},
   })
-  tools.speakers.approachUtterance = async () => ({ status: 'unavailable' })
+  tools.dashboard.approachPerson = async () => {
+    throw new DashboardError('business_state_unavailable', 'state query timed out')
+  }
 
   await tools.handle({ name: 'm1_approach_caller', arguments: {} })
   await new Promise(resolve => setTimeout(resolve, 0))
 
   assert.equal(events.length, 1)
   assert.equal(events[0].delivery_hint, 'respond')
-  assert.match(events[0].text, /movement failed/u)
+  assert.match(events[0].text, /底盘状态信息未能及时更新/u)
+})
+
+test('caller tool reports a confirmed arrival observed during startup', async () => {
+  const events = []
+  const dashboard = dashboardFixture()
+  const tools = new M1RobotTools({
+    dashboard, speakers: speakerFixture(),
+    publishApproachEvent: async event => { events.push(event); return { accepted: true } },
+  })
+  await tools.initialize()
+  const args = { reason: '过来' }
+  bindCallerTool(tools, args)
+  dashboard.approachPerson = async () => ({
+    operation_id: 'already-arrived', state: 'arrived', completion_confirmed: true,
+  })
+
+  const result = await tools.handle({ name: 'm1_approach_caller', arguments: args })
+  assert.equal(result.output.status, 'searching')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(events.length, 1)
+  assert.match(events[0].text, /「我到了。」/u)
 })
 
 test('associated approach accepts the requested 0.3 metre distance', async () => {
@@ -359,155 +382,69 @@ test('approach-caller converts charging rejection to one actionable public reaso
   assert.equal(result.status, 'completed')
   assert.equal(result.output.status, 'searching')
   assert.deepEqual(completed, {
-    status: 'not_found', caller_found: false, started: false,
-    completion_confirmed: false, reason: 'robot_on_charger',
-    user_message_rule: 'Say only that you could not approach and stayed stopped. Mention the public reason only when actionable.',
+    status: 'failed', caller_found: false, started: false,
+    completion_confirmed: false, reason: 'charging_or_charger_state_unverified',
+    failure_reason: 'charging_or_charger_state_unverified',
+    failure_message: '充电状态尚未确认允许移动，靠近任务无法继续。',
+    user_message_rule: 'Report only failure_message. Do not invent a cause involving path planning, space or obstacles.',
   })
 })
 
-test('approach-caller falls back to bounded lateral and forward vendor moves when FullPlan head takeover fails', async () => {
+test('FullPlan head takeover failure sends no manual move', async () => {
   const dashboard = dashboardFixture()
-  dashboard.motionCapabilities = async () => ({ commands: [
-    { id: 'move_forward', dashboard_enabled: true, interaction: 'hold' },
-    { id: 'strafe_right', dashboard_enabled: true, interaction: 'hold' },
-  ] })
-  dashboard.approachPerson = async () => {
+  dashboard.approachPerson = async payload => {
+    dashboard.calls.push({ approach: payload })
     throw new DashboardError('head_tracking_busy', 'vendor head pose reset')
   }
-  dashboard.visionStatus = async () => ({
-    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
-  })
-  dashboard.visionPeople = async () => ({
-    available: true, stale: false, age_seconds: .1,
-    result: { source_frame_sequence: 12, source_width: 960, source_height: 544, tracks: [{
-      label: 'person', track_id: 7, track_state: 'confirmed', missed_frames: 0,
-      confidence: .9, bbox_normalized: { x1: .62, y1: .1, x2: .9, y2: .9 },
-    }] },
-  })
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-head-busy' })
 
-  const result = await tools.approachCallerForTurn({ turnId: 'turn-fallback', reason: '过来' })
+  const result = await tools.approachCallerForTurn({ turnId: 'turn-head-busy' })
 
-  assert.equal(result.status, 'moving')
-  assert.equal(result.reason, 'coarse_visual_fallback')
-  assert.equal(result.direction, 'strafe_right_then_forward')
-  assert.equal(result.precise_arrival_confirmed, false)
-  assert.equal(dashboard.calls.length, 2)
-  assert.equal(dashboard.calls[0].commandId, 'strafe_right')
-  assert.equal(dashboard.calls[0].options.durationMs, 700)
-  assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
+  assert.equal(result.status, 'failed')
+  assert.equal(result.reason, 'head_tracking_busy')
+  assert.equal(result.started, false)
+  assert.equal(dashboard.calls.length, 1)
 })
 
-test('accepted approach falls back after asynchronous sensor acquisition blocks before motion', async () => {
+test('range failure after seeing the caller preserves the cause and sends no manual move', async () => {
   const dashboard = dashboardFixture()
   dashboard.approachPerson = async payload => {
     dashboard.calls.push({ approach: payload })
-    return {
-      operation_id: 'approach-operation-acquiring', state: 'acquiring',
-      accepted: true, started: false, completion_confirmed: false,
-    }
+    return { operation_id: 'approach-range', state: 'acquiring', accepted: true, started: false }
   }
   dashboard.approachStatus = async operationId => ({
     operation_id: operationId, state: 'blocked', accepted: true, started: false,
-    completion_confirmed: false, reason: 'range_history_unavailable',
-  })
-  dashboard.visionStatus = async () => ({
-    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
-  })
-  dashboard.visionPeople = async () => ({
-    available: true, stale: false, age_seconds: .1,
-    result: { source_frame_sequence: 15, source_width: 960, source_height: 544, tracks: [{
-      label: 'person', track_id: 10, track_state: 'confirmed', missed_frames: 0,
-      confidence: .9, bbox_normalized: { x1: .35, y1: .1, x2: .62, y2: .9 },
-    }] },
+    person_observed: true, reason: 'insufficient_lidar_support',
   })
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
+  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-range' })
 
-  const result = await tools.approachCallerForTurn({
-    turnId: 'turn-accepted-fallback', reason: '过来',
-  })
+  const result = await tools.approachCallerForTurn({ turnId: 'turn-range' })
 
-  assert.equal(tools.approachLifecycle.startupMs, 10_000)
-  assert.equal(result.status, 'moving')
-  assert.equal(result.reason, 'coarse_visual_fallback')
-  assert.equal(result.direction, 'forward')
-  assert.equal(dashboard.calls.length, 2)
-  assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-accepted-fallback')
-  assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
+  assert.equal(result.status, 'failed')
+  assert.equal(result.caller_found, true)
+  assert.equal(result.reason, 'insufficient_lidar_support')
+  assert.equal(result.started, false)
+  assert.equal(dashboard.calls.length, 1)
 })
 
-test('head feedback gap after accepted acquisition uses the same bounded fallback', async () => {
+test('local explicit approach intent without a gateway turn uses FullPlan', async () => {
   const dashboard = dashboardFixture()
-  dashboard.approachPerson = async payload => {
-    dashboard.calls.push({ approach: payload })
-    return {
-      operation_id: 'approach-operation-head-gap', state: 'acquiring',
-      accepted: true, started: false, completion_confirmed: false,
-    }
-  }
-  dashboard.approachStatus = async operationId => ({
-    operation_id: operationId, state: 'blocked', accepted: true, started: false,
-    completion_confirmed: false, reason: 'head_pose_feedback_gap',
-  })
-  dashboard.visionStatus = async () => ({
-    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
-  })
-  dashboard.visionPeople = async () => ({
-    available: true, stale: false, age_seconds: .1,
-    result: { source_frame_sequence: 16, source_width: 960, source_height: 544, tracks: [{
-      label: 'person', track_id: 11, track_state: 'confirmed', missed_frames: 0,
-      confidence: .9, bbox_normalized: { x1: .36, y1: .1, x2: .61, y2: .9 },
-    }] },
-  })
-  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
-  await tools.initialize()
-
-  const result = await tools.approachCallerForTurn({
-    turnId: 'turn-head-gap-fallback', reason: '过来',
-  })
-
-  assert.equal(result.status, 'moving')
-  assert.equal(result.reason, 'coarse_visual_fallback')
-  assert.equal(result.direction, 'forward')
-  assert.equal(dashboard.calls.length, 2)
-  assert.equal(dashboard.calls[1].commandId, 'move_forward')
-})
-
-test('local explicit approach intent moves toward the single stable visible caller', async () => {
-  const dashboard = dashboardFixture()
-  dashboard.motionCapabilities = async () => ({ commands: [
-    { id: 'move_forward', dashboard_enabled: true, interaction: 'hold' },
-    { id: 'strafe_right', dashboard_enabled: true, interaction: 'hold' },
-  ] })
-  dashboard.visionStatus = async () => ({
-    status: 'ok', processors: [{ id: 'object_detection', state: 'running' }],
-  })
-  dashboard.visionPeople = async () => ({
-    available: true, stale: false, age_seconds: .1,
-    result: { source_frame_sequence: 14, source_width: 960, source_height: 544, tracks: [{
-      label: 'person', track_id: 9, track_state: 'confirmed', missed_frames: 0,
-      confidence: .9, bbox_normalized: { x1: .65, y1: .1, x2: .9, y2: .9 },
-    }] },
-  })
   const tools = new M1RobotTools({ dashboard })
   await tools.initialize()
 
   const result = await tools.approachVisibleCaller({ reason: 'local ASR recognized 过来' })
 
   assert.equal(result.status, 'moving')
-  assert.equal(result.direction, 'strafe_right_then_forward')
-  assert.equal(dashboard.calls.length, 2)
-  assert.equal(dashboard.calls[0].commandId, 'strafe_right')
-  assert.equal(dashboard.calls[0].options.durationMs, 700)
-  assert.equal(dashboard.calls[1].commandId, 'move_forward')
-  assert.equal(dashboard.calls[1].options.durationMs, 3_000)
+  assert.equal(dashboard.calls.length, 1)
+  assert.equal(dashboard.calls[0].approach.utterance.selection_mode, 'current_view')
+  assert.equal(dashboard.calls[0].approach.utterance.session_id, 'local-approach')
 })
 
-test('local explicit approach intent reuses captured audio for the vendor FullPlan path', async () => {
+test('local explicit approach intent uses the current turn for the vendor FullPlan path', async () => {
   const dashboard = dashboardFixture()
   const now = 2_500
   const capture = {
@@ -534,8 +471,7 @@ test('local explicit approach intent reuses captured audio for the vendor FullPl
   assert.equal(result.status, 'moving')
   assert.equal(dashboard.calls.length, 1)
   assert.equal(dashboard.calls[0].approach.utterance.turn_id, 'turn-local')
-  assert.equal(dashboard.calls[0].approach.utterance.binding_method,
-    'local_explicit_command_unique_overlapping_turn_segment')
+  assert.equal(dashboard.calls[0].approach.utterance.selection_mode, 'current_view')
 })
 
 test('approach status query also hides operation and sensor internals', async () => {

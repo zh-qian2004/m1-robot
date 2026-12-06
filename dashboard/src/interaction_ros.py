@@ -14,6 +14,7 @@ import uuid
 from collections import deque
 
 from head_tracking_ros import HeadTrackingRosTransport
+from ros_collector import parse_polar_localization
 
 LOG = logging.getLogger("dashboard.interaction.ros")
 
@@ -22,7 +23,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
     ACTION_NAME = "/start_to_audio_track"
     PREPARATION_NAME = "/audio_track/follow_polar_control"
 
-    def __init__(self, node_name="dashboard_vendor_interaction"):
+    def __init__(self, node_name="dashboard_vendor_interaction", *, follow_observer=None):
         super().__init__(node_name=node_name)
         self._session_id = None
         self._start_accepted = False
@@ -44,6 +45,9 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
         self._preparation_id = None
         self._preparation_borrowed = False
         self._polar_times = deque(maxlen=3)
+        self._polar_target = {}
+        self._follow_observer = follow_observer
+        self._follow_identity = (None, None)
 
     @staticmethod
     def _timeout(value):
@@ -237,9 +241,40 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
         return (len(self._polar_times) >= 2 and time.monotonic()-self._polar_times[-1] < .35
                 and self._polar_times[-1]-self._polar_times[-2] >= .03)
 
-    def _on_polar_observed(self, _message):
+    def _on_polar_observed(self, message):
+        received = time.monotonic()
+        target = parse_polar_localization(message.data)
+        raw = target.get("raw")
+        # FullPlan consumes usable range and bearing even when the head buffer is unknown.
+        valid = (target.get("distance_m") is not None and target.get("azimuth_deg") is not None
+                 and raw.get("valid") is not False)
         with self._lock:
-            self._polar_times.append(time.monotonic())
+            self._polar_times.append(received)
+            self._polar_target = {"valid": valid, "distance_m": target.get("distance_m"),
+                                  "azimuth_deg": target.get("azimuth_deg"), "received_mono": received}
+
+    def _on_follow_observed(self, message):
+        data = message.data
+        track_id = None
+        if len(data) == 11 and all(math.isfinite(value) for value in data[:5]):
+            identifier, x1, y1, x2, y2 = data[:5]
+            if (identifier >= 0 and identifier == int(identifier)
+                    and max(0., x1) < min(1., x2) and max(0., y1) < min(1., y2)):
+                track_id = int(identifier)
+        with self._lock:
+            self._follow_identity = (track_id, time.monotonic())
+        if self._follow_observer is not None:
+            self._follow_observer(data)
+
+    def follow_identity(self):
+        with self._lock:
+            return self._follow_identity
+
+    def polar_target(self):
+        with self._lock:
+            if not self._polar_times:
+                return {"valid": False}
+            return {**self._polar_target, "age_ms": (time.monotonic() - self._polar_times[-1]) * 1000}
 
     def _change_preparation(self, enabled, timeout, preparation_id=None):
         deadline = time.monotonic() + self._timeout(timeout)
@@ -438,7 +473,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
             from rclpy.signals import SignalHandlerOptions
             from std_srvs.srv import SetBool
-            from std_msgs.msg import String
+            from std_msgs.msg import Float32MultiArray, String
             from unique_identifier_msgs.msg import UUID
             context = Context()
             rclpy.init(args=[], context=context, signal_handler_options=SignalHandlerOptions.NO)
@@ -455,7 +490,9 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                 self._on_head_status(message)
             subscription = node.create_subscription(GoalStatusArray, self.ACTION_NAME+"/_action/status", status, qos)
             polar_subscription = node.create_subscription(String, "/audio_track/polar_target", self._on_polar_observed,
-                QoSProfile(depth=3, reliability=ReliabilityPolicy.BEST_EFFORT))
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            follow_subscription = node.create_subscription(Float32MultiArray, "/vision/follow_detect_result",
+                self._on_follow_observed, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
             with self._lock:
                 self._action, self._action_type = action, StartAudioTrack
                 self._preparation_client, self._preparation_type = preparation, SetBool
@@ -466,7 +503,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                     executor.spin_once(timeout_sec=.025)
                     self._observe_ready(action.server_is_ready(), True)
                 self._shutdown.wait(.002)
-            _ = subscription, polar_subscription
+            _ = subscription, polar_subscription, follow_subscription
         except Exception as exc:
             LOG.exception("Vendor interaction ROS transport failed")
             self._error(f"{type(exc).__name__}: {exc}")

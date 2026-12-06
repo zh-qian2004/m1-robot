@@ -13,6 +13,9 @@
 .sound-localization-channels div{display:flex;gap:8px;align-items:baseline}
 .sound-localization-channels dt{color:var(--muted);font-size:10px}
 .sound-localization-channels dd{margin:0;color:#182634;font-size:12px;font-variant-numeric:tabular-nums}
+.sound-gaze-target{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:16px;font-size:12px}
+.sound-gaze-target select{max-width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:#182634;font:inherit}
+.sound-gaze-target [role="status"]{color:var(--muted);font-size:11px}
 .sound-calibration{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
 .sound-calibration h4{margin:0;font-size:13px;color:#182634}
 .sound-calibration-heading>span,.sound-calibration-actions>span{font-size:10px;color:var(--muted)}
