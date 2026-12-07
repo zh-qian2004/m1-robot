@@ -11,7 +11,7 @@
 
 Agent 使用这些服务提供唤醒后的连续对话、播报打断、讲话原文和身份查询，以及声纹档案管理。音量和声源转头通过 Dashboard 接入。用户可调用的工具与启用条件见[Agent 功能清单](../docs/reference/agent-capabilities.md)。
 
-默认 `run-input.sh` 使用 `AUDIO_INPUT_SPEAKER_MODE=auto`，与仓库 [`speaker.json`](config/speaker.json) 搭配时进入 `timing_only`，仅提供讲话时序。启用声纹身份识别前，按 provider 配置部署模型，再通过 8093 的 `GET /api/speakers/status` 确认识别模式和模型已就绪。相关装配见 [`input_main.py`](src/input_main.py)，历史调查保存在[原始服务笔记](../docs/history/service-notes/audio-service-2026-12-06.md)。
+默认 `run-input.sh` 使用 `AUDIO_INPUT_SPEAKER_MODE=auto`，与仓库 [`speaker.json`](config/speaker.json) 搭配时进入 `timing_only`，仅提供讲话时序。启用声纹身份识别前，按 provider 配置部署模型，再通过 8093 的 `GET /api/speakers/status` 确认识别模式和模型已就绪。相关装配见 [`input_main.py`](src/input_main.py)；三进程拆分、域桥、双讲抑制、声纹自学习与声源定位的代码实现说明见[音频服务实现](../docs/architecture/audio-service-implementation.md)，历史调查保存在[原始服务笔记](../docs/history/service-notes/audio-service-2026-12-06.md)。
 
 ## 本地开发
 

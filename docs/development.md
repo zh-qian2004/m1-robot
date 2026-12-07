@@ -13,6 +13,8 @@
 | `deploy/audio-agent-edge/bundle/{server,shared,cli,...}` | 随仓库维护的 Qwen 运行时快照；来源见 `SOURCE_PROVENANCE.json` |
 | `deploy/audio-agent-edge/overlays/` | 发布时应用的 M1 补丁 |
 
+各模块的内部实现机制、进程通信端口、上游/自研边界与端到端源码阅读路线见[系统架构、代码边界与阅读导览](architecture/implementation-overview.md)。
+
 运动能力先审计厂家原生实现；FullPlan 为当前第一执行路线，厂家 Navigation 为证据充分后的后备。本地视觉与 2D LiDAR 测距用于只读诊断。[当前工程优先级](../TODO.md)
 
 ## 无机器人开发环境

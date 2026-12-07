@@ -12,7 +12,7 @@ Dashboard 汇总机器人 ROS 2 状态，提供状态页、传感器与音视频
 
 网页中的相机画面和服务接口与 Agent 工具有各自的接入范围。按用户指令可调用的能力见[Agent 功能清单](../docs/reference/agent-capabilities.md)。表情接口当前只转发到视觉服务，该服务端路由仍待补齐。
 
-主动靠近的实机验收条件见[工程 TODO](../TODO.md)。软件回放只验证代码链和停止条件；架构说明见[靠近链说明](../docs/architecture/caller-prelock-v2.md)，历史细节见[原始 Dashboard 笔记](../docs/history/service-notes/dashboard-2026-12-06.md)。
+主动靠近的实机验收条件见[工程 TODO](../TODO.md)。软件回放只验证代码链和停止条件；代码内部架构与仲裁机制见[Dashboard 与运动控制实现](../docs/architecture/dashboard-implementation.md)，业务链路见[靠近链说明](../docs/architecture/caller-prelock-v2.md)，历史细节见[原始 Dashboard 笔记](../docs/history/service-notes/dashboard-2026-12-06.md)。
 
 ## 本地开发
 

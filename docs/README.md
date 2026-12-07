@@ -16,6 +16,8 @@
 
 ## 架构与接口
 
+- [系统架构、代码边界与阅读导览](architecture/implementation-overview.md)：上游/自研/厂家代码边界、进程端口全景与端到端源码阅读路线。
+- 自研模块实现详解：[端侧语音 Agent 接入层](architecture/edge-agent-implementation.md)、[音频服务](architecture/audio-service-implementation.md)、[视觉服务](architecture/vision-service-implementation.md)、[Dashboard 与运动控制](architecture/dashboard-implementation.md)。
 - [Agent 交互与设计](architecture/agent-design.md)：tool calling 闭环、前后台分工、工具契约与执行反馈。
 - [前半球呼叫者靠近链路](architecture/caller-prelock-v2.md)：呼叫、搜索、厂家目标、FullPlan 和停止。
 - [几何路线只读审计](architecture/geometric-route-audit.md)：历史后备方案，不是当前运动主链路。

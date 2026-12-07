@@ -12,7 +12,7 @@ Agent 通过 `m1_get_vision_status` 和 `m1_locate_people` 读取这些结果。
 
 当前源码的路由包含视觉结果与处理器管理，尚缺 Agent 屏幕客户端依赖的 `/api/expression`。自动表情、文字和图片显示的接入状态见[Agent 功能清单](../docs/reference/agent-capabilities.md#屏幕与绘图)。
 
-靠近运动的目标由厂家 `/audio_track/polar_target` 提供；本地视觉结果不作为对厂家目标的二次否决。验收范围见[工程 TODO](../TODO.md)，历史算法、话题和实测记录见[原始视觉服务笔记](../docs/history/service-notes/vision-service-2026-12-06.md)。
+靠近运动的目标由厂家 `/audio_track/polar_target` 提供；本地视觉结果不作为对厂家目标的二次否决。零拷贝相机头时间锚定、短时跟踪算法与 `ResultBus` 实现见[视觉服务实现](../docs/architecture/vision-service-implementation.md)；验收范围见[工程 TODO](../TODO.md)，历史算法、话题和实测记录见[原始视觉服务笔记](../docs/history/service-notes/vision-service-2026-12-06.md)。
 
 ## 本地开发
 

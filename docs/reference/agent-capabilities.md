@@ -6,7 +6,57 @@
 
 实时前台处理对话与直接工具调用，后台 Agent 处理开放任务和绘图。默认启动器为后台接入 `m1-robot` 和 `m1-image` 两个 MCP。相关入口见 [main.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/main.mjs)、[start.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/start.mjs)和[端侧配置](../../deploy/audio-agent-edge/bundle/examples/m1-robot/m1-robot.config.edge.json)。
 
-## 运动与动作
+## 语音
+
+### 语音交互
+
+| 能力 | 用户指令示例 | 工具与执行范围 |
+| --- | --- | --- |
+| 本地唤醒 | “你好小麦” | 发布包应用唤醒词补丁后使用此名称，唤醒检测在机器人端执行 |
+| 连续对话和播报打断 | 唤醒后继续交谈，在播报中插话 | 端侧配置使用全双工输入，模型的中断事件会取消当前音频输出 |
+| 语音休眠 | “进入休眠”“先别听了” | `m1_sleep` 暂停语音交互，仍可用唤醒词唤醒。默认空闲 60 秒自动待机。运动停止使用 `m1_stop` |
+| 音量调整 | “音量调到百分之三十” | `m1_set_volume`，范围 0–60% |
+| 查询讲话原文 | “我刚才说了什么”“刚才数到多少” | `m1_get_utterance` 查询指定或最近的讲话轮次，可按原话片段检索。结果需要有效转写 |
+| 厂家语音交互命令 | 按可用动作目录选择 | `m1_execute_action` 可调用厂家命令模式、语音模式、混合模式、“我在”和禁言命令 |
+
+当前对话连接配置的实时模型服务。音频服务负责麦克风输入、播放与打断，TTS 服务也供 Dashboard 使用。唤醒输出预连接和加载状态属于对话过程中的内部处理。
+
+实现位置见[唤醒词补丁](../../deploy/audio-agent-edge/overlays/wake-word-name.patch)、[音频桥接](../../deploy/audio-agent-edge/bundle/examples/m1-robot/audio-service-bridge.mjs)和[讲话轮次查询](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-identity.mjs)。
+
+### 声源与声纹
+
+| 能力 | 用户指令示例 | 工具与执行范围 |
+| --- | --- | --- |
+| 查询声源方向 | “声音从哪边来” | `m1_locate_sound` 返回方位、数据年龄和可用性，依据有效观测回答 |
+| 自动朝声源转头 | 对话时朝说话方向看 | Dashboard 的 `sound_gaze` 控制头部，默认启用。声源用于头部引导与找人线索 |
+| 指定转头对象 | “只对小张的声音转头”“清空转头目标” | `m1_set_sound_gaze_target` 按已登记档案设置或清除目标，需要相应档案和身份识别结果 |
+| 查询说话人 | “我是谁”“刚才是谁在数数” | `m1_get_speaker` 查询当前、上一轮或指定轮次的身份。仅 verified 结果用于确认姓名 |
+| 绑定姓名 | “我叫小明”“以后叫我小明” | `m1_bind_speaker_identity` 将本人自报姓名与对应轮次的声纹证据关联，bound 表示已绑定 |
+| 管理声纹档案 | “登记我的声音”“列出声纹档案”“删除这个档案” | `m1_manage_speaker` 提供注册、取消注册、列出和删除操作 |
+| 自动登记与完善声纹 | 在身份服务启用后处理合格语音样本 | 声纹学习模块可自动注册和增强档案，受采样质量、相似度及数量阈值约束 |
+
+工具注册与身份服务就绪分别检查。仓库的 `run-input.sh` 默认使用 `auto`，搭配当前 `sherpa_onnx_campplus` 配置会进入 `timing_only`，关闭身份识别。启用姓名和声纹能力需准备 provider、模型并选择身份模式。准确率以独立标注样本验收为准。
+
+实现位置见[声纹配置](../../audio_service/config/speaker.json)、[输入服务装配](../../audio_service/src/input_main.py)、[声源转头](../../dashboard/src/sound_gaze.py)和[Agent 声纹客户端](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-identity.mjs)。
+
+## 视频
+
+### 视觉感知
+
+| 能力 | 用户指令示例 | 工具与执行范围 |
+| --- | --- | --- |
+| 查询视觉状态 | “视觉检测正常吗” | `m1_get_vision_status` 查询视觉服务、检测模型和结果流 |
+| 定位画面中的人员 | “你看到人了吗”“人在画面哪边” | `m1_locate_people` 按需启动检测，返回短时跟踪编号、二维位置、跟踪状态和移动方向 |
+
+人员结果来自厂家视觉及本地短时跟踪。工具报告画面位置，距离由专门的厂家靠近链处理。目标丢失、结果过期或跟踪未确认时，工具返回相应状态。
+
+Dashboard 提供相机画面接口，当前 M1 Agent 默认工具只接入上述人员结果。摄像头截图、通用看图问答、OCR 和连续视频理解尚未接入 Agent。
+
+实现位置见[视觉服务](../../vision_service/src/main.py)、[人员跟踪](../../vision_service/src/processors/person_tracking.py)和[Agent 视觉客户端](../../deploy/audio-agent-edge/bundle/examples/m1-robot/dashboard-client.mjs)。
+
+## 运动
+
+### 运动与动作
 
 | 能力 | 用户指令示例 | 工具与执行范围 |
 | --- | --- | --- |
@@ -26,51 +76,15 @@
 
 实现位置见 [robot-tools.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/robot-tools.mjs)、[动作目录](../../dashboard/config/vendor_commands.json)和[运动控制](../../dashboard/src/motion_control.py)。
 
-## 语音交互
+### 需额外启用的运动能力
 
-| 能力 | 用户指令示例 | 工具与执行范围 |
-| --- | --- | --- |
-| 本地唤醒 | “你好小麦” | 发布包应用唤醒词补丁后使用此名称，唤醒检测在机器人端执行 |
-| 连续对话和播报打断 | 唤醒后继续交谈，在播报中插话 | 端侧配置使用全双工输入，模型的中断事件会取消当前音频输出 |
-| 语音休眠 | “进入休眠”“先别听了” | `m1_sleep` 暂停语音交互，仍可用唤醒词唤醒。默认空闲 60 秒自动待机。运动停止使用 `m1_stop` |
-| 音量调整 | “音量调到百分之三十” | `m1_set_volume`，范围 0–60% |
-| 查询讲话原文 | “我刚才说了什么”“刚才数到多少” | `m1_get_utterance` 查询指定或最近的讲话轮次，可按原话片段检索。结果需要有效转写 |
-| 厂家语音交互命令 | 按可用动作目录选择 | `m1_execute_action` 可调用厂家命令模式、语音模式、混合模式、“我在”和禁言命令 |
+| 能力 | 配置与默认状态 |
+| --- | --- |
+| 历史关联靠近入口 | `M1_ENABLE_ASSOCIATED_APPROACH=1` 时前台才注册 `m1_approach_person`，默认呼叫入口使用 `m1_approach_caller` |
 
-当前对话连接配置的实时模型服务。音频服务负责麦克风输入、播放与打断，TTS 服务也供 Dashboard 使用。唤醒输出预连接和加载状态属于对话过程中的内部处理。
+## 其他交互
 
-实现位置见[唤醒词补丁](../../deploy/audio-agent-edge/overlays/wake-word-name.patch)、[音频桥接](../../deploy/audio-agent-edge/bundle/examples/m1-robot/audio-service-bridge.mjs)和[讲话轮次查询](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-identity.mjs)。
-
-## 声源与声纹
-
-| 能力 | 用户指令示例 | 工具与执行范围 |
-| --- | --- | --- |
-| 查询声源方向 | “声音从哪边来” | `m1_locate_sound` 返回方位、数据年龄和可用性，依据有效观测回答 |
-| 自动朝声源转头 | 对话时朝说话方向看 | Dashboard 的 `sound_gaze` 控制头部，默认启用。声源用于头部引导与找人线索 |
-| 指定转头对象 | “只对小张的声音转头”“清空转头目标” | `m1_set_sound_gaze_target` 按已登记档案设置或清除目标，需要相应档案和身份识别结果 |
-| 查询说话人 | “我是谁”“刚才是谁在数数” | `m1_get_speaker` 查询当前、上一轮或指定轮次的身份。仅 verified 结果用于确认姓名 |
-| 绑定姓名 | “我叫小明”“以后叫我小明” | `m1_bind_speaker_identity` 将本人自报姓名与对应轮次的声纹证据关联，bound 表示已绑定 |
-| 管理声纹档案 | “登记我的声音”“列出声纹档案”“删除这个档案” | `m1_manage_speaker` 提供注册、取消注册、列出和删除操作 |
-| 自动登记与完善声纹 | 在身份服务启用后处理合格语音样本 | 声纹学习模块可自动注册和增强档案，受采样质量、相似度及数量阈值约束 |
-
-工具注册与身份服务就绪分别检查。仓库的 `run-input.sh` 默认使用 `auto`，搭配当前 `sherpa_onnx_campplus` 配置会进入 `timing_only`，关闭身份识别。启用姓名和声纹能力需准备 provider、模型并选择身份模式。准确率以独立标注样本验收为准。
-
-实现位置见[声纹配置](../../audio_service/config/speaker.json)、[输入服务装配](../../audio_service/src/input_main.py)、[声源转头](../../dashboard/src/sound_gaze.py)和[Agent 声纹客户端](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-identity.mjs)。
-
-## 视觉感知
-
-| 能力 | 用户指令示例 | 工具与执行范围 |
-| --- | --- | --- |
-| 查询视觉状态 | “视觉检测正常吗” | `m1_get_vision_status` 查询视觉服务、检测模型和结果流 |
-| 定位画面中的人员 | “你看到人了吗”“人在画面哪边” | `m1_locate_people` 按需启动检测，返回短时跟踪编号、二维位置、跟踪状态和移动方向 |
-
-人员结果来自厂家视觉及本地短时跟踪。工具报告画面位置，距离由专门的厂家靠近链处理。目标丢失、结果过期或跟踪未确认时，工具返回相应状态。
-
-Dashboard 提供相机画面接口，当前 M1 Agent 默认工具只接入上述人员结果。摄像头截图、通用看图问答、OCR 和连续视频理解尚未接入 Agent。
-
-实现位置见[视觉服务](../../vision_service/src/main.py)、[人员跟踪](../../vision_service/src/processors/person_tracking.py)和[Agent 视觉客户端](../../deploy/audio-agent-edge/bundle/examples/m1-robot/dashboard-client.mjs)。
-
-## 屏幕与绘图
+### 屏幕与绘图
 
 | 能力 | 用户指令示例 | 工具与执行范围 |
 | --- | --- | --- |
@@ -85,7 +99,7 @@ Dashboard 提供相机画面接口，当前 M1 Agent 默认工具只接入上述
 
 实现位置见[图片 MCP](../../deploy/audio-agent-edge/bundle/examples/m1-robot/image-mcp.mjs)、[图片生成](../../deploy/audio-agent-edge/bundle/examples/m1-robot/image-generation.mjs)、[文字渲染](../../deploy/audio-agent-edge/bundle/examples/m1-robot/text-renderer.mjs)、[文字显示](../../deploy/audio-agent-edge/bundle/examples/m1-robot/display-text-worker.py)、[图片显示](../../deploy/audio-agent-edge/bundle/examples/m1-robot/display-generated-image.py)和[表情客户端](../../deploy/audio-agent-edge/bundle/examples/m1-robot/expression-bridge.mjs)。
 
-## 任务与日常助理
+### 任务与日常助理
 
 | 能力 | 用户指令示例 | 工具与执行范围 |
 | --- | --- | --- |
@@ -101,13 +115,13 @@ Dashboard 提供相机画面接口，当前 M1 Agent 默认工具只接入上述
 
 实现位置见[前台工具目录](../../deploy/audio-agent-edge/bundle/server/src/frontend/frontend-tools.mjs)、[任务工具](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/features/agent-task-tools.mjs)、[提醒](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/features/schedule-tools.mjs)、[清单](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/features/personal-tools.mjs)和[检索配置](../../deploy/audio-agent-edge/bundle/shared/web-search-configuration.mjs)。
 
-## 设备状态
+### 设备状态
 
 `m1_get_state` 查询电量、姿态、传感器及故障信息，`m1_get_vehicle_status` 查询小车、轮速、里程、电流和充电状态。运动、序列和靠近进度通过各自的状态工具查询。所有结果按当前服务反馈及数据新鲜度解释。
 
 Dashboard 同时提供浏览器状态页、音视频概览和调试入口。接口范围见 [Dashboard](../../dashboard/README.md)，Agent 工具映射见 [DashboardClient](../../deploy/audio-agent-edge/bundle/examples/m1-robot/dashboard-client.mjs)。
 
-## 需额外启用的能力
+### 需额外启用的能力
 
 | 能力 | 配置与默认状态 |
 | --- | --- |
@@ -115,6 +129,5 @@ Dashboard 同时提供浏览器状态页、音视频概览和调试入口。接�
 | 跨会话摘要回顾 | `QWEN_AUDIO_SESSION_DIGEST` 默认 `off`，启用后才开放 `recall`。本轮讲话原文查询由 `m1_get_utterance` 提供 |
 | 本地知识库检索 | `QWEN_AUDIO_DOMAIN_LIBRARY` 默认 `off`，需要启用并导入资料，或配置其他 knowledge provider |
 | 自动偏好学习 | `QWEN_AUDIO_PREFERENCE_LEARNING` 默认 `off` |
-| 历史关联靠近入口 | `M1_ENABLE_ASSOCIATED_APPROACH=1` 时前台才注册 `m1_approach_person`，默认呼叫入口使用 `m1_approach_caller` |
 
 配置来源见[端侧配置](../../deploy/audio-agent-edge/bundle/examples/m1-robot/m1-robot.config.edge.json)和[运行时配置](../../deploy/audio-agent-edge/bundle/server/src/core/config.mjs)。新增能力的代码接入与发布步骤见[扩展指南](../guides/extend-m1.md)。
