@@ -6,7 +6,7 @@ const histories = { joints: [], imu: [], battery: [] };
 const statusLabels = { online: "在线", stale: "数据过期", no_data: "无数据", offline: "离线", starting: "启动中", error: "错误" };
 const groupColors = { left_arm: "#0d9488", right_arm: "#2f7fd6", left_leg: "#7a5cd6", right_leg: "#d98324" };
 const cameraView = {
-  timer: null, failures: 0, visionStatusTimer: null, visionResultTimer: null,
+  active: false, retryTimer: null, failures: 0, visionStatusTimer: null, visionResultTimer: null,
   processorState: "unknown", result: null, controlling: false, resizeObserver: null,
 };
 const visionColors = { person: "#22a55c" };
@@ -208,22 +208,33 @@ function drawVisionOverlay() {
   ctx.setLineDash([]);
 }
 
-function refreshCameraPreview() {
+function connectCameraPreview() {
   const img = $("camera-preview"), status = $("camera-preview-status");
-  if (!img) return;
-  img.onload = () => { cameraView.failures = 0; if (status) status.textContent = "实时画面 · 约 2 fps"; drawVisionOverlay(); };
-  img.onerror = () => { cameraView.failures += 1; if (status && cameraView.failures > 1) status.textContent = "无数据（相机流未启动）"; };
-  img.src = `/api/camera/frame?t=${Date.now()}`;
+  if (!img || !cameraView.active || document.hidden) return;
+  img.onload = () => { cameraView.failures = 0; if (status) status.textContent = "实时画面"; drawVisionOverlay(); };
+  img.onerror = () => {
+    if (!cameraView.active || document.hidden) return;
+    cameraView.failures += 1;
+    if (status) status.textContent = "相机流断开，正在重连";
+    cameraView.retryTimer = setTimeout(() => {
+      cameraView.retryTimer = null;
+      connectCameraPreview();
+    }, 1000);
+  };
+  img.src = `/api/camera/stream?t=${Date.now()}`;
 }
 
 function startCameraPreview() {
-  if (cameraView.timer) return;
-  refreshCameraPreview();
-  cameraView.timer = setInterval(refreshCameraPreview, 500);
+  if (cameraView.active || document.hidden) return;
+  cameraView.active = true;
+  connectCameraPreview();
 }
 
 function stopCameraPreview() {
-  if (cameraView.timer) { clearInterval(cameraView.timer); cameraView.timer = null; }
+  cameraView.active = false;
+  if (cameraView.retryTimer) { clearTimeout(cameraView.retryTimer); cameraView.retryTimer = null; }
+  const img = $("camera-preview");
+  if (img) { img.onload = null; img.onerror = null; img.removeAttribute("src"); }
 }
 
 function applyVisionStatus(data) {
@@ -1624,7 +1635,10 @@ function initMotionControls() {
   window.addEventListener("pointerup", () => releaseMotionHold("pointer released"));
   window.addEventListener("pointercancel", () => releaseMotionHold("pointer cancelled"));
   window.addEventListener("blur", () => releaseMotionHold("window blurred"));
-  document.addEventListener("visibilitychange", () => { if (document.hidden) releaseMotionHold("page hidden"); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { releaseMotionHold("page hidden"); stopCameraPreview(); }
+    else if (document.querySelector("#view-tabs .tab.active")?.dataset.view === "media") startCameraPreview();
+  });
   $("motion-stop-button")?.addEventListener("click", () => sendMotionStop("stop button"));
   $("motion-dpad-stop")?.addEventListener("click", () => sendMotionStop("dpad stop"));
   $("motion-emergency-button")?.addEventListener("click", sendEmergencyStop);

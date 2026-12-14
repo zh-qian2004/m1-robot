@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from audio_agent_status import AudioAgentStatus
 from audio_monitor import AudioMonitor
+from camera_stream import CameraStream
 from approach_head_follow import ApproachHeadFollow
 from approach_person import ApproachController, ApproachError
 from approach_perception import ApproachPerception, bind_vision_capture_header
@@ -562,12 +563,26 @@ async def vehicle_status():
 
 @app.get("/api/camera/frame")
 async def camera_frame():
-    jpeg, mono = ROS.get_latest_jpeg()
+    # Keep one-shot clients working while the ROS camera subscription is on demand.
+    ROS.add_camera_viewer()
+    try:
+        deadline = time.monotonic() + 1.5
+        jpeg, mono = ROS.get_latest_jpeg()
+        while jpeg is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.04)
+            jpeg, mono = ROS.get_latest_jpeg()
+    finally:
+        ROS.remove_camera_viewer()
     if jpeg is None or mono is None:
         return Response(status_code=503, headers={"Cache-Control": "no-store"})
     age = time.monotonic() - mono
     return Response(content=jpeg, media_type="image/jpeg",
                     headers={"Cache-Control": "no-store", "X-Frame-Age-Seconds": f"{age:.3f}"})
+
+
+@app.get("/api/camera/stream")
+async def camera_stream():
+    return CameraStream(ROS)
 
 
 @app.get("/api/vision/status")

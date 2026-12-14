@@ -27,8 +27,7 @@ function harness() {
     notify() {}, Date,
   });
   const source = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-  vm.runInContext(source.slice(0, source.indexOf("function refreshCameraPreview")) +
-    source.match(/^function text\(.*$/m)[0] + "\n" +
+  vm.runInContext(source.match(/^(?:const \$ =|const volumeView =|function text\().*$/gm).join("\n") + "\n" +
     source.slice(source.indexOf("function applyVolumeStatus"), source.indexOf("function render()")), context);
   return { context, element, requests, run: code => vm.runInContext(code, context) };
 }

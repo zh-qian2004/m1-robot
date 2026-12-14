@@ -137,23 +137,93 @@ class ROSCollector:
         self.graph_error = None
         self.ready_event = threading.Event()
         self.frame_lock = threading.Lock()
+        self.camera_demand = threading.Event()
+        self.camera_thread = None
         self.latest_jpeg = None
         self.latest_jpeg_mono = None
-        self.last_frame_store = 0.0
+        self.latest_jpeg_sequence = 0
+        self.camera_viewers = 0
 
     def get_latest_jpeg(self):
         with self.frame_lock:
             return self.latest_jpeg, self.latest_jpeg_mono
+
+    def get_latest_frame(self):
+        with self.frame_lock:
+            return self.latest_jpeg, self.latest_jpeg_mono, self.latest_jpeg_sequence
+
+    def add_camera_viewer(self):
+        with self.frame_lock:
+            self.camera_viewers += 1
+            sequence = self.latest_jpeg_sequence
+        self.camera_demand.set()
+        return sequence
+
+    def remove_camera_viewer(self):
+        with self.frame_lock:
+            self.camera_viewers = max(0, self.camera_viewers - 1)
+            if not self.camera_viewers:
+                self.latest_jpeg = None
+                self.latest_jpeg_mono = None
+        self.camera_demand.set()
 
     def start(self):
         self.thread.start()
 
     def stop(self):
         self.stop_event.set()
+        self.camera_demand.set()
         self.graph_error = "ROS collector stopped"
         self.ready_event.set()
         self.graph_complete.set()
         self.thread.join(timeout=5)
+
+    def _on_camera_frame(self, message):
+        now = time.monotonic()
+        with self.frame_lock:
+            if not self.camera_viewers:
+                return
+            self.latest_jpeg = bytes(message.data)
+            self.latest_jpeg_mono = now
+            self.latest_jpeg_sequence += 1
+
+    def _run_camera(self):
+        """Keep large JPEG callbacks off the control and sensor ROS executor."""
+        node = None
+        executor = None
+        try:
+            import rclpy
+            from rclpy.executors import SingleThreadedExecutor
+            from rclpy.node import Node
+            from rclpy.qos import QoSProfile, ReliabilityPolicy
+            from sensor_msgs.msg import CompressedImage
+
+            node = Node("zeroth_dashboard_camera")
+            executor = SingleThreadedExecutor()
+            executor.add_node(node)
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            subscription = None
+            while not self.stop_event.is_set() and rclpy.ok():
+                with self.frame_lock:
+                    wants_camera = self.camera_viewers > 0
+                if wants_camera and subscription is None:
+                    subscription = node.create_subscription(
+                        CompressedImage, "/camera/image_jpeg", self._on_camera_frame, qos)
+                elif not wants_camera and subscription is not None:
+                    node.destroy_subscription(subscription)
+                    subscription = None
+                if subscription is None:
+                    self.camera_demand.wait(timeout=0.2)
+                    self.camera_demand.clear()
+                else:
+                    executor.spin_once(timeout_sec=0.1)
+        except Exception:
+            LOG.exception("ROS camera preview collector stopped")
+        finally:
+            if executor is not None:
+                executor.shutdown()
+            if node is not None:
+                node.destroy_node()
 
     def refresh_graph(self, timeout=3.0):
         """Request one full graph scan on the collector's ROS executor thread."""
@@ -335,15 +405,6 @@ class ROSCollector:
                     })
                 return callback
 
-            def on_camera_frame(message):
-                now = time.monotonic()
-                if now - self.last_frame_store < 0.5:
-                    return
-                self.last_frame_store = now
-                with self.frame_lock:
-                    self.latest_jpeg = bytes(message.data)
-                    self.latest_jpeg_mono = now
-
             def on_audio_keyword(message):
                 self.store.note_topic("audio_keyword")
                 localization = parse_keyword_localization(message.data)
@@ -380,7 +441,6 @@ class ROSCollector:
                 subscribe(LaserScan, "/HardwareLidar_topic", lidar_summary, reliable),
                 subscribe(CameraInfo, "/HardwareItof/camera_info", camera_summary("itof"), reliable),
                 subscribe(CameraInfo, "/camera/camera_info", camera_summary("camera"), reliable),
-                subscribe(CompressedImage, "/camera/image_jpeg", on_camera_frame),
                 # /audio/capture_pcm 不再由 Dashboard 订阅：统一由 audio_service Gateway 消费
                 subscribe(Int32MultiArray, "/audio/kw_detect", on_audio_keyword, reliable),
                 # Best-effort accepts either best-effort or reliable vendor publishers.
@@ -395,6 +455,9 @@ class ROSCollector:
             self.store.set_ros_status("online")
             self.ready_event.set()
             LOG.info("ROS 2 collector started with %d subscriptions", len(subscriptions))
+            self.camera_thread = threading.Thread(
+                target=self._run_camera, name="ros2-camera", daemon=True)
+            self.camera_thread.start()
             while not self.stop_event.is_set() and rclpy.ok():
                 executor.spin_once(timeout_sec=0.2)
                 if self.graph_request.is_set():
@@ -412,6 +475,10 @@ class ROSCollector:
             LOG.exception("ROS 2 collector stopped")
             self.store.set_ros_status("error", str(error))
         finally:
+            self.stop_event.set()
+            self.camera_demand.set()
+            if self.camera_thread is not None:
+                self.camera_thread.join(timeout=2)
             with self.business_lock:
                 self.business_publisher = None
                 self.business_message_type = None
