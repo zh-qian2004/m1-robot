@@ -43,6 +43,11 @@ const VEHICLE_ACTIONS = Object.freeze({
   },
 })
 
+const DEDICATED_ACTION_IDS = new Set([
+  ...Object.values(MOVE_IDS),
+  ...Object.values(VEHICLE_ACTIONS).map(action => action.commandId),
+])
+
 const noArguments = Object.freeze({ type: 'object', properties: {}, additionalProperties: false })
 
 function tool(name, description, inputSchema = noArguments, responseOnSuccess = 'auto', maxCallsPerTurn) {
@@ -498,6 +503,7 @@ export class M1RobotTools {
     this.safeActionIds = this.commands
       .filter(item => item.interaction !== 'hold'
         && !item.requiresConfirmation
+        && !DEDICATED_ACTION_IDS.has(item.id)
         && !['emergency_stop', 'motion_stop'].includes(item.id))
       .map(item => item.id)
       .sort()
@@ -561,12 +567,12 @@ export class M1RobotTools {
       additionalProperties: false,
     }
     const definitions = [
-      tool('m1_get_state', '查询 M1 机器人的当前电量、姿态、传感器、运动和故障状态。仅在用户明确询问当前状态时调用；禁止把本工具用作任何动作的前置检查，动作工具会自行完成安全预检查。'),
-      tool('m1_get_motion_status', '查询当前运动命令、急停和运动观测。M1 可处于步态或轮式模式：步态模式下轮速不适用；“遥测未确认”不代表机器人没有移动。'),
-      tool('m1_get_vehicle_status', '仅当用户明确询问小车、在车、车轮、里程、电流、故障或充电桩状态时调用。普通前进、后退、横移或转向不要先调用本工具，也不要先调用 m1_get_state；m1_move 自己完成安全预检查。'),
-      tool('m1_get_vision_status', '查询 M1 视觉服务、目标检测模型和结果流是否正常。该工具不返回原始图像。'),
-      tool('m1_locate_people', '定位 M1 当前摄像头视野中的人员；检测未运行时会按需启动。返回短时稳定的 track_id、二维画面位置、跟踪状态和运动方向。当前不提供真实距离；结果过期、目标丢失或 tentative 时不得声称人员仍被稳定定位。'),
-      tool('m1_locate_sound', '查询 M1 最近的声源定位结果。该工具只读，不启动追踪也不移动机器人。direction_available=true 时可报告机器人水平 360° 内、以自身正前方为 0°、左正右负的连续方位；该结果由 12 个实测扇区插值得到，并同时返回扇区和估计不确定度。observation_state=recent 时这是最近一次可靠观测，应说明数据年龄，不能称为此刻正在测得。quality_score 不是正确概率，也不代表已识别说话人或距离。valid=false 时没有满足年龄限制的可靠方位；direction_available=false 时角度不可用。', {
+      tool('m1_get_state', '只读查询机器人整体概览，例如电量、姿态、综合故障或“机器人整体状态怎么样”。不要用于查询某次运动、组合动作、靠近任务、小车/充电桩、视觉目标、声源方向或锁定说话人；这些问题必须使用对应的专用查询工具。绝不把本工具用作动作前置检查。'),
+      tool('m1_get_motion_status', '只读查询单次普通移动或单个预编排动作是否开始、正在执行、停止或完成。不要查询组合动作（用 m1_get_sequence_status）、靠近用户任务（用 m1_get_approach_caller_status）或小车/充电桩硬件状态（用 m1_get_vehicle_status）。M1 可处于步态或轮式模式：步态模式下轮速不适用；“遥测未确认”不代表机器人没有移动。'),
+      tool('m1_get_vehicle_status', '只读查询是否在轮式小车上、是否在充电桩、车轮里程/电流及小车故障。不要查询普通运动进度、靠近任务，也不要在执行移动前调用；m1_move 和专用小车动作会自行预检查。'),
+      tool('m1_get_vision_status', '只读查询视觉服务、目标检测模型和结果流是否正常。用户问“现在看到谁、人在哪里”时不要调用本工具，改用 m1_locate_people。该工具不返回原始图像。'),
+      tool('m1_locate_people', '查询当前摄像头画面中是否有人以及人物的二维位置。仅用于“看到人了吗、谁在画面里、人在哪里”；用户询问视觉服务或模型是否正常时改用 m1_get_vision_status。检测未运行时会按需启动。当前不提供真实距离；结果过期、目标丢失或 tentative 时不得声称仍稳定看到人。'),
+      tool('m1_locate_sound', '只读查询最近一次可靠声源方向。仅回答“声音从哪边来、声源角度多少”；不查询当前锁定/只听谁（用 m1_get_listening_target），也不识别谁在说话（用 m1_get_speaker），不启动转头或移动。direction_available=true 时可报告机器人水平 360° 内、以自身正前方为 0°、左正右负的连续方位。observation_state=recent 时必须说明数据年龄。quality_score 不是正确概率，也不代表已识别说话人或距离。valid=false 时没有满足年龄限制的可靠方位。', {
         type: 'object',
         properties: {
           max_age_ms: {
@@ -576,7 +582,7 @@ export class M1RobotTools {
         },
         additionalProperties: false,
       }),
-      tool('m1_list_actions', '列出当前 Dashboard 已启用的机器人动作和风险、交互方式。'),
+      tool('m1_list_actions', '仅在用户询问“你会哪些动作、支持什么动作”时，列出 Dashboard 已启用的机器人动作和交互方式。不要把本工具用作执行动作前的能力检查。'),
       tool('m1_stop', '立即停止 M1 当前普通运动。用户说停下、别动、停止运动时直接调用。', noArguments, 'none'),
       tool('m1_emergency_stop', '触发 M1 紧急停止。用于危险、失控、碰撞风险或用户明确要求急停的情况。', {
         type: 'object',
@@ -609,29 +615,23 @@ export class M1RobotTools {
       1,
     ))
     if (this.speakers) {
-      if (!includeBackgroundTools && process.env.M1_ENABLE_ASSOCIATED_APPROACH === '1') definitions.push(tool('m1_approach_person', '后续增强用的多传感器闭环靠近工具；仅在明确启用 M1_ENABLE_ASSOCIATED_APPROACH 时可用。当前实验室 MVP 使用 m1_approach_caller。', {
-        type: 'object', properties: {
-          stop_distance_m: { type: 'number', minimum: 0.3, maximum: 2,
-            description: '可选的外层停止距离，范围 0.3 到 2.0 米；省略时使用 Dashboard 配置。该参数不修改厂家停止阈值，实际到达以测距及停稳为准。' },
-          reason: { type: 'string', maxLength: 200 },
-        }, additionalProperties: false,
-      }, 'auto', 1))
       definitions.push(
-        tool('m1_set_sound_gaze_target', '用户要求锁定已登记的说话人作为自动转头对象时，直接调用本工具。例如“锁定一下小张”“只对小张的声音转头”用 action=set、display_name=小张；“清空转头目标”“恢复对任意声源转头”用 action=clear。只设置声源自动转头的对象，设置时不下发动作。工具内部查询本机档案，用户无需自报姓名、绑定声纹或重新登记。', {
+        tool('m1_get_listening_target', '只读查询当前持续生效的“只听/锁定/跟随声音”目标。仅用于“现在只听谁、锁定的是谁、声音目标是谁”。不要用于“我是谁、当前是谁在说话、刚才谁说话”，这些轮次身份问题使用 m1_get_speaker。', noArguments, 'auto', 1),
+        tool('m1_set_listening_target', '修改持续生效的统一说话人目标。用户要求“只听小张说话”“锁定小张”“只对小张的声音转头”时用 action=set、display_name=小张；设置后，只有该人的声音能驱动自动转头并进入语音对话，其他声音被静默过滤。用户要求取消锁定或恢复听所有人时用 action=clear。查询当前目标必须使用 m1_get_listening_target；不要用本工具查询，也不要把它用于判断当前是谁在说话。', {
           type: 'object',
           properties: {
             action: { type: 'string', enum: ['set', 'clear'] },
-            display_name: { type: 'string', minLength: 1, maxLength: 120, description: 'action=set 时填写指令中要锁定的档案名。' },
+            display_name: { type: 'string', minLength: 1, maxLength: 120, description: 'action=set 时填写指令中只听并面向的已登记档案名。' },
           }, required: ['action'], additionalProperties: false,
         }, 'auto', 1),
-        tool('m1_bind_speaker_identity', '仅在说话人本人明确自报姓名或指定称呼时调用，例如“我叫小明”“我的名字是小明”“以后叫我小明”“My name is Alex”。display_name 使用其明确给出的姓名；默认对应当前介绍轮次，确知来源轮次时可传 turn_id。工具内部完成严格声纹核对，无需先查询身份。每轮调用一次。普通聊天、第三人姓名、转述、假设和询问姓名使用各自正常交互。bound 才表示姓名与该轮声纹已持久关联；pending 只表示声明已暂存，尚未绑定；conflict/unavailable 表示未完成。按返回状态回答，不启动enroll或要求朗读，后续自动注册沿本轮证据完成关联；绑定保留声纹ID和权限。', {
+        tool('m1_bind_speaker_identity', '仅在说话人本人明确给出名字或称呼时调用，例如“我叫小明”“以后叫我小明”。它把当前轮次的声纹和这个名字绑定；不要因为“记住我的声音、重新录我的声音”调用本工具，那是 m1_manage_speaker(action=enroll)。也不要用于第三人姓名、询问身份或设置只听目标。bound 才表示已持久关联；pending 表示声明已暂存但尚未绑定。', {
           type: 'object',
           properties: {
             display_name: { type: 'string', minLength: 1, maxLength: 120, description: '本人在对应轮次明确给出的姓名或称呼。' },
             turn_id: { type: 'string', minLength: 1, maxLength: 200, description: '可省略，使用当前轮次；指定时必须是这句自我介绍的准确轮次。' },
           }, required: ['display_name'], additionalProperties: false,
         }, 'auto', 1),
-        tool('m1_get_speaker', '按具体轮次查询后台声纹身份。身份问题先查本工具；普通聊天不要每轮调用。current 查询当前提问者，previous 查询上一句话（包括上一句话的分数），last_query 仅延续两分钟内的上次身份查询，turn_id 精确指定，search 按 query 原话或 subject=counting 查最近数数轮次。工具内部已限时等待；每轮调用一次，pending/unavailable 时直接说明暂时无法确认，不要轮询。verified 才确认姓名。明确问分数时报告 confidence、threshold，并核对 transcript 和时间；分数是声纹相似度，不是身份正确概率。subsequent_registrations 是该音频后来自动归档的身份，不改变原始识别结果。', {
+        tool('m1_get_speaker', '查询某个语音轮次实际是谁在说话，例如“我是谁、刚才是谁说的、上一句声纹分数多少”。它不查询持续生效的只听/锁定目标；“现在只听谁、锁定谁”必须用 m1_get_listening_target。current 查询当前提问者，previous 查询上一句话，turn_id 精确指定，search 查历史原话。工具内部已限时等待；pending/unavailable 时不要轮询，verified 才确认姓名。分数是声纹相似度，不是身份正确概率。', {
           type: 'object',
           properties: {
             target: { type: 'string', enum: ['current', 'previous', 'search', 'last_query'], default: 'current' },
@@ -648,7 +648,7 @@ export class M1RobotTools {
             subject: { type: 'string', enum: ['counting'] },
           }, additionalProperties: false,
         }, 'auto', 1),
-        tool('m1_manage_speaker', '管理声纹档案。enroll：提供 display_name 即可，系统自动生成 speaker_id；未提供名字或 ID 时先询问姓名并等待。必须等工具返回 active=true 才告诉用户采集已开始，尚不能宣称注册成功；服务收集足够人声后自动完成。参数错误应按工具详情解释并补齐参数，同样参数不要重试。cancel_enrollment 取消采集；list 列出档案；delete 按用户要求删除指定 ID。', {
+        tool('m1_manage_speaker', '管理声纹音频档案。用户明确说“记住/注册/重新录我的声音”时用 enroll；这会启动多段语音采集，不等同于“我叫小明”，后者使用 m1_bind_speaker_identity。enroll 需提供 display_name，必须等返回 active=true 才说采集已开始，不能提前宣称注册成功。cancel_enrollment 取消采集；list 列出档案；delete 删除指定 ID。不要用本工具设置只听目标或查询当前说话人。', {
           type: 'object',
           properties: {
             action: { type: 'string', enum: ['enroll', 'cancel_enrollment', 'list', 'delete'] },
@@ -676,7 +676,7 @@ export class M1RobotTools {
     definitions.splice(3, 0, ...vehicleTools)
     if (this.safeActionIds.length) {
       definitions.splice(3, 0,
-        tool('m1_execute_action', `${ACTION_ACK}仅执行一个已启用、无需二次确认的 M1 预编排动作。若用户在同一句话中要求两个或更多动作按顺序执行，禁止调用本工具，必须只调用一次 m1_execute_sequence。工具在厂商受理后立即返回 operation_id；completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
+        tool('m1_execute_action', `${ACTION_ACK}仅执行一个非移动、非小车、非靠近的预编排动作，例如挥手、点头或手臂复位。方向移动必须用 m1_move；靠近用户必须用 m1_approach_caller；上下小车、回充和驶离充电桩必须用对应专用工具。若同一句话要求两个或更多动作按顺序执行，必须只调用一次 m1_execute_sequence。工具返回 completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
       definitions.splice(4, 0,
         tool('m1_execute_sequence', `${ACTION_ACK}用户在同一句话中要求两个或更多动作按“先、再、然后、最后”或给定列表顺序执行时，必须只调用一次本工具，按原顺序填写 steps；禁止拆成多个 m1_execute_action 或 m1_move，也禁止并行调用。支持两个到八个已启用动作，并支持 move_forward、move_backward、strafe_left、strafe_right 等有限时长移动步骤。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。例如“先前进，再后退”应提交 move_forward、move_backward 两步；“先挥手，再把手臂复位”应提交 wave_hand、hand_reset 两步。序列受理后不要再调用任何动作工具补做步骤。`, sequenceSchema, 'none', 1))
     }
@@ -721,10 +721,10 @@ export class M1RobotTools {
         additionalProperties: false,
       }))
     }
-    definitions.push(tool('m1_get_sequence_status', '查询当前或指定组合动作的执行状态。只有 completion_confirmed=true 才能说整组动作已完成。', {
+    definitions.push(tool('m1_get_sequence_status', '只读查询由 m1_execute_sequence 启动的组合动作状态。普通单次移动或动作使用 m1_get_motion_status；靠近用户使用 m1_get_approach_caller_status。只有 completion_confirmed=true 才能说整组动作已完成。', {
       type: 'object', properties: { sequence_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
     }))
-    definitions.push(tool('m1_get_approach_status', '查询靠近指定说话人的本机闭环操作。只在 outcome 确认到达时说明已到达；blocked、needs_target、失败或取消均不能当作到达。', {
+    definitions.push(tool('m1_get_approach_caller_status', '只读查询由 m1_approach_caller 启动的靠近呼叫者任务。不要用它查询普通移动、单个动作或组合动作。只在 outcome 确认到达时说明已到达；blocked、needs_target、失败或取消均不能当作到达。', {
       type: 'object', properties: { operation_id: { type: 'string', minLength: 1 } }, additionalProperties: false,
     }))
     return definitions
@@ -742,14 +742,15 @@ export class M1RobotTools {
       else if (name === 'm1_get_vision_status') output = summarizeVisionStatus(await this.dashboard.visionStatus())
       else if (name === 'm1_locate_people') output = await this.#locatePeople()
       else if (name === 'm1_approach_person') output = await this.#approachPerson(args)
-      else if (name === 'm1_get_approach_status') output = summarizeCallerApproach(
+      else if (['m1_get_approach_caller_status', 'm1_get_approach_status'].includes(name)) output = summarizeCallerApproach(
         await this.dashboard.approachStatus(args.operation_id))
       else if (name === 'm1_locate_sound') output = summarizeSoundLocalization(
         await this.dashboard.soundLocalization(),
         { maxAgeMs: Math.min(10_000, Math.max(100, Number(args.max_age_ms) || 2_000)) },
       )
       else if (name === 'm1_get_speaker' && this.speakers) output = await (this.speakers.querySpeakerWhenReady?.(args) ?? this.speakers.querySpeaker(args))
-      else if (name === 'm1_set_sound_gaze_target' && this.speakers) output = await this.#setSoundGazeTarget(args)
+      else if (name === 'm1_get_listening_target' && this.speakers) output = await this.#getListeningTarget()
+      else if (['m1_set_listening_target', 'm1_set_sound_gaze_target'].includes(name) && this.speakers) output = await this.#setSoundGazeTarget(args)
       else if (name === 'm1_bind_speaker_identity' && this.speakers) output = await this.speakers.bindSpeakerIdentity(args)
       else if (name === 'm1_get_utterance' && this.speakers) output = this.speakers.queryUtterance({ target: 'previous', ...args })
       else if (name === 'm1_manage_speaker' && this.speakers) output = await this.speakers.manage(args)
@@ -1097,12 +1098,51 @@ export class M1RobotTools {
     return summarizeOperation(result, { commandId: 'emergency_stop', interaction: 'trigger' })
   }
 
+  async #getListeningTarget() {
+    const result = await this.dashboard.getListeningTarget()
+    const speakerId = typeof result?.speaker_id === 'string' && result.speaker_id.trim()
+      ? result.speaker_id.trim() : null
+    const enabled = result?.conversation_filter_enabled === true
+    const profiles = Array.isArray(result?.profiles) ? result.profiles : []
+    const profile = profiles.find(item => item?.speaker_id === speakerId)
+    if (result?.profiles_available === false) {
+      return {
+        status: 'unavailable', speaker_id: speakerId, display_name: null,
+        conversation_filter_enabled: null,
+        user_message_rule: '只说明当前无法确认锁定目标，不要猜测姓名，也不要改查当前说话人。',
+      }
+    }
+    if (enabled && speakerId) {
+      return {
+        status: 'selected', speaker_id: speakerId,
+        display_name: profile?.display_name ?? null,
+        conversation_filter_enabled: true,
+        user_message_rule: profile?.display_name
+          ? `只说明当前只听并面向「${profile.display_name}」。`
+          : '说明已启用说话人锁定，但当前读不到这个档案的显示名。',
+      }
+    }
+    if (!enabled && !speakerId) {
+      return {
+        status: 'cleared', speaker_id: null, display_name: null,
+        conversation_filter_enabled: false,
+        user_message_rule: '只说明当前没有锁定说话人，所有人的有效语音都可进入对话。',
+      }
+    }
+    return {
+      status: 'inconsistent', speaker_id: speakerId,
+      display_name: profile?.display_name ?? null,
+      conversation_filter_enabled: enabled,
+      user_message_rule: '说明锁定状态不一致，当前无法确认只听谁；不要猜测，也不要改查当前说话人。',
+    }
+  }
+
   async #setSoundGazeTarget({ action, display_name }) {
     let target = null
     if (action === 'set') {
       const name = typeof display_name === 'string' ? display_name.normalize('NFKC').trim() : ''
       if (!name || name.length > 120) {
-        throw new DashboardError('speaker_name_required', '要把谁设为声源转头目标？')
+        throw new DashboardError('speaker_name_required', '要只听并面向谁？')
       }
       const { items } = await this.speakers.list()
       const matches = (items || []).filter(profile => profile.speaker_id &&
@@ -1115,16 +1155,20 @@ export class M1RobotTools {
       }
       target = matches[0]
     } else if (action !== 'clear') {
-      throw new DashboardError('invalid_sound_gaze_action', '请指定要设置或清空声源转头目标。')
+      throw new DashboardError('invalid_sound_gaze_action', '请指定要设置或清空统一说话人目标。')
     }
     const speaker_id = target?.speaker_id ?? null
     const result = await this.dashboard.setSoundGazeTarget(speaker_id)
-    if (result?.speaker_id !== speaker_id) {
-      throw new DashboardError('sound_gaze_target_unconfirmed', '声源转头目标未确认保存。')
+    if (result?.speaker_id !== speaker_id
+      || result?.conversation_filter_enabled !== Boolean(target)) {
+      throw new DashboardError('sound_gaze_target_unconfirmed', '转头和对话的统一说话人目标未确认保存。')
     }
     return { status: target ? 'selected' : 'cleared', speaker_id,
       display_name: target?.display_name ?? null,
-      user_message_rule: target ? '确认已设为声源转头对象。' : '确认已清空目标，恢复按有效声源转头。' }
+      conversation_filter_enabled: Boolean(target),
+      user_message_rule: target
+        ? '确认现在只听并面向这个说话人；其他人的语音不会进入对话。'
+        : '确认已清空目标，恢复听所有人并按任意有效声源转头。' }
   }
 
   async #setVolume(args) {

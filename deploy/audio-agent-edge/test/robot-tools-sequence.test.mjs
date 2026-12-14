@@ -11,9 +11,10 @@ test('sequence tool exposes safe actions and submits them in one request', async
     async motionCapabilities() {
       return { commands: [
         { id: 'head_up', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
-        { id: 'move_forward', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
+        { id: 'move_forward', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
         { id: 'move_backward', dashboard_enabled: true, interaction: 'hold', confirmation: 'none' },
         { id: 'wave_hand', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
+        { id: 'visual_get_on_car', dashboard_enabled: true, interaction: 'trigger', confirmation: 'none' },
       ] }
     },
     async sequence(steps, options) {
@@ -32,6 +33,8 @@ test('sequence tool exposes safe actions and submits them in one request', async
 
   assert.deepEqual(definition.inputSchema.properties.steps.items.properties.action_id.enum,
     ['head_up', 'move_backward', 'move_forward', 'wave_hand'])
+  assert.deepEqual(singleDefinition.inputSchema.properties.action_id.enum, ['head_up', 'wave_hand'])
+  assert.ok(tools.definitions().some(item => item.name === 'm1_mount_cart'))
   assert.equal(definition.response_on_success, 'none')
   assert.match(definition.description, /必须只调用一次本工具/)
   assert.match(definition.description, /禁止拆成多个 m1_execute_action/)

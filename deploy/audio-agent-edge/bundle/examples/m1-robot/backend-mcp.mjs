@@ -55,7 +55,7 @@ const server = new Server({ name: 'm1-robot', version: '1.0.0' }, {
     'For open-ended goals, use a closed loop: observe, choose one bounded action, wait for its operation_id with m1_wait_for_motion, then observe again and replan.',
     'Do not infer physical completion from command acceptance. Stop when the goal is verified, progress stalls, a safety precondition fails, the task is cancelled, or the available time/action budget is exhausted.',
     'Use m1_stop for an ordinary stop and m1_emergency_stop for imminent danger.',
-    'Use m1_set_sound_gaze_target to select or clear an already enrolled person as the automatic sound-gaze target. Selecting a named profile does not need an identity check on the requester.',
+    'Use m1_get_listening_target to read who is persistently selected for listening and sound gaze. Use m1_set_listening_target only to select or clear an already enrolled person; selecting a named profile does not need an identity check on the requester. m1_get_speaker identifies a particular speech turn and must not be used to read the persistent target.',
     'Use m1_bind_speaker_identity only for an explicit first-person self-introduction or requested form of address in the actual source turn. The tool verifies its own audio evidence. bound confirms persisted linkage; pending is not success, and conflict/unavailable leave the profile unchanged. This does not start enrollment.',
   ].join(' '),
 })

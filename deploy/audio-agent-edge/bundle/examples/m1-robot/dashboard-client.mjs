@@ -107,6 +107,7 @@ export class DashboardClient {
   }
   state() { return this.currentState() }
   soundLocalization() { return this.request('/api/audio/source-localization') }
+  getListeningTarget() { return this.request('/api/audio/sound-gaze/target') }
   setSoundGazeTarget(speakerId) {
     return this.request('/api/audio/sound-gaze/target', {
       method: 'PUT', body: { speaker_id: speakerId },

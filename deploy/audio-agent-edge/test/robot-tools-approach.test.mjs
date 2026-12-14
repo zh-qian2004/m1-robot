@@ -479,7 +479,7 @@ test('approach status query also hides operation and sensor internals', async ()
   await tools.initialize()
 
   const result = await tools.handle({
-    name: 'm1_get_approach_status', arguments: { operation_id: 'operation-1' },
+    name: 'm1_get_approach_caller_status', arguments: { operation_id: 'operation-1' },
   })
 
   assert.equal(result.output.status, 'moving')
