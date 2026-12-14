@@ -36,7 +36,6 @@ class SoundGazeController:
         self.enabled = config.get("enabled", True) is True
         self.interval = max(.1, float(config.get("poll_interval_seconds", .2)))
         self.max_age_ms = min(1500., max(100., float(config.get("max_observation_age_ms", 700))))
-        self.target_speaker_min_score = float(config.get("target_speaker_min_score", .45))
         self.confirm_tolerance_deg = min(30., max(5., float(config.get("confirm_tolerance_deg", 15))))
         self.deadband_deg = min(20., max(3., float(config.get("deadband_deg", 10))))
         # 76 degrees spans the complete documented yaw envelope (-38..38).
@@ -79,7 +78,8 @@ class SoundGazeController:
         self.last_playback_active = False
         self.last_error = None
         self.metrics = {"polls": 0, "fresh_observations": 0, "confirmed_observations": 0,
-                        "commands": 0, "command_errors": 0, "playback_checks": 0}
+                        "commands": 0, "command_errors": 0, "playback_checks": 0,
+                        }
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -106,7 +106,8 @@ class SoundGazeController:
                 temporary.replace(self.preference_path)
             self.target_speaker_id = speaker_id
             self.last_speaker_window_mono = self.clock()
-            self.pending = self.tracking_target = self.last_observation_id = None
+            self.pending = None
+            self.tracking_target = self.last_observation_id = None
             if self.enabled:
                 self._set_state("idle", "waiting_for_target_speaker" if speaker_id else "waiting_for_sound")
             return self.snapshot()
@@ -120,7 +121,7 @@ class SoundGazeController:
                     or event.get("audio_timing_source") != "alsa_shared_capture"):
                 return
             confidence = event.get("confidence")
-            if not finite(confidence) or confidence < self.target_speaker_min_score:
+            if not finite(confidence):
                 return
             captured = event.get("audio_end_captured_mono")
             angle = event.get("azimuth_deg")
@@ -222,7 +223,8 @@ class SoundGazeController:
         if self.target_speaker_id is not None and speaker_sound is None:
             if (self.clock() - self.last_speaker_window_mono) * 1000 > self.max_age_ms:
                 with self.lock:
-                    self.pending = self.tracking_target = None
+                    self.pending = None
+                    self.tracking_target = None
                 self._set_state("idle", "waiting_for_target_speaker")
             return
         sound = speaker_sound if speaker_sound is not None else self._fresh_sound()
@@ -389,7 +391,6 @@ class SoundGazeController:
                     "yielded": self._yielded(),
                     "config": {"poll_interval_seconds": self.interval,
                                "max_observation_age_ms": self.max_age_ms,
-                               "target_speaker_min_score": self.target_speaker_min_score,
                                "confirm_tolerance_deg": self.confirm_tolerance_deg,
                                "deadband_deg": self.deadband_deg,
                                "max_step_deg": self.max_step_deg,

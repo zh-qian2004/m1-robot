@@ -291,11 +291,29 @@ async def _sound_gaze_speaker_events():
             async with connect("ws://127.0.0.1:8093/ws/speakers/events", open_timeout=3, proxy=None) as stream:
                 async for raw in stream:
                     event = json.loads(raw)
-                    if isinstance(event, dict) and event.get("type") == "speaker.identity.localized_candidate":
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "speaker.identity.localized_candidate":
                         try:
                             await asyncio.to_thread(SOUND_GAZE.observe_speaker, event)
                         except Exception:
                             LOG.exception("target speaker gaze failed")
+                    elif event.get("type") == "speaker.listening_target":
+                        try:
+                            await asyncio.to_thread(
+                                SOUND_GAZE.set_target_speaker, event.get("speaker_id")
+                            )
+                        except Exception:
+                            LOG.exception("could not synchronize listening target")
+                    elif event.get("type") == "speaker.status":
+                        target = event.get("listening_target")
+                        if isinstance(target, dict):
+                            try:
+                                await asyncio.to_thread(
+                                    SOUND_GAZE.set_target_speaker, target.get("speaker_id")
+                                )
+                            except Exception:
+                                LOG.exception("could not restore listening target")
         except (OSError, asyncio.TimeoutError, ValueError, WebSocketException):
             pass
         await asyncio.sleep(1)
@@ -1010,21 +1028,54 @@ async def sound_gaze_status():
     return SOUND_GAZE.snapshot()
 
 
-def _sound_gaze_speaker_profiles():
+def _speaker_service_request(path, *, method="GET", payload=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open("http://127.0.0.1:8093/api/speakers", timeout=.7) as response:
-        payload = json.load(response)
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:8093{path}",
+        data=body,
+        method=method,
+        headers={} if body is None else {"Content-Type": "application/json"},
+    )
+    with opener.open(request, timeout=.7) as response:
+        return json.load(response)
+
+
+def _sound_gaze_speaker_profiles():
+    payload = _speaker_service_request("/api/speakers")
     return [{"speaker_id": item["speaker_id"], "display_name": item["display_name"]}
             for item in payload["items"]]
+
+
+def _sound_gaze_listening_target():
+    return _speaker_service_request("/api/speakers/listening-target")
+
+
+def _set_sound_gaze_listening_target(speaker_id):
+    return _speaker_service_request(
+        "/api/speakers/listening-target",
+        method="PUT",
+        payload={"speaker_id": speaker_id},
+    )
 
 
 @app.get("/api/audio/sound-gaze/target")
 async def sound_gaze_target():
     try:
         profiles = await asyncio.to_thread(_sound_gaze_speaker_profiles)
+        listening = await asyncio.to_thread(_sound_gaze_listening_target)
     except (OSError, ValueError, KeyError, TypeError):
         profiles = None
-    return {"speaker_id": SOUND_GAZE.snapshot()["target_speaker_id"],
+        listening = None
+    speaker_id = (listening or {}).get("speaker_id")
+    if listening is not None and speaker_id != SOUND_GAZE.snapshot()["target_speaker_id"]:
+        try:
+            await asyncio.to_thread(SOUND_GAZE.set_target_speaker, speaker_id)
+        except OSError:
+            LOG.exception("could not restore sound gaze target")
+    return {"speaker_id": speaker_id if listening is not None
+            else SOUND_GAZE.snapshot()["target_speaker_id"],
+            "conversation_filter_enabled": bool((listening or {}).get("enabled")),
             "profiles": profiles or [], "profiles_available": profiles is not None}
 
 
@@ -1042,14 +1093,28 @@ async def set_sound_gaze_target(payload: SoundGazeTargetRequest):
             return JSONResponse(status_code=404, content={
                 "error": {"code": "speaker_not_found", "message": "这个声纹档案已不存在，请刷新列表。"},
             })
+    previous = SOUND_GAZE.snapshot()["target_speaker_id"]
+    try:
+        listening = await asyncio.to_thread(_set_sound_gaze_listening_target, speaker_id)
+    except (OSError, ValueError, KeyError, TypeError):
+        LOG.exception("could not save dialogue listening target")
+        return JSONResponse(status_code=503, content={
+            "error": {"code": "listening_target_save_failed",
+                      "message": "保存对话说话人目标失败。"},
+        })
     try:
         status = await asyncio.to_thread(SOUND_GAZE.set_target_speaker, speaker_id)
     except OSError:
         LOG.exception("could not save sound gaze speaker target")
+        try:
+            await asyncio.to_thread(_set_sound_gaze_listening_target, previous)
+        except Exception:
+            LOG.exception("could not roll back dialogue listening target")
         return JSONResponse(status_code=503, content={
             "error": {"code": "target_save_failed", "message": "保存转头目标失败。"},
         })
-    return {"speaker_id": status["target_speaker_id"]}
+    return {"speaker_id": status["target_speaker_id"],
+            "conversation_filter_enabled": bool(listening.get("enabled"))}
 
 
 @app.post("/api/audio/head-tracking")

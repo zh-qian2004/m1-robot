@@ -842,15 +842,15 @@ async function updateSoundGazeTarget(save = false) {
     body: JSON.stringify({ speaker_id: speakerId }),
   } : { cache: "no-store" };
   select.disabled = refresh.disabled = true;
-  text("sound-gaze-speaker-status", save ? "正在保存目标" : "正在读取声纹档案");
+  text("sound-gaze-speaker-status", save ? "正在保存统一目标" : "正在读取声纹档案");
   try {
     const response = await fetch("/api/audio/sound-gaze/target", options);
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || "转头设置暂不可用");
+    if (!response.ok) throw new Error(data.error?.message || "说话人设置暂不可用");
     savedSoundGazeSpeaker = data.speaker_id;
     soundGazeTargetLoaded = true;
     if (!save) {
-      select.replaceChildren(new Option("任意有效声源", ""));
+      select.replaceChildren(new Option("任意说话人（不限制）", ""));
       for (const profile of data.profiles) {
         select.add(new Option(profile.display_name || profile.speaker_id, profile.speaker_id));
       }
@@ -861,7 +861,9 @@ async function updateSoundGazeTarget(save = false) {
     select.value = savedSoundGazeSpeaker || "";
     text("sound-gaze-speaker-status", data.profiles_available === false
       ? "声纹档案暂时离线"
-      : (savedSoundGazeSpeaker ? "只响应选中的说话人" : "按有效声源转头"));
+      : (savedSoundGazeSpeaker
+        ? "仅选中的说话人可驱动转头和对话"
+        : "未限制说话人，任意有效语音可进入对话"));
   } catch (error) {
     select.value = savedSoundGazeSpeaker || "";
     text("sound-gaze-speaker-status", error.message);

@@ -212,7 +212,6 @@
     "enabled": true,
     "poll_interval_seconds": 0.1,
     "max_observation_age_ms": 1500,
-    "target_speaker_min_score": 0.45,
     "confirm_tolerance_deg": 15,
     "deadband_deg": 4,
     "max_step_deg": 76,

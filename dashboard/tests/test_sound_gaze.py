@@ -94,13 +94,10 @@ class SoundGazeTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual([m["yaw"] for m in self.moves], [-12.])
 
-    def test_selected_voice_requires_point_45_and_uses_one_matching_window(self):
+    def test_selected_voice_trusts_the_centralized_candidate_once(self):
         self.controller.set_target_speaker("target")
-        self.assertEqual(self.controller.snapshot()["config"]["target_speaker_min_score"], .45)
-
-        for confidence in (.4145, .4499):
-            self.clock.value += .2
-            self.controller.observe_speaker({**self.speaker_event(), "confidence": confidence})
+        self.clock.value += .2
+        self.controller.observe_speaker({**self.speaker_event(), "status": "unknown"})
         self.assertEqual(self.moves, [])
 
         self.clock.value += .2
