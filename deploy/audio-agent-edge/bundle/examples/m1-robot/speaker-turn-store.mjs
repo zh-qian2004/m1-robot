@@ -66,21 +66,25 @@ export class SpeakerTurnStore {
   }
 
   speakerEvent(event) {
+    let changed = false
     if (event.type === 'speaker.status') {
       this.ready = event.ready === true
       if (Array.isArray(event.profiles)) {
         this.profileNames = Object.fromEntries(event.profiles.filter(p => p.speaker_id && p.display_name)
           .map(p => [String(p.speaker_id), String(p.display_name)]))
       }
+      changed = true
     }
     if (event.type === 'speaker.identity_bound' && event.speaker_id && event.display_name) {
       this.profileNames[String(event.speaker_id)] = String(event.display_name)
+      changed = true
     }
     if (event.type === 'speaker.auto_registered' && event.speaker_id) {
       const registration = { speaker_id: event.speaker_id, display_name: event.display_name || event.speaker_id,
         occurred_at: Number(event.occurred_at) * 1000 || this.now(),
         evidence: Array.isArray(event.evidence) ? event.evidence.map(String) : [] }
       this.registrations = [...this.registrations.filter(r => r.speaker_id !== registration.speaker_id), registration].slice(-100)
+      changed = true
     }
     const id = event.speaker_turn_id
     if (id && ['speaker.turn.started', 'speaker.turn.ended', 'speaker.identity'].includes(event.type)) {
@@ -106,8 +110,13 @@ export class SpeakerTurnStore {
         segment.endedReceivedAt ??= this.now()
       }
       this.segments = this.segments.slice(-400)
+      changed = true
     }
-    this.save()
+    // Directional 512 ms candidates and provisional identities are high-rate,
+    // ephemeral events. They do not mutate this projection, so synchronously
+    // rewriting the complete turn history for each one only blocks Agent I/O.
+    if (changed) this.save()
+    return changed
   }
 
   approachUtterance(turnId, { refresh = false } = {}) {

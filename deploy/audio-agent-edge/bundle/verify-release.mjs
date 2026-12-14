@@ -48,6 +48,12 @@ if (!audioBridge.includes("preconnect(reason = 'wake')")
   || !audioBridge.includes('onPcm = null')) {
   throw new Error('M1 output preconnect and KWS audio feed are not present in the release')
 }
+if (!m1Main.includes("wakeInputUrl.searchParams.set('speaker_filter', 'raw')")
+  || !m1Main.includes('new WakeDialogueInputSwitch({')
+  || !m1Main.includes('onPcm: pcm => wakeWord.accept(pcm, () => {})')
+  || !audioBridge.includes('export class WakeDialogueInputSwitch')) {
+  throw new Error('M1 wake detector must run outside the selected-speaker dialogue gate')
+}
 if (!approachIntent.includes('approachCallerForTurn')
   || !approachIntent.includes('isExplicitApproachIntent')) {
   throw new Error('Deterministic caller-approach intent fallback is not present in the release')

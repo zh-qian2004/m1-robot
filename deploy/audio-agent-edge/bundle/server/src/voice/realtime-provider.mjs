@@ -1159,7 +1159,7 @@ export class RealtimeFrontend {
     }
     const retry = Boolean(pending && !pending.settled && pending.responsePayload
       && (pending.busyRetries || 0) < 3
-      && (kind === 'response_slot_busy' ? this.capabilities.singleResponseSlot : pending.origin === 'model'))
+      && (kind !== 'response_slot_busy' || this.capabilities.singleResponseSlot))
     try {
       this.onDiagnostic?.({
         event: 'realtime.response_refused', provider: this.provider.key,

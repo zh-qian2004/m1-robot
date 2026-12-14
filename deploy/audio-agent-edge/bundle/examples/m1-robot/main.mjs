@@ -14,6 +14,7 @@ import { M1TextDisplay } from './text-display.mjs'
 import {
   AudioInputForwarder, AudioOutputBridge, M1AudioBridge, RemoteClockEstimator,
 } from './audio-service-bridge.mjs'
+import { WakeDialogueInputSwitch } from './audio-service-bridge.mjs'
 import { AgentStatusReporter } from './agent-status-reporter.mjs'
 import { SpeakerIdentityBridge } from './speaker-identity.mjs'
 import { VendorEventForwarder } from './vendor-event-bridge.mjs'
@@ -39,6 +40,7 @@ const dashboard = new DashboardClient({
   timeoutMs: config.dashboardTimeoutMs,
 })
 let gateway
+let inputSwitch
 const expressions = new ExpressionBridge({
   dashboard: { expression: payload => fetch(
     `${process.env.M1_EXPRESSION_ORIGIN || (config.deploymentMode === "edge" ? "http://127.0.0.1:8092" : config.dashboardUrl)}/api/expression`, {
@@ -111,18 +113,40 @@ const wakeWord = new M1WakeWord({
   onTelemetry: logTelemetry,
 })
 
-const input = new AudioInputForwarder({
+const dialogueInput = new AudioInputForwarder({
   url: config.audioInputUrl,
   WebSocketImpl: WebSocket,
   sendGateway: event => gateway?.send(event) === true,
   gatewayState: () => ({ ready: gateway?.ready === true, bufferedAmount: gateway?.bufferedAmount || 0 }),
   onStatus: logStatus,
   onTelemetry: logTelemetry,
-  onPcm: (pcm, forward) => wakeWord.accept(pcm, forward),
   clockEstimator: robotClock,
   reconnectMinMs: config.reconnectMinMs,
   reconnectMaxMs: config.reconnectMaxMs,
   maxGatewayBufferedBytes: config.maxGatewayBufferedBytes,
+})
+
+const wakeInputUrl = new URL(config.audioInputUrl)
+wakeInputUrl.searchParams.set('speaker_filter', 'raw')
+const wakeInput = new AudioInputForwarder({
+  url: wakeInputUrl.toString(),
+  WebSocketImpl: WebSocket,
+  sendGateway: event => gateway?.send(event) === true,
+  gatewayState: () => ({ ready: gateway?.ready === true, bufferedAmount: gateway?.bufferedAmount || 0 }),
+  onStatus: logStatus,
+  onTelemetry: logTelemetry,
+  // The raw stream is local KWS input only. Its forward callback is
+  // intentionally empty, so unverified audio can never reach the dialogue.
+  onPcm: pcm => wakeWord.accept(pcm, () => {}),
+  clockEstimator: robotClock,
+  reconnectMinMs: config.reconnectMinMs,
+  reconnectMaxMs: config.reconnectMaxMs,
+  maxGatewayBufferedBytes: config.maxGatewayBufferedBytes,
+})
+inputSwitch = new WakeDialogueInputSwitch({
+  wakeInput,
+  dialogueInput,
+  awake: !config.wakeWordEnabled,
 })
 
 let audioBridge
@@ -143,7 +167,7 @@ const output = new AudioOutputBridge({
   maxBufferedBytes: config.maxOutputBufferedBytes,
   cancelTimeoutMs: config.outputCancelTimeoutMs,
 })
-audioBridge = new M1AudioBridge({ input, output, halfDuplex: config.halfDuplex })
+audioBridge = new M1AudioBridge({ input: inputSwitch, output, halfDuplex: config.halfDuplex })
 
 gateway = new GatewayClient({
   url: config.gatewayUrl,

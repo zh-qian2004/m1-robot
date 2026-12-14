@@ -675,3 +675,51 @@ export class M1AudioBridge {
   }
   setPlaybackActive(active) { if (this.halfDuplex) this.input.setSuppressed(active) }
 }
+
+export class WakeDialogueInputSwitch {
+  constructor({ wakeInput, dialogueInput, awake = false } = {}) {
+    if (!wakeInput || !dialogueInput) throw new TypeError('WakeDialogueInputSwitch inputs are required')
+    this.wakeInput = wakeInput
+    this.dialogueInput = dialogueInput
+    this.awake = awake === true
+    this.running = false
+    this.suppressed = false
+  }
+
+  start() {
+    if (this.running) return
+    this.running = true
+    this.#apply()
+  }
+
+  stop() {
+    this.running = false
+    this.wakeInput.stop()
+    this.dialogueInput.stop()
+  }
+
+  setAwake(value) {
+    const awake = value === true
+    if (awake === this.awake) return
+    this.awake = awake
+    if (this.running) this.#apply()
+  }
+
+  setSuppressed(value) {
+    this.suppressed = value === true
+    this.#active().setSuppressed(this.suppressed)
+  }
+
+  #active() { return this.awake ? this.dialogueInput : this.wakeInput }
+
+  #apply() {
+    const active = this.#active()
+    const inactive = this.awake ? this.wakeInput : this.dialogueInput
+    // Close the old stream before opening the new one. The wake phrase's
+    // selected-speaker gate was created on the old connection, so the new
+    // dialogue connection cannot replay that already-running speech turn.
+    inactive.stop()
+    active.setSuppressed(this.suppressed)
+    active.start()
+  }
+}

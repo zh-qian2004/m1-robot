@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 
 import {
-  AudioInputForwarder, AudioOutputBridge, M1AudioBridge,
+  AudioInputForwarder, AudioOutputBridge, M1AudioBridge, WakeDialogueInputSwitch,
 } from '../bundle/examples/m1-robot/audio-service-bridge.mjs'
 
 class FakeSocket extends EventEmitter {
@@ -77,6 +77,31 @@ function makeOutput(statuses = []) {
     onStatus: status => statuses.push(status),
   })
 }
+
+test('wake detector and selected dialogue use mutually exclusive input streams', () => {
+  const calls = []
+  const fakeInput = name => ({
+    start: () => calls.push(`${name}:start`),
+    stop: () => calls.push(`${name}:stop`),
+    setSuppressed: value => calls.push(`${name}:suppressed:${value}`),
+  })
+  const input = new WakeDialogueInputSwitch({
+    wakeInput: fakeInput('wake-raw'),
+    dialogueInput: fakeInput('dialogue-selected'),
+  })
+
+  input.start()
+  input.setAwake(true)
+  input.setAwake(false)
+  input.stop()
+
+  assert.deepEqual(calls, [
+    'dialogue-selected:stop', 'wake-raw:suppressed:false', 'wake-raw:start',
+    'wake-raw:stop', 'dialogue-selected:suppressed:false', 'dialogue-selected:start',
+    'dialogue-selected:stop', 'wake-raw:suppressed:false', 'wake-raw:start',
+    'wake-raw:stop', 'dialogue-selected:stop',
+  ])
+})
 
 test('awake preconnects once and the first response reuses the prepared socket', async () => {
   const statuses = []
