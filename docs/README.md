@@ -10,6 +10,7 @@
 | 本地环境、代码边界与测试 | [开发与验证](development.md) |
 | 新增 Agent 工具或服务能力 | [扩展 M1 能力](guides/extend-m1.md) |
 | 首次安装、服务顺序、Agent 发布与状态检查 | [机器人部署](deployment/robot.md) |
+| USB ADB 认证、USB SSH、热点状态与安全切换 | [机器人 USB 接入](guides/robot-usb-adb-ssh-hotspot.md) |
 | 开源发布前待核事项 | [对外发布检查](open-source-release.md) |
 | 工程与现场任务 | [工程 TODO](../TODO.md)、[现场 TODO](../FIELD_TODO.md) |
 | 视频演示流程 | [演示交互剧本](guides/demo-interaction-script.md) |
@@ -19,6 +20,7 @@
 - [系统架构、代码边界与阅读导览](architecture/implementation-overview.md)：上游/自研/厂家代码边界、进程端口全景与端到端源码阅读路线。
 - 自研模块实现详解：[端侧语音 Agent 接入层](architecture/edge-agent-implementation.md)、[音频服务](architecture/audio-service-implementation.md)、[视觉服务](architecture/vision-service-implementation.md)、[Dashboard 与运动控制](architecture/dashboard-implementation.md)。
 - [Agent 交互与设计](architecture/agent-design.md)：tool calling 闭环、前后台分工、工具契约与执行反馈。
+- [说话人身份与听取目标](architecture/speaker-identity-and-listening.md)：实时声纹门控、话轮身份、自动注册、唤醒和声源转头的边界。
 - [前半球呼叫者靠近链路](architecture/caller-prelock-v2.md)：呼叫、搜索、厂家目标、FullPlan 和停止。
 - [几何路线只读审计](architecture/geometric-route-audit.md)：历史后备方案，不是当前运动主链路。
 - [控制接口清单](reference/control-interface-inventory.md)、[动作目录](reference/action-catalog.yaml)、[运动控制集成](reference/motion-control-integration.md)。

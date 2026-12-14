@@ -69,6 +69,13 @@ python3 -m venv --system-site-packages /userdata/developer/dashboard/.venv
 
 音频输入和 Agent 的原生唤醒共用音频虚拟环境。上面的导入检查应以退出码 0 结束。如果 `sherpa-onnx` 安装失败，先核对设备架构、Python ABI 和对应 wheel。
 
+仓库默认声纹配置使用 X5 BPU。部署前还需确认厂家环境可加载 `libdnn.so`，在音频虚拟环境安装提供 `kaldi_native_fbank` 导入名的 Fbank 包，并把转换后的 CAM++ 模型放到 `/userdata/audio_service/models/speaker/campplus-x5-bpu-200.bin`。模型二进制不进入 Git。完成后执行：
+
+```sh
+LD_LIBRARY_PATH=/middleware/pub/lib /userdata/audio_service/.venv/bin/python -c 'import ctypes, kaldi_native_fbank; ctypes.CDLL("libdnn.so")'
+test -f /userdata/audio_service/models/speaker/campplus-x5-bpu-200.bin
+```
+
 从 [Node.js 官方发行包](https://nodejs.org/en/download)取得与机器人架构兼容的 Node.js 22.22.2，核对官方校验值后放到 `/userdata/developer/audio-agent/runtime/node/`，并确认 `/userdata/developer/audio-agent/runtime/node/bin/node --version`。在该 Node 环境中安装本项目固定的 [Qwen Code](https://github.com/QwenLM/qwen-code/blob/main/docs/users/quickstart.md) 版本：
 
 ```sh
@@ -81,6 +88,12 @@ test -f "$base/runtime/qwen-code-0.27.2/node_modules/@qwen-code/qwen-code/cli-en
 
 ```sh
 chmod 600 /userdata/audio_service/config/runtime.env /userdata/developer/audio-agent/config/edge-credentials.env
+```
+
+如需让表情服务根据对话内容选择表情，将具备表情决策模型权限的 `DASHSCOPE_API_KEY` 写入设备的 `/userdata/vision_service/config/decision.env` 并设置权限 `600`。用已安装的 Node 准备表情服务的可信证书 bundle。聆听、思考和休眠等交互状态的表情切换可独立运行。
+
+```sh
+bash /userdata/vision_service/scripts/prepare_expression_ca.sh
 ```
 
 不得把凭据提交到仓库或粘贴到公开日志。首次安装 Node、Qwen Code 与系统开机守护的旧环境记录在[端侧历史笔记](../history/service-notes/audio-agent-edge-2026-12-06.md)；该记录是具体设备快照，需按目标设备核对。
@@ -104,10 +117,13 @@ chmod 600 /userdata/audio_service/config/runtime.env /userdata/developer/audio-a
 | --- | --- | --- |
 | 音频主服务 | `http://127.0.0.1:8091/api/health` | ROS、`media_audio_bridge`、`vendor_events` 和输出状态 |
 | 音频输入 | `http://127.0.0.1:8093/api/health` | `status: ok`、`input.online: true` |
+| 声纹身份 | `http://127.0.0.1:8093/api/speakers/status` | `ready: true`、`phase: ready`、BPU provider 与档案数量 |
+| 声源定位 | `http://127.0.0.1:8095/api/health` | 声源定位进程及采集状态 |
 | 视觉 | `http://127.0.0.1:8092/api/health` | ROS 和处理器状态 |
+| 屏幕表情 | `http://127.0.0.1:8092/api/expression` | `owner: vision_service`，以及发布、观测与厂家占用状态 |
 | Dashboard | `http://127.0.0.1:8080/api/health` | ROS 与控制状态 |
 
-需要排障时查看对应服务的 `logs/`，音频输入另有 `logs/input_console.log`。按仓库默认声纹配置启动后，输入进程以 `timing_only` 提供讲话事件。启用身份识别与自动注册需要配置相应 provider、模型和运行模式，见[音频服务说明](../../audio_service/README.md)。
+需要排障时查看对应服务的 `logs/`，音频输入另有 `logs/input_console.log`。按仓库当前默认配置，`auto` 会选择 X5 BPU 身份模式；模型或运行库缺失时身份服务不会就绪。声纹模型、持续听取目标与实时门控的关系见[说话人身份与听取目标](../architecture/speaker-identity-and-listening.md)。
 
 ## 4. 发布 Agent
 
@@ -135,7 +151,7 @@ bash /userdata/developer/audio-agent/scripts/edge-service.sh start
 
 首次启动时，原生唤醒会下载并校验 [KWS 模型](../../deploy/audio-agent-edge/bundle/shared/wake-word/model-manager.mjs)，默认缓存于 `/userdata/developer/audio-agent/data/cache/models/wake-word/`。缓存为空时设备需能访问模型下载源。启动后查看 Dashboard 的 `GET /api/audio/agent/status`，确认 Agent 在线，待机时 `connector.wake_word.state` 为 `waiting`。若持续为 `loading` 或报告 `error`，核对模型下载和上述 Python 导入检查。
 
-文字、图片上屏和自动表情还依赖 `8092/api/expression`，当前仓库视觉服务缺少该路由，文字工具的默认字体资产也尚未提供。部署这些能力前需补齐服务与字体，具体接入范围见[屏幕与绘图](../reference/agent-capabilities.md#屏幕与绘图)。单独生成并保存图片可以通过后台 `m1_draw_image` 的 `display=false` 路径执行，需相应模型凭据。
+Agent 启动后可通过 `GET http://127.0.0.1:8092/api/expression` 核对表情状态。文字和图片上屏也用此接口检查屏幕占用。发布包自带中文字体，`M1_DISPLAY_FONT` 可用于覆盖默认路径。单独生成并保存图片可使用后台 `m1_draw_image` 的 `display=false`，需相应模型凭据。[屏幕与绘图](../reference/agent-capabilities.md#屏幕与绘图)
 
 电脑远程查看 Dashboard：`ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 root@ROBOT_IP`，然后打开 `http://127.0.0.1:8080`。端口转发只影响查看，不替代服务状态检查。
 

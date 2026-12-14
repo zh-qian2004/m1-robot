@@ -63,7 +63,7 @@ stateDiagram-v2
 
 - **[`ResultBus`](../../vision_service/src/result_bus.py)**：基于单一 `threading.Condition` 与容量 100 的环形历史队列实现“最新状态优先”总线。每次 `publish()` 递增 `bus_sequence`、深拷贝存储并唤醒所有等待者；`WS /ws/vision/events` 每次醒来只取最新帧（慢客户端自动跳过中间帧，不积压内存），空闲 5 秒发送 `vision_heartbeat`。注意 `GET /api/vision/detections/latest` 与 `GET /api/vision/tracks/latest` 均读取跟踪后的 `SERVICE.bus`（超过 1.5 s 标记 `stale=true`）。
 - **资源监控（[`metrics.py`](../../vision_service/src/metrics.py)）**：`ResourceMonitor` 读取 `/proc/self/{stat,status}` 与地瓜 X5 BPU sysfs（`/sys/devices/system/bpu/`），汇总进 `/api/health`。
-- **`/api/expression` 缺口说明**：[`config/service.json`](../../vision_service/config/service.json) 保留了 `expression` 配置段，[`ros_runtime.py`](../../vision_service/src/ros_runtime.py) 也已创建 `/emoji/index` 的 ROS 发布与订阅通道（`publish_expression()`），但 [`main.py`](../../vision_service/src/main.py) 尚未注册 HTTP `/api/expression` 路由，也没有模块调用 `publish_expression()`。因此端侧 `ExpressionBridge` 与 LCD 显示脚本目前对该路由会收到 404。
+- **表情链路**由视觉服务的 `ExpressionService` 接收 `POST /api/expression`，交给表情控制器选择索引，再通过 `publish_expression()` 发布到 `/emoji/index`。`GET /api/expression` 返回表情状态和厂家屏幕占用。服务启动时绑定 ROS 回执，关闭时先停止表情工作线程，再关闭 ROS。[服务入口](../../vision_service/src/main.py) · [表情服务](../../vision_service/src/expression_service.py)
 
 ## 6. 核心文件速查
 

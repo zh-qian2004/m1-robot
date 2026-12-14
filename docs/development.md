@@ -26,13 +26,16 @@ python -m venv .test-venv
 .\.test-venv\Scripts\python.exe -m pip install -r dashboard/config/requirements.txt -r audio_service/config/requirements.txt -r vision_service/config/requirements.txt numpy
 ```
 
-运行与改动对应的测试，或运行 `python scripts/run-offline-regression.py` 执行三个 Python 服务和 Dashboard UI 的离线回归，报告保存在 `artifacts/offline-regression-*/`：
+日常修改优先运行受影响的测试文件。例如，改动说话人门控时运行 `.\.test-venv\Scripts\python.exe -m pytest audio_service/tests/test_speaker_gate.py`。仅修改文档链接时运行 `python scripts/check_docs_links.py`。
+
+需要跨服务回归时，`python scripts/run-offline-regression.py` 会运行三个 Python 服务和 Dashboard UI 的离线测试，在 Linux 上还会运行端侧守护进程测试。报告保存在 `artifacts/offline-regression-*/`。汇总中的 `tests` 取自 JUnit，可能包含子用例和跳过项。各服务的通过、失败和跳过数量见对应的日志。也可以按目录单独运行以下命令。
 
 ```powershell
 .\.test-venv\Scripts\python.exe -m pytest dashboard/tests
 .\.test-venv\Scripts\python.exe -m pytest audio_service/tests
 .\.test-venv\Scripts\python.exe -m pytest vision_service/tests
-node --test deploy/audio-agent-edge/test/approach-context.test.mjs deploy/audio-agent-edge/test/approach-intent.test.mjs deploy/audio-agent-edge/test/approach-lifecycle.test.mjs deploy/audio-agent-edge/test/audio-output-preconnect.test.mjs deploy/audio-agent-edge/test/expression-audio-preparing.test.mjs
+$agentTests = (Get-ChildItem deploy/audio-agent-edge/test -Filter '*.test.mjs' | Sort-Object Name).FullName
+node --test $agentTests
 ```
 
 完整 Agent 发布包与靠近链软件回放：
@@ -43,7 +46,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 
 该命令组装 `bundle/`、应用补丁、核对清单并运行模拟硬件的回放；产物在 `deploy/audio-agent-edge/.sync-work/`。回放可以发现软件接线和停止条件问题，但不证明物理靠近或停止距离。
 
-[当前 GitHub Actions](../.github/workflows/ci.yml)执行文档链接、列出的 Agent 测试、首次激活与回退测试，以及离线构建回放。服务测试和新增工具测试按改动显式运行，PR 中写明命令和结果。
+[当前 GitHub Actions](../.github/workflows/ci.yml)执行文档链接、列出的 Agent 测试、首次激活与回退测试，以及离线构建回放。上面的本地命令会运行目录内全部端侧 Node 测试；服务测试和新增工具测试按改动显式运行，PR 中写明命令和结果。
 
 ## 新增能力
 

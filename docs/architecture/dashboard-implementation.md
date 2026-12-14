@@ -7,7 +7,7 @@
 [`main.py`](../../dashboard/src/main.py) 在启动时装配 `ROSCollector`、`StateStore`、`SystemMonitor`、`MotionController`、`MotionSequenceController`、`ApproachController`、`SoundGazeController`、`HeadTrackingController` 以及各下游 HTTP/WS 代理（`:12321`、`:8091`、`:8092`、`:8093`、`:8095`）：
 
 - **[`ROSCollector`](../../dashboard/src/ros_collector.py)** 在独立线程 `ros2-readonly` 中运行 `zeroth_dashboard` 节点，订阅运动学、IMU、电量、头姿、底座反馈、故障、LiDAR、相机与厂家业务状态，并向厂家业务、表情和头部控制话题发布命令。
-  - `ROSCollector` 常驻订阅 `/camera/image_jpeg` 并保留最新一帧。浏览器轮询 `GET /api/camera/frame` 读取画面。麦克风 PCM 由 `audio_service` 接入，Dashboard 通过音频服务提供浏览器监听。
+  - `ROSCollector` 在首个浏览器观看者进入时按需订阅 `/camera/image_jpeg`，最后一个观看者离开后释放订阅。浏览器通过 `GET /api/camera/stream` 接收有界发送的 MJPEG 流；`GET /api/camera/frame` 保留给一次性客户端，并在需要时短暂启用订阅。麦克风 PCM 由 `audio_service` 接入，Dashboard 通过音频服务提供浏览器监听。
 - **[`StateStore`](../../dashboard/src/state.py)**：线程安全遥测中心。保存 60 秒关节/IMU 环形历史与 6 小时电量记录（启动时从厂家 `/userdata/log/business/business_task_plugin.log` 预热历史曲线并估算充电速率/剩余时间），严格区分小车通信连通与 `/BusinessAppRpt_topic` 上报的 `is_on_car` 装车态，并分离声学 DOA（`audio_source_localization`）与厂家视听极坐标目标（`audio_visual_target`，1.5 s TTL）。
 - **单次序列化按需广播**：`_state_broadcast_loop()` 仅在 `/ws/state` 客户端数 `> 0` 时以 10 Hz 在工作线程序列化一份共享 JSON，再通过条件变量广播给全部网页客户端，无客户端时零开销。
 - **审计与宿主监控**：[`ControlAudit`](../../dashboard/src/control_audit.py) 将所有动作与头部指令追加写入轮转 JSONL（`logs/motion_control.jsonl`）；[`SystemMonitor`](../../dashboard/src/system_monitor.py) 以 1 Hz 采集 CPU/内存/磁盘/温度/网卡与 X5 BPU 指标；[`AudioAgentStatus`](../../dashboard/src/audio_agent_status.py) 接收端侧 Agent 每 2 秒的心跳（6 秒判陈旧）。
@@ -39,7 +39,7 @@
 
 ### 厂家会话传输与靠近状态机（[`interaction_ros.py`](../../dashboard/src/interaction_ros.py)、[`approach_person.py`](../../dashboard/src/approach_person.py)）
 
-- **[`VendorInteractionSessionTransport`](../../dashboard/src/interaction_ros.py)**：管理厂家 FullPlan Action `/start_to_audio_track`（`task=1`）与感知准备服务 `/audio_track/follow_polar_control`（复用现成生产者时记录借用令牌，释放时不误关），订阅 `/audio_track/polar_target`、`/vision/follow_detect_result` 及动作状态（识别外部占用）。
+- **[`VendorInteractionSessionTransport`](../../dashboard/src/interaction_ros.py)**：管理厂家 FullPlan Action `/start_to_audio_track`（`task=1`），并行请求 `/audio_track/follow_polar_control` 与 `/inform_perception` 激活目标和规划感知。传输层订阅 `/tof_selected`，只把本轮请求后到达的新点云视为规划感知已就绪；清理时将自己启动的规划感知恢复为 `STANDBY`。同时订阅 `/audio_track/polar_target`、`/vision/follow_detect_result` 及动作状态，并识别外部占用。
 - **[`ApproachController`](../../dashboard/src/approach_person.py) 状态机**：
 
 ```mermaid
@@ -73,7 +73,7 @@ stateDiagram-v2
 
 - **音量保护（[`speaker_volume.py`](../../dashboard/src/speaker_volume.py)）**：封装 ALSA `duplexaudio` 的 `DAC` 感知音量控制，硬限制最大 60%（`-5.0 dB`）以防自激回声，超限返回 409 `echo_risk_volume_limit`。
 - **TTS 与音频代理（[`tts_player.py`](../../dashboard/src/tts_player.py)、[`audio_monitor.py`](../../dashboard/src/audio_monitor.py)）**：纯代理 `:8091`，Dashboard 不再直接打开 ALSA 或调用 `espeak`；`AudioMonitor` 仅在浏览器有 PCM 查看者时才按需连 `:8091/ws/audio/input` 并只缓存最新 20 ms 帧。
-- **未接线的表情控制器提示**：[`expression_control.py`](../../dashboard/src/expression_control.py) 完整实现了租约式 LCD 表情仲裁（含厂家高优表情 2 秒让权），但当前 `main.py` **未实例化该类**，而是把 `GET/POST /api/expression` 直接代理给 `vision_service`（`:8092`）。后续补齐表情链路时可直接参考或接线此文件。
+- **表情代理**将 `GET/POST /api/expression` 转给机器人运行的视觉服务，由该服务负责表情仲裁并向 `/emoji/index` 发布索引。Dashboard 保留了租约式控制器实现，当前 HTTP 路由走视觉服务代理。[代理路由](../../dashboard/src/main.py) · [控制器](../../dashboard/src/expression_control.py)
 
 ## 6. 核心文件速查
 

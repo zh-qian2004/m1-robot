@@ -30,7 +30,9 @@ flowchart LR
 
 ### 音频输入输出桥接（[`audio-service-bridge.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/audio-service-bridge.mjs)）
 
-- **上行输入（`AudioInputForwarder`）**：连接 `ws://127.0.0.1:8093/ws/audio/input?delivery=continuous&pre_roll_ms=0`（断线指数退避 0.5s–5s）。收到 `audio_start`（`pcm_16000_16_1`）后进入就绪态，将 20 ms 二进制 PCM 先交给 `wakeWord.accept(pcm, forward)`；当唤醒器放行且 Gateway 缓冲不超过 256 KiB 时，以 `input_audio_buffer.append`（base64）发往 Gateway。同时用 `RemoteClockEstimator` 和事件循环延迟监测上报输入延迟与积压遥测。
+- **上行输入**由 `WakeDialogueInputSwitch` 切换。发布包通过 [唤醒补丁](../../deploy/audio-agent-edge/overlays/local-wake-output-preconnect.patch) 连接休眠和唤醒回调。休眠时 `speaker_filter=raw` 的 20 ms PCM 只送本地唤醒词检测器。唤醒后先关闭原始流，再打开 `speaker_filter=selected` 送入 Gateway。重新休眠时反向切换。两条连接均采用 0.5–5 秒断线退避，并上报输入延迟和积压。
+- **选定说话人后**，音频服务用 512 ms 窗口和单一的 `0.50` 阈值判断是否放行。正常聆听时窗口带有声源方位，播报期间的近端插话窗口只用于对话。目标未通过时仍发送等长静音，命中后从该窗口起点补送语音。句末身份不参与放行。详见[说话人身份与听取目标](speaker-identity-and-listening.md)。
+- **云端话轮**在[端侧配置](../../deploy/audio-agent-edge/bundle/examples/m1-robot/m1-robot.config.edge.json)中使用 `server_vad`。如果云端以 `input_busy` 拒绝启动回复，[实时前台](../../deploy/audio-agent-edge/bundle/server/src/voice/realtime-provider.mjs)对仍在等待并保有请求内容的回复最多重试 3 次。
 - **下行输出（`AudioOutputBridge`）**：消费 Gateway 的 `audio.delta`（24 kHz 单声道 PCM16，活动缓冲上限 4.8 MB，最多排队 4 个待播响应）、`audio.done`、`playback.clear` 与 `response.interrupted`。采用**单连接单流**模式连接 `ws://127.0.0.1:8091/ws/audio/output`，把音频服务的 `playback_started / playback_ended / playback_cancelled` 实时回执转发回 Gateway。
   - **预连接（Preconnect）**：唤醒或上一条播报结束仍处于清醒态时，主动打开输出 WS 并发送 `output_prepare`，收到 `output_prepared` 后待命，减少首包出声延迟；进入休眠时主动释放空连接。
   - **双路取消**：收到打断或清空指令时，同时发 WS `audio_cancel` 和带外 HTTP `POST :8091/api/audio/output/cancel`（2s 超时），避免取消指令被缓冲 PCM 阻塞。
@@ -53,16 +55,17 @@ flowchart LR
 - **端侧硬性安全互锁**：`m1_move` 执行前查询 `/api/state/current`，采用 fail-closed 策略——装车状态未知或在车时拒绝原地旋转（`unsupported_in_wheeled_mode`），电量/充电状态未知或在充电时拒绝所有底盘移动（`robot_charging`）；`m1_set_volume` 硬上限 60%（`echo_risk_volume_limit`）。
 - **HTTP 客户端防护**：`DashboardClient` 统一处理 `AbortController` 超时、响应字节上限（普通接口 24 KiB，状态与靠近接口放宽至 128–256 KiB）和结构化 `DashboardError` 错误码；视觉查询把 HTTP 503 且 `available === false` 识别为有效观测状态而非崩溃。
 - **前台 vs 后台（[`backend-mcp.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/backend-mcp.mjs)）差异**：
-  - **前台**：注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`（以及受开关控制的 `m1_approach_person`）；物理动作工具默认标注 `response_on_success: 'if_silent'` 减少啰嗦播报。
-  - **后台 MCP（`m1-robot`）**：通过 `definitions({ includeBackgroundTools: true })` 暴露，去掉前台专属的提示前缀、`m1_show_text` 与 `m1_approach_person`，并**新增 `m1_wait_for_motion`** 轮询等待物理动作进入终态；其 `SpeakerIdentityBridge` 以 **`readOnlyTurnStore: true`** 打开，只读前台写入的轮次存储文件，避免多进程写冲突。
+  - **前台**：注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`，以及查询和设置听取目标的专用工具；历史 `m1_approach_person` 处理器保留兼容，但不再出现在工具目录。物理动作工具默认标注 `response_on_success: 'if_silent'` 减少重复播报。
+  - **后台 MCP（`m1-robot`）**：通过 `definitions({ includeBackgroundTools: true })` 暴露，去掉前台专属的提示前缀和 `m1_show_text`，并新增 `m1_wait_for_motion` 轮询等待物理动作进入终态；其 `SpeakerIdentityBridge` 以 `readOnlyTurnStore: true` 打开，只读前台写入的轮次存储文件，避免多进程写冲突。
 
 ## 4. 讲话轮次与声纹身份绑定
 
 [`SpeakerTurnStore`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-turn-store.mjs) 与 [`SpeakerIdentityBridge`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/speaker-identity.mjs) 负责把“Gateway 看到的对话轮次”和“`:8093` 声纹服务识别出的说话人片段”精确对齐：
 
-- **双源汇聚与单写持久化**：前台 `main.mjs` 一面监听 Gateway 的 `turn.started` / `transcript.final` / `transcript.discard`（最多保留 200 轮），一面通过 `ws://127.0.0.1:8093/ws/speakers/events` 接收声纹片段与注册事件（最多 400 段），原子持久化到 `<stateDir>/m1-speaker-turns.json`（权限 `0600`）。后台 MCP 按需只读加载。
+- **双源汇聚与单写持久化**：前台 `main.mjs` 一面监听 Gateway 的 `turn.started` / `transcript.final` / `transcript.discard`（最多保留 200 轮），一面通过 `ws://127.0.0.1:8093/ws/speakers/events` 接收完整话轮身份、档案和注册事件（最多 400 段），原子持久化到 `<stateDir>/m1-speaker-turns.json`（权限 `0600`）。高频 `localized_candidate` 和 provisional 事件不改变该投影，也不会触发整份文件重写。后台 MCP 按需只读加载。
 - **按采集时间区间对齐**：匹配时使用语音采集帧号换算的真实区间 `[start, start + (end_seq - start_seq) * 20ms]`（而非模型推理完成时间），在 `[turn.start - 3000ms, turn.end + 250ms]` 窗口内选最近轮次。若当前轮次仍在结算中，`querySpeakerWhenReady()` 锁定提问轮次 ID 并轮询等待最多 2 秒。
 - **严格自报姓名绑定**：`m1_bind_speaker_identity` 调用 `isExplicitSpeakerName()` 过滤引述、转述、假设句与问句，只接受第一人称明确自报姓名（如“我叫小明”）；`bindingEvidence()` 要求该轮次音频与声纹片段严格重叠、不与其他轮次交叉、零播报帧且无多说话人冲突，随后用 `sha256([sessionId, sourceId, name])` 生成确定性 `claim_id` 提交 `POST :8093/api/speakers/identity/bind`。
+- **听取目标与话轮身份分离**：`m1_get_listening_target` / `m1_set_listening_target` 读写持续生效的“只听并面向”目标；`m1_get_speaker` 只查询一个具体语音轮次。音频门控、转头和档案管理的完整数据流见[说话人身份与听取目标](speaker-identity-and-listening.md)。
 
 ## 5. 主动靠近的三入口收敛与终态回注
 
@@ -80,9 +83,9 @@ flowchart LR
 - **自动表情状态机（[`ExpressionBridge`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/expression-bridge.mjs)）**：异步投影当前交互状态并每 2 秒续租（`lease_ms: 6000`），不阻塞音频或工具。状态优先级为：`sleeping > speaking（以物理播放回执为准）> thinking（音频准备中）> listening > thinking（唤醒预连接保持/执行前台工具）> offline > idle`，并截取助手首句完整回复供视觉侧分析表情。
 - **文字排版与渲染（[`text-renderer.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/text-renderer.mjs)）**：按 296×240 像素与宽窄字符宽度自动换行，必要时将字号从设定值（16–40）下调至 16 并截断补 `…`，调用 `ffmpeg drawtext` 生成 PNG。
 - **ROS LCD 接管与恢复（[`display-text-worker.py`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/display-text-worker.py)、[`display-generated-image.py`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/display-generated-image.py)）**：通过 `ffmpeg` 旋转并缩放为 240×296 原始 NV12；先检测 `/lcd/video/nv12` 订阅者与竞争发布者、监听厂家高优先级 `/emoji/index` 集合 `{53,54,56,57,60,61,63,64}`，调用 `/lcd_disable` 后每 0.5 秒发布一帧持续 5–120 秒，结束时在 `finally` 中调用 `/lcd_enable` 并恢复先前表情。前台 [`M1TextDisplay`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/text-display.mjs) 复用常驻 `display-text-worker.py`；后台 [`image-mcp.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/image-mcp.mjs)（`m1-image`）通过 [`ImageGenerator`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/image-generation.mjs) 调用 DashScope 生图并按次拉起 `display-generated-image.py`。
-- **已知实现缺口**：
-  1. `ExpressionBridge` 与两个 Python 显示脚本都请求 `http://127.0.0.1:8092/api/expression`，但仓库内的 `vision_service` 当前未实现此路由。
-  2. `text-renderer.mjs` 默认读取 `examples/m1-robot/assets/NotoSansCJKsc-Regular.otf`，但仓库未随附该字体文件且 `sync-edge.ps1` 未复制 `assets/`，需通过 `M1_DISPLAY_FONT` 提供字体。
+- **部署与并发**
+  1. 视觉服务通过 `GET/POST /api/expression` 读取和更新表情，由 `ExpressionService` 通过 `/emoji/index` 驱动厂家 LCD。`ExpressionBridge` 在端侧默认直连 `127.0.0.1:8092`，也可用 `M1_EXPRESSION_ORIGIN` 指定地址。两个 Python 显示脚本查询本机 8092 上的表情状态以检查屏幕占用。[部署检查](../deployment/robot.md#4-发布-agent)
+  2. `text-renderer.mjs` 默认读取 `examples/m1-robot/assets/NotoSansCJKsc-Regular.otf`，打包时随字体附带 OFL 许可。`M1_DISPLAY_FONT` 可覆盖字体路径。
   3. 前台 `M1TextDisplay` 与后台 `image-mcp.mjs` 各自持有进程内忙锁，跨进程并发上屏目前依赖 Python 侧对 `/lcd/video/nv12` 的冲突检测。
 
 ## 7. 构建时 `overlays/` 补丁说明

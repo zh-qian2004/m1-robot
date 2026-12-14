@@ -1,43 +1,226 @@
 # M1 Robot
 
-M1 Robot 是运行在 M1 机器人上的端侧 Agent，提供语音对话、运动与动作控制、人员定位、声源与声纹交互、绘图和日常助理工具。本仓库包含 Agent 运行时、音频服务、视觉服务、Dashboard，以及开发和部署工具。
-
-唤醒检测和设备接入在机器人上运行，实时对话与后台任务由当前部署配置连接的模型服务处理。
+M1 Robot 基于 Qwen Audio Agent，将语音对话接入机器人的感知、运动和头部屏幕。用户可以用“你好小麦”唤醒机器人，再说“过来”发起靠近任务。唤醒和设备控制在机器人上运行，实时对话、后台任务和生图使用配置的模型服务。
 
 ## 功能
 
-### 语音
+<table rules="groups">
+  <thead>
+    <tr>
+      <th scope="col">大类</th>
+      <th scope="col">功能</th>
+      <th scope="col">具体描述</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="13" valign="middle" style="vertical-align: middle !important;">语音</th>
+      <td>本地唤醒</td>
+      <td>说“你好小麦”，在机器人本地检测唤醒词。</td>
+    </tr>
+    <tr>
+      <td>实时对话</td>
+      <td>唤醒后可连续交谈。</td>
+    </tr>
+    <tr>
+      <td>播报打断</td>
+      <td>在机器人说话时插话，打断当前播报。</td>
+    </tr>
+    <tr>
+      <td>语音休眠</td>
+      <td>说“进入休眠”暂停语音交互。空闲时也会自动待机。</td>
+    </tr>
+    <tr>
+      <td>音量调节</td>
+      <td>按指令调整扬声器音量，范围为 0–60%。</td>
+    </tr>
+    <tr>
+      <td>原话查询</td>
+      <td>查询最近或指定轮次的讲话内容，需要该轮有有效转写。</td>
+    </tr>
+    <tr>
+      <td>声源方位查询</td>
+      <td>查询最近可靠声源相对机器人正前方的方向。</td>
+    </tr>
+    <tr>
+      <td>自动朝声源转头</td>
+      <td>机器人根据可用的声源方向转头。</td>
+    </tr>
+    <tr>
+      <td>只听并面向指定说话人</td>
+      <td>可按已登记姓名设置统一目标，例如“只听小张说话”。目标本人的语音可进入对话并驱动声源转头，也可查询或清空当前目标。</td>
+    </tr>
+    <tr>
+      <td>说话人身份查询</td>
+      <td>查询当前或指定轮次的发言者，根据已核验的声纹结果确认姓名。</td>
+    </tr>
+    <tr>
+      <td>姓名绑定</td>
+      <td>可将本人自报的姓名与对应轮次的声纹关联。需要启用身份识别。</td>
+    </tr>
+    <tr>
+      <td>声纹档案管理</td>
+      <td>启用身份识别并部署模型后，可登记、取消登记、列出或删除声纹档案。</td>
+    </tr>
+    <tr>
+      <td>文字播报（Dashboard）</td>
+      <td>在 Dashboard 网页输入文字，由机器人扬声器播报。</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="4" valign="middle" style="vertical-align: middle !important; border-top: 2px solid currentColor !important;">视频</th>
+      <td style="border-top: 2px solid currentColor !important;">人员检测</td>
+      <td style="border-top: 2px solid currentColor !important;">查询摄像头视野内是否有人，以及人员在画面中的二维位置。</td>
+    </tr>
+    <tr>
+      <td>人员跟踪</td>
+      <td>查询短时轨迹编号、跟踪状态和移动方向。</td>
+    </tr>
+    <tr>
+      <td>视觉状态查询</td>
+      <td>查询视觉服务、检测模型和结果流的状态。</td>
+    </tr>
+    <tr>
+      <td>相机画面（Dashboard）</td>
+      <td>在 Dashboard 网页查看机器人相机画面。</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="14" valign="middle" style="vertical-align: middle !important; border-top: 2px solid currentColor !important;">运动</th>
+      <td style="border-top: 2px solid currentColor !important;">语音召唤</td>
+      <td style="border-top: 2px solid currentColor !important;">唤醒后说“过来”或“靠近我”，发起靠近呼叫者的任务。</td>
+    </tr>
+    <tr>
+      <td>召唤结果反馈</td>
+      <td>任务结束后反馈到达或中断结果。到达与停稳分别依据执行状态确认。</td>
+    </tr>
+    <tr>
+      <td>方向移动</td>
+      <td>按指令前进、后退、左右平移或转向。可用方向取决于机器人当前状态。</td>
+    </tr>
+    <tr>
+      <td>按距离移动</td>
+      <td>可以说“前进半米”或指定后退距离。按轮里程增量停止，实际距离仍待实车标定。</td>
+    </tr>
+    <tr>
+      <td>身体动作</td>
+      <td>执行挥手、弯腰、直腰、抬头和头部或手臂复位等预编排动作。</td>
+    </tr>
+    <tr>
+      <td>动作序列</td>
+      <td>支持“先挥手，再把手臂复位”等组合指令。确认前一步完成后再执行下一步。</td>
+    </tr>
+    <tr>
+      <td>可用动作查询</td>
+      <td>问“你现在能做哪些动作”查看当前动作目录。具体执行需满足设备状态与动作准入条件。</td>
+    </tr>
+    <tr>
+      <td>上下轮式底座</td>
+      <td>用“上车”或“下车”指令控制机器人上下轮式底座。</td>
+    </tr>
+    <tr>
+      <td>返回充电桩</td>
+      <td>在轮式底座上发起厂家回充流程。</td>
+    </tr>
+    <tr>
+      <td>离开充电桩</td>
+      <td>按指令驱动轮式底座离桩。</td>
+    </tr>
+    <tr>
+      <td>运动状态查询</td>
+      <td>查询移动、动作序列和召唤任务的进度与执行结果。</td>
+    </tr>
+    <tr>
+      <td>停止运动</td>
+      <td>说“停下”或“别动”，请求停止当前运动。</td>
+    </tr>
+    <tr>
+      <td>紧急停止</td>
+      <td>说“紧急停止”，触发机器人的急停入口。</td>
+    </tr>
+    <tr>
+      <td>厂家头部追踪（Dashboard）</td>
+      <td>在 Dashboard 网页开启、关闭或暂停厂家头部目标追踪。</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="17" valign="middle" style="vertical-align: middle !important; border-top: 2px solid currentColor !important;">其他交互</th>
+      <td style="border-top: 2px solid currentColor !important;">状态表情</td>
+      <td style="border-top: 2px solid currentColor !important;">头部屏幕随聆听、思考、说话和休眠状态自动切换。</td>
+    </tr>
+    <tr>
+      <td>对话表情</td>
+      <td>配置表情决策模型后，机器人可根据对话内容选择开心、惊讶等表情。</td>
+    </tr>
+    <tr>
+      <td>文字上屏</td>
+      <td>把指定文字显示在头部屏幕上，可指定显示时长、字号和颜色。</td>
+    </tr>
+    <tr>
+      <td>图片生成</td>
+      <td>按描述生成并保存图片，可选择生成后上屏或仅保存。</td>
+    </tr>
+    <tr>
+      <td>图片展示</td>
+      <td>将此前生成的图片重新显示到头部屏幕。</td>
+    </tr>
+    <tr>
+      <td>网页搜索</td>
+      <td>按问题检索公开网页资料。</td>
+    </tr>
+    <tr>
+      <td>网页阅读</td>
+      <td>读取用户指定的公开网页正文。</td>
+    </tr>
+    <tr>
+      <td>时间查询</td>
+      <td>根据本地时区回答时间、日期和星期。</td>
+    </tr>
+    <tr>
+      <td>到点提醒</td>
+      <td>创建单次或重复提醒，到点播报指定内容。</td>
+    </tr>
+    <tr>
+      <td>定时执行任务</td>
+      <td>到指定时间由已配置的后台 Agent 执行任务，并反馈结果。</td>
+    </tr>
+    <tr>
+      <td>清单管理</td>
+      <td>添加、查看和删除购物或待办清单条目。</td>
+    </tr>
+    <tr>
+      <td>启动后台任务</td>
+      <td>将多步骤或开放目标交给后台 Agent，用户可以继续对话。</td>
+    </tr>
+    <tr>
+      <td>查询后台任务</td>
+      <td>查询后台任务的进度和结果。</td>
+    </tr>
+    <tr>
+      <td>调整后台任务</td>
+      <td>给已有后台任务补充要求或修改目标。</td>
+    </tr>
+    <tr>
+      <td>取消后台任务</td>
+      <td>取消指定后台任务。运动停止使用单独的停止入口。</td>
+    </tr>
+    <tr>
+      <td>设备状态查询</td>
+      <td>查询电量、姿态、传感器及故障状态。</td>
+    </tr>
+    <tr>
+      <td>轮式底座状态查询</td>
+      <td>查询装车情况、轮速、里程和充电状态。</td>
+    </tr>
+  </tbody>
+</table>
 
-- **唤醒与对话**：“你好小麦”本地唤醒，连续对话、插话打断、语音休眠和自动待机。
-- **音量与讲话记录**：调整音量，查询最近或指定轮次的讲话原文。
-- **声源与声纹**：查询声音方向、自动朝声源转头，按已登记姓名选择转头对象；查询说话人身份、绑定姓名和管理声纹档案。
+Agent 的视频工具读取结构化人员结果。实际可用动作由 Dashboard 能力表和设备状态决定。[完整功能与启用条件](docs/reference/agent-capabilities.md)
 
-声纹身份能力需要启用识别模式并部署模型；仓库默认输入模式仅提供讲话时序。
-
-### 视频
-
-- **人员感知**：读取视觉检测结果，获取视野内人员的二维位置、短时跟踪编号和移动方向。
-- **视觉状态查询**：检查视觉服务、检测模型和结果流是否可用。
-
-当前 Agent 通过工具读取结构化人员结果；摄像头截图、通用看图问答、OCR 和连续视频理解尚未接入。
-
-### 运动
-
-- **移动与身体动作**：前进、后退、左右平移和转向，挥手、弯腰及头部、手臂复位。
-- **动作序列**：按用户指定的顺序执行多个动作，前一步确认完成后再继续。
-- **底座与充电**：上下底座、回充和离开充电桩。
-- **靠近与停止**：响应“过来 / 靠近我”，查询运动进度和结果，执行停止与急停。
-
-实际动作随 Dashboard 能力表和机器人状态开放。主动靠近 V2 的前左、正前、前右实机验收仍待完成。
-
-### 其他交互
-
-- **屏幕与绘图**：按描述生成并保存图片，提供文字显示、图片上屏及重新展示工具。
-- **信息与日常助理**：网页搜索、网址阅读、时间查询、提醒、定时任务，以及购物和待办清单。
-- **后台任务管理**：启动开放任务，查询进度、补充要求或取消任务，执行期间仍可继续对话。
-- **设备状态查询**：查询电量、姿态、传感器、故障、底座和充电状态。
-
-当前屏幕展示链路还需补齐表情服务接口和文字字体。各板块的完整工具、启用条件和接入状态见[Agent 功能清单](docs/reference/agent-capabilities.md)。
+召唤 V2 面向机器人前半球内的单名静止呼叫者，目标停止距离为 **0.50 米**。前左、正前和前右的端到端实机验收仍待完成。[主动靠近链路](docs/architecture/caller-prelock-v2.md)
 
 ## Agent 设计思想
 

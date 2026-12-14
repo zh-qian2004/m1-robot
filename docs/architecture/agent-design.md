@@ -93,8 +93,9 @@ flowchart LR
 
 明确的“过来”指令还可以通过实时转写桥接和本地 ASR 专用路径触发，减少等待模型调用的延迟。这些入口复用靠近工具的上下文与执行管理；同一已绑定讲话轮次复用请求标识和任务，避免重复启动。缺少讲话轮次时存在临时上下文，不能据此承诺所有重连或重试都严格只执行一次。发布时的实际接线包含 [overlays](../../deploy/audio-agent-edge/overlays)，需结合补丁阅读主入口。
 
-本次文档核对还发现两项实现与交互约定之间的差异：
+本次文档核对还发现三项实现与交互约定之间的差异：
 
+- **M1 profile 的权威范围与内容不一致。** 基础 [`PROMPT.md`](../../deploy/audio-agent-edge/bundle/config/frontend-agent/PROMPT.md) 将 `<assistant_profile>` 限定为名称、人格、关系和表达风格，但当前 M1 [`ASSISTANT.md`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md) 同时包含大量工具路由和执行规则。上下文装配又把整份文件放在 `authority="persona_only"` 标签中，因此这些行为规则不应被视为可靠的工具契约；工具描述和执行层仍是当前有效依据。
 - **默认前台 profile 注入不完整。** [启动器](../../deploy/audio-agent-edge/bundle/examples/m1-robot/start.mjs)默认将 `QWEN_AUDIO_AGENT_ASSISTANT_MAX_CHARS` 设为 4500，[上下文装配](../../deploy/audio-agent-edge/bundle/server/src/conversation/frontend-agent-context.mjs)按该上限截取文本。当前 M1 profile 超过 5000 字符，未覆盖默认上限时，尾部开放目标分派、取消任务并停止等专用规则会被截掉。通用任务工具仍会注册，但不能认为整份 M1 交互约定已经注入默认前台；修改 profile 时应检查实际装配结果。
 - **靠近工具描述有历史文字。** `m1_approach_caller` 的描述仍有几何预锁和侧移降级的遗留内容。当前执行链以厂家 polar 和 FullPlan 为准，具体见[现行靠近链路](caller-prelock-v2.md)。主动靠近 V2 的前左、正前、前右实机验收仍待完成。
 
