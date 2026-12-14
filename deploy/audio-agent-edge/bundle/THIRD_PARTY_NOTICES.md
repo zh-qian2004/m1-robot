@@ -23,6 +23,9 @@ qwen-audio-agent 使用并分发若干开源组件。项目自身使用 Apache L
 | Model Context Protocol TypeScript SDK | MIT | https://github.com/modelcontextprotocol/typescript-sdk |
 | Zod | MIT | https://github.com/colinhacks/zod |
 | concurrently | MIT | https://github.com/open-cli-tools/concurrently |
+| Noto Sans CJK SC Regular | SIL OFL 1.1 | https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf |
+
+Noto Sans CJK SC Regular 的版权信息保存在字体内，随包附带 [OFL 许可](examples/m1-robot/assets/OFL-NotoSansCJK.txt)。
 
 完整、可复现的依赖版本记录在 `package-lock.json`。npm 安装保留每个依赖包自带的
 许可证文件；Electron 安装包同时保留 Electron/Chromium 自带的许可证与 notices。

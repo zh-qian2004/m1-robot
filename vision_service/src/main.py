@@ -7,13 +7,14 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from expression_service import ExpressionService
 from service import VisionService
 
 
@@ -59,10 +60,18 @@ SERVICE = VisionService(CONFIG)
 
 
 @asynccontextmanager
-async def lifespan(_app):
+async def lifespan(app):
+    runtime = SERVICE.runtime
+    expressions = ExpressionService(runtime.publish_expression, CONFIG.get("expression", {}))
+    runtime.expression_observer = expressions.controller.observe
+    app.state.expressions = expressions
     SERVICE.start()
     try:
-        yield
+        expressions.start()
+        try:
+            yield
+        finally:
+            expressions.stop()
     finally:
         SERVICE.stop()
 
@@ -73,6 +82,19 @@ app = FastAPI(title="M1 Vision Service", version=CONFIG["service"].get("version"
 @app.get("/api/health")
 async def health():
     return SERVICE.health()
+
+
+@app.get("/api/expression")
+async def expression_status(request: Request):
+    return request.app.state.expressions.status()
+
+
+@app.post("/api/expression")
+async def expression_update(payload: dict, request: Request):
+    try:
+        return request.app.state.expressions.update(payload)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(422, "Invalid expression payload") from error
 
 
 @app.get("/api/vision/status")

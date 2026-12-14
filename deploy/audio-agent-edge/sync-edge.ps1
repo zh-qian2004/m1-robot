@@ -59,6 +59,9 @@ try {
     Copy-File (Join-Path $m1 'wake-asr-onnxruntime.conf') 'examples/m1-robot/wake-asr-onnxruntime.conf'
     Copy-File (Join-Path $m1 'profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
     Copy-File (Join-Path $m1 'profile/frontend-profile.json') 'examples/m1-robot/profile/frontend-profile.json'
+    foreach ($asset in @('NotoSansCJKsc-Regular.otf', 'OFL-NotoSansCJK.txt')) {
+        Copy-File (Join-Path $m1 "assets/$asset") "examples/m1-robot/assets/$asset"
+    }
     # Keep the cloud connector integrations, but wire the repository-owned
     # approach lifecycle into the negotiated Gateway client-events channel.
     $repositoryPrefix = [IO.Path]::GetFullPath($repositoryRoot).TrimEnd('\') + '\'

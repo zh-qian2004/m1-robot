@@ -1,5 +1,6 @@
 import sys
 import unittest
+from threading import Event
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -56,6 +57,12 @@ class FakeService:
                 "model_input_width":960, "model_input_height":544, "body_boxes":[], "keypoints":[]}})
         self.started = False
         self.processor_state = "stopped"
+        self.expression_published = Event()
+        self.runtime = SimpleNamespace(publish_expression=self.publish_expression)
+
+    def publish_expression(self, index):
+        self.runtime.expression_observer(index)
+        self.expression_published.set()
 
     def start(self):
         self.started = True
@@ -109,6 +116,24 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(
             self.client.post("/api/vision/processors/unknown/start").status_code, 404
         )
+
+    def test_expression_route_publishes_and_observes_lcd_index(self):
+        status = self.client.get("/api/expression").json()
+        self.assertEqual(status["owner"], "vision_service")
+        self.assertEqual(status["state"], "offline")
+
+        update = {"session_id": "test", "sequence": 1, "state": "sleeping"}
+        response = self.client.post("/api/expression", json=update)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["accepted"])
+        self.assertTrue(self.service.expression_published.wait(timeout=1))
+        self.assertEqual(self.client.get("/api/expression").json()["observed_index"], 2)
+
+        self.service.runtime.expression_observer(53)
+        status = self.client.get("/api/expression").json()
+        self.assertTrue(status["vendor_override"])
+        self.assertEqual(status["system_expression"], 53)
+        self.assertEqual(self.client.post("/api/expression", json={}).status_code, 422)
 
     def test_latest_and_history(self):
         latest = self.client.get("/api/vision/detections/latest").json()
