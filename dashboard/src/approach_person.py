@@ -585,6 +585,13 @@ class ApproachController:
                 failure = "native_session_busy"
             elif any(native_before.get(key) is True for key in ("active", "pending_start", "acceptance_outstanding", "cleanup_pending", "external_full_active")):
                 failure = "native_session_busy"
+            elif (vendor_target and isinstance(native_before.get("planning_perception"), dict)
+                  and native_before["planning_perception"].get("ready") is not True):
+                # Activation is dispatched alongside the vendor target producer.
+                # A fresh /tof_selected frame normally arrives inside the existing
+                # warm-up window; if it does not, retry acquisition without ever
+                # starting a FullPlan that can only publish zero velocity.
+                failure = "planning_perception_unavailable"
             else:
                 failure = self._target(op, observation, acquire=True)
             if not failure and fixed_goal:
@@ -661,7 +668,7 @@ class ApproachController:
                      # prelock and may need several detector frames before a
                      # finite polar target appears. Keep it owned and the base
                      # stationary within the existing bounded deadline.
-                     "native_target_unavailable"}
+                     "native_target_unavailable", "planning_perception_unavailable"}
         if op["utterance"].get("selection_mode") == "current_view":
             retryable.update({"current_view_person_unavailable", "head_yaw_frame_unavailable",
                               "insufficient_lidar_support", "native_target_time_mismatch"})

@@ -35,6 +35,14 @@ test('lost target and unconfirmed stop have distinct final speech', () => {
   assert.doesNotMatch(unconfirmed.text, /我已经停下了/)
 })
 
+test('ambiguous FullPlan feedback does not claim the caller was lost', () => {
+  const event = approachEventPayload({
+    operation_id: 'approach-recovery-failed', state: 'failed', started: true,
+    reason: 'native_target_not_found', physical_stop_confirmed: true,
+  })
+  assert.match(event.text, /「这次没能靠近。我已经停下了。」/)
+})
+
 test('a background approach stays silent until a confirmed arrival', async () => {
   const events = []
   const initial = { operation_id: 'operation-1', state: 'approaching', started: true }

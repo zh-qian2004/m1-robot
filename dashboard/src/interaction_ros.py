@@ -22,6 +22,11 @@ LOG = logging.getLogger("dashboard.interaction.ros")
 class VendorInteractionSessionTransport(HeadTrackingRosTransport):
     ACTION_NAME = "/start_to_audio_track"
     PREPARATION_NAME = "/audio_track/follow_polar_control"
+    PLANNING_PERCEPTION_NAME = "/inform_perception"
+    PLANNING_CLOUD_TOPIC = "/tof_selected"
+    PLANNING_TASK_STANDBY = 1
+    PLANNING_TASK_FOLLOW = 5
+    PLANNING_CLOUD_FRESH_SECONDS = .5
 
     def __init__(self, node_name="dashboard_vendor_interaction", *, follow_observer=None):
         super().__init__(node_name=node_name)
@@ -44,6 +49,14 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
         self._preparation_error = None
         self._preparation_id = None
         self._preparation_borrowed = False
+        self._planning_client = None
+        self._planning_type = None
+        self._planning_serial = 0
+        self._planning_task_wanted = self.PLANNING_TASK_STANDBY
+        self._planning_task_owned = False
+        self._planning_response = None
+        self._planning_error = None
+        self._planning_cloud_received_mono = None
         self._polar_times = deque(maxlen=3)
         self._polar_target = {}
         self._follow_observer = follow_observer
@@ -75,6 +88,16 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
     def snapshot(self):
         with self._lock:
             value = super().snapshot()
+            now = time.monotonic()
+            visual_ready = (self._preparation_owned and self._preparation_wanted) \
+                or (self._preparation_borrowed and self._producer_active())
+            planning_age = (None if self._planning_cloud_received_mono is None else
+                            max(0., now-self._planning_cloud_received_mono))
+            planning_ready = (self._planning_task_owned
+                              and self._planning_task_wanted == self.PLANNING_TASK_FOLLOW
+                              and planning_age is not None
+                              and planning_age <= self.PLANNING_CLOUD_FRESH_SECONDS)
+            preparation_owned = self._preparation_owned or self._planning_task_owned
             value.update(
                 session_id=self._session_id, action_name=self.ACTION_NAME,
                 task=1, start_accepted=self._start_accepted,
@@ -90,20 +113,29 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                 target_source="/audio_track/polar_target",
                 closed=self._shutdown.is_set(),
                 preparation_id=self._preparation_id,
-                preparation_owned=self._preparation_owned,
-                perception_prepared=(self._preparation_owned and self._preparation_wanted)
-                    or (self._preparation_borrowed and self._producer_active()),
+                preparation_owned=preparation_owned,
+                perception_prepared=visual_ready and planning_ready,
+                planning_perception_ready=planning_ready,
                 preparation={
                     "id": self._preparation_id,
                     "service": self.PREPARATION_NAME,
-                    "owned": self._preparation_owned,
-                    "ready": (self._preparation_owned and self._preparation_wanted)
-                        or (self._preparation_borrowed and self._producer_active()),
+                    "owned": preparation_owned,
+                    "ready": visual_ready and planning_ready,
                     "borrowed": self._preparation_borrowed,
                     "ownership_scope": "local token; vendor SetBool has no atomic cross-client lease",
                     "pending": bool(self._preparation_requests),
                     "last_response": self._preparation_response,
                     "last_error": self._preparation_error,
+                },
+                planning_perception={
+                    "service": self.PLANNING_PERCEPTION_NAME,
+                    "cloud_topic": self.PLANNING_CLOUD_TOPIC,
+                    "requested_task": self._planning_task_wanted,
+                    "owned": self._planning_task_owned,
+                    "ready": planning_ready,
+                    "cloud_age_ms": None if planning_age is None else planning_age*1000,
+                    "last_response": self._planning_response,
+                    "last_error": self._planning_error,
                 },
             )
         return value
@@ -276,12 +308,72 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                 return {"valid": False}
             return {**self._polar_target, "age_ms": (time.monotonic() - self._polar_times[-1]) * 1000}
 
+    def _on_planning_cloud(self, _message):
+        with self._lock:
+            self._planning_cloud_received_mono = time.monotonic()
+
+    def _send_planning_task(self, task):
+        with self._lock:
+            self._planning_serial += 1
+            serial = self._planning_serial
+            previous_owned = self._planning_task_owned
+            self._planning_task_wanted = task
+            self._planning_error = None
+            if task == self.PLANNING_TASK_FOLLOW:
+                # Only a cloud received after this request may make FullPlan ready.
+                self._planning_cloud_received_mono = None
+        request = self._planning_type.Request()
+        request.type = task
+        try:
+            with self._ros_lock:
+                future = self._planning_client.call_async(request)
+                future.add_done_callback(lambda item: self._on_planning_task(serial, task, item))
+            with self._lock:
+                # /inform_perception may finish activation after its DDS response
+                # deadline.  The fresh /tof_selected frame is the authoritative
+                # readiness signal, but a request we sent still belongs to us and
+                # must be returned to STANDBY during cleanup.
+                self._planning_task_owned = task == self.PLANNING_TASK_FOLLOW
+            return future
+        except Exception:
+            with self._lock:
+                self._planning_task_wanted = (self.PLANNING_TASK_FOLLOW if previous_owned
+                                               else self.PLANNING_TASK_STANDBY)
+                self._planning_task_owned = previous_owned
+            raise
+
+    def _on_planning_task(self, serial, task, future):
+        try:
+            response = future.result()
+            result = int(response.result)
+            accepted = result != 0
+            with self._lock:
+                if serial != self._planning_serial:
+                    return
+                self._planning_response = {
+                    "task": task, "result": result, "message": str(response.message),
+                }
+                if not accepted:
+                    self._planning_error = str(response.message) or f"Vendor perception task {task} rejected"
+                    if task == self.PLANNING_TASK_FOLLOW:
+                        self._planning_task_owned = False
+                elif task == self.PLANNING_TASK_STANDBY:
+                    self._planning_task_owned = False
+        except Exception as exc:
+            # The vendor FOLLOW transition can take longer than its middleware
+            # response deadline even though activation succeeded.  Keep the
+            # request owned; /tof_selected proves whether it actually became ready.
+            with self._lock:
+                if serial == self._planning_serial:
+                    self._planning_error = str(exc)
+
     def _change_preparation(self, enabled, timeout, preparation_id=None):
         deadline = time.monotonic() + self._timeout(timeout)
         if not self._api_commands.acquire(blocking=False):
             raise self._error("Another interaction command is in progress")
         try:
             self._wait_initialized(self._remaining(deadline))
+            change_visual = True
             with self._lock:
                 if not enabled and preparation_id is not None and preparation_id != self._preparation_id:
                     return self.snapshot()  # stale/foreign local release never disables a new producer
@@ -291,20 +383,35 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                     raise self._error("Cannot change perception while a Full session is active or pending")
                 if enabled and self._preparation_requests:
                     raise self._error("Previous perception request is still pending")
-                if enabled and self._preparation_owned:
+                if enabled and (self._preparation_owned or self._planning_task_owned):
                     return self.snapshot()
                 if enabled and self._producer_active():
                     self._preparation_borrowed = True
-                    return self.snapshot()  # existing external producer: borrow, never claim or stop
-                if not enabled and not self._preparation_owned and not self._preparation_requests:
+                    change_visual = False  # borrow the visual producer, but still start planning perception
+                if (not enabled and not self._preparation_owned and not self._preparation_requests
+                        and not self._planning_task_owned):
                     return self.snapshot()
+                if not enabled and not self._preparation_owned and not self._preparation_requests:
+                    change_visual = False
                 self._preparation_wanted = enabled
                 self._preparation_error = None
                 if enabled:
                     self._preparation_id = uuid.uuid4().hex
-                    self._preparation_borrowed = False
-            if self._preparation_client is None or not self._preparation_client.wait_for_service(timeout_sec=self._remaining(deadline)):
+                    if change_visual:
+                        self._preparation_borrowed = False
+            if (self._planning_client is None
+                    or not self._planning_client.wait_for_service(timeout_sec=self._remaining(deadline))):
+                raise self._error("Vendor planning perception service is unavailable")
+            if change_visual and (self._preparation_client is None
+                    or not self._preparation_client.wait_for_service(timeout_sec=self._remaining(deadline))):
                 raise self._error("Vendor perception preparation service is unavailable")
+            # Dispatch both upstream activations before waiting for either one.
+            # Their latency overlaps, and the existing warm-up window observes
+            # the first processed cloud without adding a new fixed sleep.
+            self._send_planning_task(
+                self.PLANNING_TASK_FOLLOW if enabled else self.PLANNING_TASK_STANDBY)
+            if not change_visual:
+                return self.snapshot()
             serial, future = self._send_preparation(enabled)
             try:
                 response = self._wait_future(future, self._remaining(deadline), "Perception preparation")
@@ -320,6 +427,12 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                     if enabled:
                         self._preparation_wanted = False
                     self._preparation_error = str(exc)
+                if enabled:
+                    try:
+                        self._send_planning_task(self.PLANNING_TASK_STANDBY)
+                    except Exception as cleanup_error:
+                        with self._lock:
+                            self._planning_error = str(cleanup_error)
                 raise self._error(exc) from exc
             return self.snapshot()
         finally:
@@ -430,7 +543,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             if (self._close_requested and self._status["stop_confirmed"]
                     and not self._pending_start and not self._cleanup_pending
                     and not self._acceptance_outstanding and not self._preparation_requests
-                    and not self._preparation_owned):
+                    and not self._preparation_owned and not self._planning_task_owned):
                 self._shutdown.set()
 
     def close(self):
@@ -445,7 +558,8 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                 # up. Returning stop_confirmed=false never promises a hard stop.
                 pass
         with self._lock:
-            preparation = self._preparation_owned or bool(self._preparation_requests)
+            preparation = (self._preparation_owned or self._planning_task_owned
+                           or bool(self._preparation_requests))
             full_active = self._status["owns_session"] or self._pending_start
         if preparation and not full_active:
             try:
@@ -466,6 +580,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             from action_msgs.msg import GoalStatusArray
             from action_msgs.srv import CancelGoal
             from audio_track_msgs.action import StartAudioTrack
+            from perception_msgs.srv import InformPerception
             from rclpy.action import ActionClient
             from rclpy.context import Context
             from rclpy.executors import SingleThreadedExecutor
@@ -474,6 +589,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             from rclpy.signals import SignalHandlerOptions
             from std_srvs.srv import SetBool
             from std_msgs.msg import Float32MultiArray, String
+            from sensor_msgs.msg import PointCloud2
             from unique_identifier_msgs.msg import UUID
             context = Context()
             rclpy.init(args=[], context=context, signal_handler_options=SignalHandlerOptions.NO)
@@ -482,6 +598,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             executor.add_node(node)
             action = ActionClient(node, StartAudioTrack, self.ACTION_NAME)
             preparation = node.create_client(SetBool, self.PREPARATION_NAME)
+            planning = node.create_client(InformPerception, self.PLANNING_PERCEPTION_NAME)
             cancel = node.create_client(CancelGoal, self.ACTION_NAME+"/_action/cancel_goal")
             qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -493,9 +610,13 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
             follow_subscription = node.create_subscription(Float32MultiArray, "/vision/follow_detect_result",
                 self._on_follow_observed, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            planning_cloud_subscription = node.create_subscription(
+                PointCloud2, self.PLANNING_CLOUD_TOPIC, self._on_planning_cloud,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
             with self._lock:
                 self._action, self._action_type = action, StartAudioTrack
                 self._preparation_client, self._preparation_type = preparation, SetBool
+                self._planning_client, self._planning_type = planning, InformPerception
                 self._cancel_client, self._cancel_type, self._uuid_type = cancel, CancelGoal, UUID
             self._initialized.set()
             while not self._shutdown.is_set() and context.ok():
@@ -503,7 +624,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
                     executor.spin_once(timeout_sec=.025)
                     self._observe_ready(action.server_is_ready(), True)
                 self._shutdown.wait(.002)
-            _ = subscription, polar_subscription, follow_subscription
+            _ = subscription, polar_subscription, follow_subscription, planning_cloud_subscription
         except Exception as exc:
             LOG.exception("Vendor interaction ROS transport failed")
             self._error(f"{type(exc).__name__}: {exc}")
@@ -511,7 +632,7 @@ class VendorInteractionSessionTransport(HeadTrackingRosTransport):
             self._initialized.set()
             with self._lock:
                 self._status["ready"] = False
-                self._action = self._preparation_client = self._cancel_client = None
+                self._action = self._preparation_client = self._planning_client = self._cancel_client = None
             if executor is not None:
                 executor.shutdown(timeout_sec=2)
             if node is not None:

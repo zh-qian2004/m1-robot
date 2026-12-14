@@ -94,13 +94,16 @@ class PreparedSession(Session):
     def __init__(self):
         super().__init__()
         self.prepared, self.borrowed = False, False
+        self.planning_ready = True
         self.preparation_id = "owned-preparation-a"
         self.released = threading.Event()
 
     def snapshot(self):
         return {**super().snapshot(), "preparation_owned": self.prepared, "preparation_id": self.preparation_id,
                 "preparation": {"id": self.preparation_id, "owned": self.prepared, "ready": self.prepared or self.borrowed,
-                                "borrowed": self.borrowed, "pending": False}}
+                                "borrowed": self.borrowed, "pending": False},
+                "planning_perception": {
+                    "ready": (self.prepared or self.borrowed) and self.planning_ready}}
 
     def prepare_perception(self, timeout):
         self.calls.append(("prepare", timeout))
@@ -1157,6 +1160,23 @@ class ApproachControllerTest(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.controller.snapshot()["state"], "cancelled")
         self.assertEqual(self.session.calls[-1], ("release-preparation", "owned-preparation-a"))
+
+    def test_fullplan_waits_only_when_planning_cloud_is_not_ready(self):
+        self.vendor_motion({"valid": True, "distance_m": 1.02, "age_ms": 0.})
+        self.controller.session = self.session = PreparedSession()
+        self.controller.config["perception_warmup_seconds"] = 0
+        self.session.planning_ready = False
+        self.start()
+
+        self.controller.tick()
+
+        waiting = self.controller.snapshot()
+        self.assertEqual(waiting["state"], "acquiring")
+        self.assertEqual(waiting["last_acquire_retry_reason"], "planning_perception_unavailable")
+        self.assertFalse(any(call[0] == "start" for call in self.session.calls))
+        self.session.planning_ready = True
+        self.controller.tick()
+        self.assertEqual(self.controller.snapshot()["state"], "approaching")
 
     def test_cancel_during_preparation_releases_late_token_without_starting_full(self):
         self.controller.session = self.session = PreparedSession()

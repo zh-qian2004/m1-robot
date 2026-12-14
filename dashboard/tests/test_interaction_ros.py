@@ -67,6 +67,25 @@ class Preparation:
         return response if isinstance(response, Future) else completed(response)
 
 
+class PlanningPreparation:
+    def __init__(self, owner, *, publish_cloud=True, responses=()):
+        self.owner = owner
+        self.publish_cloud = publish_cloud
+        self.responses = list(responses)
+        self.calls = []
+
+    def wait_for_service(self, **kwargs):
+        return True
+
+    def call_async(self, request):
+        self.calls.append(request.type)
+        if request.type == self.owner.PLANNING_TASK_FOLLOW and self.publish_cloud:
+            self.owner._on_planning_cloud(None)
+        response = (self.responses.pop(0) if self.responses else
+                    NS(result=101, message="Accept succeeded."))
+        return response if isinstance(response, Future) else completed(response)
+
+
 class ReorderedDoneFuture:
     """Model rclpy waking a later waiter callback before the state callback."""
     def __init__(self, value):
@@ -263,6 +282,8 @@ class InteractionTest(unittest.TestCase):
     def preparation(self, value, *responses):
         value._preparation_client = Preparation(*responses)
         value._preparation_type = NS(Request=lambda: NS(data=None))
+        value._planning_client = PlanningPreparation(value)
+        value._planning_type = NS(Request=lambda: NS(type=None))
 
     def test_perception_preparation_calls_only_exact_vision_service_and_no_action(self):
         value = transport()
@@ -272,6 +293,7 @@ class InteractionTest(unittest.TestCase):
         value.prepare_perception()  # idempotent, no second enable
         self.assertFalse(value.stop_preparation()["perception_prepared"])
         self.assertEqual(value._preparation_client.calls, [True, False])
+        self.assertEqual(value._planning_client.calls, [5, 1])
         self.assertEqual(value._action.calls, [])
 
     def test_preparation_response_is_settled_when_waiter_wakes_before_state_callback(self):
@@ -281,6 +303,8 @@ class InteractionTest(unittest.TestCase):
         client.call_async = lambda request: future
         value._preparation_client = client
         value._preparation_type = NS(Request=lambda: NS(data=None))
+        value._planning_client = PlanningPreparation(value)
+        value._planning_type = NS(Request=lambda: NS(type=None))
         state = value.prepare_perception()
         self.assertTrue(state["perception_prepared"])
         self.assertFalse(state["preparation"]["pending"])
@@ -299,6 +323,7 @@ class InteractionTest(unittest.TestCase):
             value.start_interaction()
         pending.set_result(NS(success=True, message="started late"))
         self.assertEqual(value._preparation_client.calls, [True, False])
+        self.assertEqual(value._planning_client.calls, [5, 1])
         self.assertFalse(value.snapshot()["preparation"]["pending"])
         self.assertFalse(value.snapshot()["perception_prepared"])
 
@@ -317,6 +342,7 @@ class InteractionTest(unittest.TestCase):
         state = value.close()
         self.assertTrue(state["closed"])
         self.assertFalse(state["preparation"]["owned"])
+        self.assertEqual(value._planning_client.calls, [5, 1])
         self.assertEqual(value._action.calls, [])
 
     def test_parallel_command_fails_promptly_instead_of_waiting_past_two_second_budget(self):
@@ -340,6 +366,7 @@ class InteractionTest(unittest.TestCase):
         self.assertFalse(value.stop_preparation(preparation_id=token)["perception_prepared"])
         value.stop_preparation(preparation_id=token)
         self.assertEqual(value._preparation_client.calls, [True, False])
+        self.assertEqual(value._planning_client.calls, [5, 1])
 
     def test_existing_external_polar_producer_is_borrowed_without_enable_or_disable(self):
         value = transport()
@@ -347,12 +374,30 @@ class InteractionTest(unittest.TestCase):
         value._polar_times.extend([time.monotonic()-.12, time.monotonic()-.02])
         state = value.prepare_perception()
         self.assertTrue(state["perception_prepared"])
-        self.assertFalse(state["preparation_owned"])
+        self.assertTrue(state["preparation_owned"])
         self.assertTrue(state["preparation"]["borrowed"])
-        self.assertIsNone(state["preparation_id"])
-        value.stop_preparation()
+        self.assertIsNotNone(state["preparation_id"])
+        value.stop_preparation(preparation_id=state["preparation_id"])
         value.close()
         self.assertEqual(value._preparation_client.calls, [])
+        self.assertEqual(value._planning_client.calls, [5, 1])
+
+    def test_planning_cloud_is_required_but_adds_no_fixed_wait(self):
+        value = transport()
+        value._preparation_client = Preparation(NS(success=True, message="started"),
+                                                 NS(success=True, message="stopped"))
+        value._preparation_type = NS(Request=lambda: NS(data=None))
+        value._planning_client = PlanningPreparation(value, publish_cloud=False)
+        value._planning_type = NS(Request=lambda: NS(type=None))
+
+        state = value.prepare_perception()
+
+        self.assertFalse(state["planning_perception_ready"])
+        self.assertFalse(state["perception_prepared"])
+        self.assertEqual(value._planning_client.calls, [5])
+        value._on_planning_cloud(None)
+        self.assertTrue(value.snapshot()["planning_perception_ready"])
+        value.stop_preparation(preparation_id=state["preparation_id"])
 
 
 if __name__ == "__main__":

@@ -24,7 +24,8 @@ export function approachFailureMessage(reason) {
     native_target_time_mismatch: '厂家视觉目标的时间校验未通过，靠近任务无法继续。',
     native_target_geometric_mismatch: '看到人了，但厂家跟随服务给出的目标位置和当前测到的位置对不上。',
     native_target_visual_selection_ambiguous: '画面里有多个人，无法确认叫我的是哪一个。',
-    native_target_not_found: '厂家跟随服务没有锁定目标，靠近任务已停止。',
+    // FullPlan uses feedback 12 for both target loss and failed recovery.
+    native_target_not_found: '这次没能靠近。',
     fullplan_no_wheel_motion: '厂家跟随服务接收了任务，但没有检测到车轮转动。',
     head_tracking_busy: '头部控制正忙，靠近任务未启动。',
     native_start_unconfirmed: '厂家运动服务未确认启动，尚未确认开始靠近。',
