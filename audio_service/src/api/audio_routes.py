@@ -11,6 +11,8 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from speaker_gate import TargetSpeakerStreamGate
+
 LOG = logging.getLogger(__name__)
 
 WS_STATS_INTERVAL_SECONDS = 1.0
@@ -19,7 +21,12 @@ INPUT_TIMING_COOLDOWN_SECONDS = 10.0
 INPUT_LOOP_PROBE_SECONDS = 0.1
 
 
-def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output_service=None) -> APIRouter:
+def create_audio_router(
+    gateway,
+    config: Optional[Dict[str, Any]] = None,
+    output_service=None,
+    speaker_service=None,
+) -> APIRouter:
     config = config or {}
     stream_capacity = max(1, int(config.get("stream_capacity", 50)))
     trace_until = float(os.environ.get("AUDIO_INPUT_WS_TRACE_UNTIL", "0"))
@@ -75,6 +82,13 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
         if delivery not in ("latest", "continuous"):
             await websocket.close(code=1008, reason="delivery 只支持 latest|continuous")
             return
+        speaker_filter = str(params.get("speaker_filter", "raw") or "raw").lower()
+        if speaker_filter not in ("raw", "selected"):
+            await websocket.close(code=1008, reason="speaker_filter only supports raw|selected")
+            return
+        if speaker_filter == "selected" and speaker_service is None:
+            await websocket.close(code=1011, reason="speaker filter unavailable")
+            return
 
         policy = "latest" if delivery == "latest" else "drop_oldest"
         capacity = 1 if delivery == "latest" else stream_capacity
@@ -99,6 +113,16 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
         last_report = float("-inf")
         report_job = None
         tick = None
+        speaker_events = speaker_service.subscribe() if speaker_filter == "selected" else None
+        gate = None
+        if speaker_events is not None:
+            gate = TargetSpeakerStreamGate(
+                lambda: speaker_service.listening_target_id,
+                frame_ms=gateway.frame_ms,
+                pre_roll_ms=speaker_service.pre_roll_ms,
+                max_audio_ms=speaker_service.max_audio_ms,
+                on_outcome=speaker_service.record_listening_gate,
+            )
 
         def sample_loop() -> None:
             nonlocal tick, next_probe, max_loop_delay
@@ -164,6 +188,33 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
             await websocket.send_json(stats)
             previous_stats_send_ns = time.monotonic_ns() - before_stats_send
 
+        async def send_frame(frame, *, held=False) -> None:
+            nonlocal sent_frames, last_sent_sequence, max_frame_age_ns, max_send_ns
+            nonlocal slowest_send_sequence, slowest_send_ns
+            before_send = time.monotonic_ns() if history is not None else None
+            await websocket.send_bytes(frame.pcm)
+            if before_send is not None:
+                send_ns = time.monotonic_ns() - before_send
+                if not held:
+                    max_frame_age_ns = max(max_frame_age_ns, before_send - frame.captured_at_ns)
+                if send_ns > max_send_ns:
+                    max_send_ns = send_ns
+                    slowest_send_ns = before_send
+                    slowest_send_sequence = frame.sequence
+            sent_frames += 1
+            last_sent_sequence = frame.sequence
+
+        async def apply_speaker_events() -> None:
+            if speaker_events is None or gate is None:
+                return
+            while True:
+                try:
+                    event = speaker_events.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                for released in gate.observe(event):
+                    await send_frame(released, held=True)
+
         try:
             await websocket.send_json(
                 {
@@ -177,6 +228,8 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
                     "frame_ms": gateway.frame_ms,
                     "frame_bytes": gateway.rechunker.frame_bytes,
                     "delivery": delivery,
+                    "speaker_filter": speaker_filter,
+                    "target_speaker_id": gate.target_id if gate is not None else None,
                     "pre_roll_ms": pre_roll_ms,
                     "pre_roll_frames": seeded,
                     "online": gateway.capture.online(),
@@ -185,6 +238,7 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
             )
             stats_at = time.monotonic() + WS_STATS_INTERVAL_SECONDS
             while True:
+                await apply_speaker_events()
                 timeout = max(0.05, stats_at - time.monotonic())
                 try:
                     frame = await asyncio.wait_for(subscription.__anext__(), timeout=timeout)
@@ -193,17 +247,9 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
                         await send_stats()
                         stats_at = time.monotonic() + WS_STATS_INTERVAL_SECONDS
                     continue
-                before_send = time.monotonic_ns() if history is not None else None
-                await websocket.send_bytes(frame.pcm)
-                if before_send is not None:
-                    send_ns = time.monotonic_ns() - before_send
-                    max_frame_age_ns = max(max_frame_age_ns, before_send - frame.captured_at_ns)
-                    if send_ns > max_send_ns:
-                        max_send_ns = send_ns
-                        slowest_send_ns = before_send
-                        slowest_send_sequence = frame.sequence
-                sent_frames += 1
-                last_sent_sequence = frame.sequence
+                delivered = gate.accept_frame(frame) if gate is not None else [frame]
+                for item in delivered:
+                    await send_frame(item)
                 if time.monotonic() >= stats_at:
                     await send_stats()
                     stats_at = time.monotonic() + WS_STATS_INTERVAL_SECONDS
@@ -216,6 +262,8 @@ def create_audio_router(gateway, config: Optional[Dict[str, Any]] = None, output
         finally:
             if tick is not None:
                 tick.cancel()
+            if speaker_events is not None:
+                speaker_service.unsubscribe(speaker_events)
             subscription.close()
             LOG.info(
                 "WebSocket 音频流关闭 stream=%s delivery=%s sent=%d dropped=%d",

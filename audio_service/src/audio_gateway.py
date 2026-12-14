@@ -253,8 +253,10 @@ class AudioGateway:
                 # every 20 ms timestamp independently from packet arrival time.
                 captured_at_ns = self._last_output_capture_ns + frame_ns
             self._last_output_capture_ns = captured_at_ns
+            acoustic_state = None
             if self.echo_suppressor is not None:
                 pcm = self.echo_suppressor.process(pcm, captured_at_ns)
+                acoustic_state = self.echo_suppressor.last_state
             self._sequence += 1
             frame = AudioFrame(
                 sequence=self._sequence,
@@ -267,6 +269,7 @@ class AudioGateway:
                 pcm=pcm,
                 input_sequence=raw.input_sequence,
                 discontinuity=frame_discontinuity,
+                acoustic_state=acoustic_state,
             )
             self.ring.append(frame)
             self.level.update(frame)

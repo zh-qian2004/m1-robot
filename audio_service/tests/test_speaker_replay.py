@@ -60,9 +60,10 @@ async def test_real_pipeline_registers_then_evaluates_without_touching_seed(tmp_
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(cfg), encoding='utf-8')
     clips = []
-    for i in range(5):
+    learn_count = cfg['learning']['min_samples']
+    for i in range(learn_count + 1):
         wav_file(tmp_path / f'{i}.wav', value=2000 + i)
-        clips.append({'path': f'{i}.wav', 'label': 'A', 'phase': 'learn' if i < 4 else 'evaluate'})
+        clips.append({'path': f'{i}.wav', 'label': 'A', 'phase': 'learn' if i < learn_count else 'evaluate'})
     args = SimpleNamespace(service_root=str(root), config=str(config),
         manifest=str(dataset(tmp_path, clips)), output=str(tmp_path / 'run'),
         seed_registry=str(seed), realtime=False)

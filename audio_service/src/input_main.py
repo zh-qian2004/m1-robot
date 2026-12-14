@@ -119,7 +119,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="M1 audio input service", version=AudioGateway.VERSION, lifespan=lifespan)
-app.include_router(create_audio_router(GATEWAY, CONFIG.get("input", {})))
+app.include_router(create_audio_router(
+    GATEWAY, CONFIG.get("input", {}), speaker_service=SPEAKERS
+))
 app.include_router(create_speaker_router(SPEAKERS))
 
 

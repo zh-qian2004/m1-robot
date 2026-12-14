@@ -21,7 +21,8 @@
   "shared_speaker_window": {
     "enabled": true,
     "port": 8096,
-    "channel": 0
+    "channel": 0,
+    "hop_ms": 256
   },
   "algorithm": {
     "sample_rate": 16000,

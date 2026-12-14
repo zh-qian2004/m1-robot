@@ -26,9 +26,9 @@ class SpeakerLearning:
     def __init__(self, config):
         self.config = {
             "enabled": False, "auto_register": True, "auto_enhance": True,
-            "min_audio_ms": 2000, "min_snr_db": 15.0, "max_clip_ratio": 0.001,
-            "unknown_max_score": 0.25, "candidate_similarity": 0.55,
-            "candidate_margin": 0.10, "min_samples": 4, "target_audio_ms": 10000,
+            "min_audio_ms": 800, "min_snr_db": 15.0, "max_clip_ratio": 0.001,
+            "unknown_max_score": 0.45, "candidate_similarity": 0.55,
+            "candidate_margin": 0.10, "min_samples": 5, "target_audio_ms": 5000,
             "candidate_ttl_seconds": 3600, "max_candidates": 32, "max_profiles": 100,
             "enhance_threshold": 0.60, "enhance_margin": 0.12,
             "enhance_cooldown_seconds": 30, "max_samples": 12,

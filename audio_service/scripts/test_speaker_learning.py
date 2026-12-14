@@ -218,6 +218,8 @@ async def replay(args, provider=None):
                     await feed(b"\0" * frame_bytes, synthetic=True)
                 service._pre_roll.clear()
                 service._pre_roll_states.clear()
+                service._pre_roll_usable_voice.clear()
+                service._pre_roll_dbfs.clear()
                 service._clear_evidence()
                 rows = events[before:]
                 counts = Counter(e["event"]["type"] for e in rows)

@@ -371,6 +371,11 @@ class EchoSuppressor:
         }
         return result
 
+    @property
+    def last_state(self) -> str:
+        """Acoustic state assigned to the frame most recently processed."""
+        return str(self._last.get("state") or "idle")
+
     def _candidate_references(self, captured_at_ns: int) -> Tuple[Iterable[EchoReferenceFrame], bool]:
         delay_ns = self.delay_ms * 1_000_000
         target_ns = captured_at_ns - delay_ns

@@ -5,7 +5,7 @@ import pytest
 
 from speaker_learning import SpeakerLearning
 from speaker_identity import SpeakerIdentityService
-from test_speaker_identity import FakeProvider, config
+from test_speaker_identity import FakeProvider, config, frame
 
 
 def observation(**overrides):
@@ -24,15 +24,15 @@ def learn(learner, profiles, vector=(1, 0, 0), **overrides):
 def test_unknown_needs_multiple_consistent_utterances_and_creates_guest():
     learner = SpeakerLearning({"enabled": True})
     profiles = {}
-    for i in range(4):
+    for i in range(5):
         event = learn(learner, profiles, start_sequence=i * 200 + 1, end_sequence=i * 200 + 125,
                       speaker_turn_id=f"segment-{i}")
-        assert len(profiles) == (1 if i == 3 else 0)
+        assert len(profiles) == (1 if i == 4 else 0)
     assert event["type"] == "speaker.auto_registered"
-    assert event["evidence"] == ["segment-0", "segment-1", "segment-2", "segment-3"]
+    assert event["evidence"] == [f"segment-{i}" for i in range(5)]
     profile = next(iter(profiles.values()))
     assert profile["role"] == "guest"
-    assert profile["voiced_ms"] == 10000
+    assert profile["voiced_ms"] == 12500
     assert not learner.candidates
     # Subsequent uncertain matches must not produce another candidate.
     learn(learner, profiles, score=0.28)
@@ -43,7 +43,7 @@ def test_unknown_needs_multiple_consistent_utterances_and_creates_guest():
     {"quality": {"snr_db": 25, "clip_ratio": 0, "playback_frames": 1, "near_end_frames": 1}},
     {"quality": {"snr_db": 5, "clip_ratio": 0, "playback_frames": 0}},
     {"quality": {"snr_db": 25, "clip_ratio": .1, "playback_frames": 0}},
-    {"quality": {}}, {"audio_ms": 1000}, {"evidence_turns": 2},
+    {"quality": {}}, {"audio_ms": 500}, {"evidence_turns": 2},
 ])
 def test_bad_or_playback_audio_cannot_register_or_enhance(overrides):
     learner = SpeakerLearning({"enabled": True})
@@ -129,22 +129,23 @@ def test_recognition_threshold_is_not_learning_threshold_and_drift_is_bounded():
 @pytest.mark.asyncio
 async def test_empty_registry_auto_registers_through_real_identification_pipeline(tmp_path):
     import asyncio
-    import time
     cfg = config(tmp_path)
+    cfg.update(start_frames=3, end_silence_ms=500, pre_roll_ms=300, min_audio_ms=500)
     cfg["learning"] = {"enabled": True, "target_audio_ms": 5000, "candidate_max_samples": 20}
     service = SpeakerIdentityService(cfg, provider=FakeProvider())
     await service.start()
-    for i in range(4):
-        await service._complete_segment(
-            pcm=b"\x10\x00" * 32000, turn_id=f"test-{i}", started_at=time.monotonic(),
-            start_sequence=i * 200 + 1, end_sequence=i * 200 + 100,
-            audio_ms=2000, voiced_dbfs=[-20], playback_frames=0,
-            near_end_frames=0, segment_ms=2000,
-        )
+    sequence = 0
+    for i in range(5):
+        for _ in range(50):
+            sequence += 1
+            await service.accept(frame(sequence))
+        for _ in range(25):
+            sequence += 1
+            await service.accept(frame(sequence, 0))
         await asyncio.gather(*service._inference_tasks)
-        assert len(service.profiles) == (1 if i == 3 else 0)
+        assert len(service.profiles) == (1 if i == 4 else 0)
     assert len(service.profiles) == 1
-    assert next(iter(service.profiles.values()))["voiced_ms"] == 8000
+    assert next(iter(service.profiles.values()))["voiced_ms"] == 5000
     assert any(e["type"] == "speaker.auto_registered" for e in service._events)
     assert not any(e.get("status") == "failed" for e in service._events)
     await service.stop()

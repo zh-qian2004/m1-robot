@@ -29,8 +29,8 @@ CONFIG = {"threshold": .3, "min_margin": .04, "min_audio_ms": 1000, "learning": 
 
 
 def test_register_then_frozen_identification_and_unknown_rejection():
-    data = dataset([sample(i) for i in range(4)] + [sample(4, phase="evaluate"),
-        sample(5, label="B", phase="evaluate", embedding=(0, 1, 0))])
+    data = dataset([sample(i) for i in range(5)] + [sample(5, phase="evaluate"),
+        sample(6, label="B", phase="evaluate", embedding=(0, 1, 0))])
     before, cfg = copy.deepcopy(data), copy.deepcopy(CONFIG)
     result = evaluator.evaluate(data, CONFIG)
     report = result["report"]
@@ -53,8 +53,8 @@ def test_failed_registration_is_a_known_miss_not_an_unknown_success():
 
 
 def test_mixed_labels_create_visible_contaminated_registration():
-    items = [sample(i, label="A" if i % 2 == 0 else "B") for i in range(4)]
-    items += [sample(4, label="B", phase="evaluate")]
+    items = [sample(i, label="A" if i % 2 == 0 else "B") for i in range(5)]
+    items += [sample(5, label="B", phase="evaluate")]
     report = evaluator.evaluate(dataset(items), CONFIG)["report"]
     assert report["registered"] == 1
     assert report["contaminated_registrations"] == 1

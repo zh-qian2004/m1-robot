@@ -13,6 +13,13 @@ class EnrollmentRequest(BaseModel):
     role: str = "guest"
 
 
+class ListeningTargetRequest(BaseModel):
+    speaker_id: Optional[str] = Field(default=None, max_length=80)
+
+    class Config:
+        extra = "forbid"
+
+
 class IdentityBindingRequest(BaseModel):
     claim_id: str = Field(..., min_length=1, max_length=200)
     display_name: str = Field(..., min_length=1, max_length=120)
@@ -41,6 +48,17 @@ def create_speaker_router(service) -> APIRouter:
     @router.get("/api/speakers")
     async def speaker_list():
         return {"items": service.list_profiles()}
+
+    @router.get("/api/speakers/listening-target")
+    async def listening_target():
+        return service.listening_target()
+
+    @router.put("/api/speakers/listening-target")
+    async def set_listening_target(payload: ListeningTargetRequest):
+        try:
+            return service.set_listening_target(payload.speaker_id)
+        except Exception as exc:
+            raise error(exc) from exc
 
     @router.post("/api/speakers/identity/bind")
     async def identity_bind(payload: IdentityBindingRequest):

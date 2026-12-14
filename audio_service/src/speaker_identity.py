@@ -125,7 +125,7 @@ class Enrollment:
 
 
 class SpeakerIdentityService:
-    VERSION = "1.4.0"
+    VERSION = "1.5.0"
     IDENTITY_BINDING_TTL_SECONDS = 120.0
     IDENTITY_BINDING_MAX_CLAIMS = 100
     IDENTITY_BINDING_MAX_TURNS = 400
@@ -156,8 +156,18 @@ class SpeakerIdentityService:
         self._shared_window_task = None
         self._last_shared_window_end = float("-inf")
         self._last_shared_identity = None
+        self.near_end_window_enabled = bool(cfg.get("near_end_window_enabled", True))
+        self.near_end_window_hop_ms = max(
+            self.frame_ms, min(WINDOW_MS, int(cfg.get("near_end_window_hop_ms", 256)))
+        )
+        self._near_end_window_pcm = bytearray()
+        self._last_near_end_window_mono = float("-inf")
+        self._near_end_windows_submitted = 0
         self.pre_roll_ms = max(0, int(cfg.get("pre_roll_ms", 300)))
         self.threshold = float(cfg.get("threshold", 0.50))
+        self.localized_candidate_threshold = float(
+            cfg.get("localized_candidate_threshold", 0.40)
+        )
         self.min_margin = float(cfg.get("min_margin", 0.04))
         self.min_snr_db = max(0.0, float(cfg.get("min_snr_db", 8.0)))
         self.max_clip_ratio = min(1.0, max(0.0, float(cfg.get("max_clip_ratio", 0.01))))
@@ -180,6 +190,12 @@ class SpeakerIdentityService:
             registry_path = self.root / registry_path
         self.registry_path = registry_path
 
+        listening_target_path = Path(str(
+            cfg.get("listening_target_path", "data/speaker-listening-target.json")
+        ))
+        if not listening_target_path.is_absolute():
+            listening_target_path = self.root / listening_target_path
+        self.listening_target_path = listening_target_path
         if provider is not None:
             self.provider = provider
         elif cfg.get("provider") == "x5_bpu_campplus":
@@ -208,6 +224,8 @@ class SpeakerIdentityService:
         self.last_error: Optional[str] = None
         self.model: Dict[str, Any] = {}
         self.profiles: Dict[str, Dict[str, Any]] = {}
+        self._listening_target_id: Optional[str] = None
+        self._listening_gate_counts: Counter = Counter()
         self.learning = SpeakerLearning(cfg.get("learning", {}))
         self.enrollment: Optional[Enrollment] = None
 
@@ -217,6 +235,8 @@ class SpeakerIdentityService:
         self.last_sequence = None
         self._pre_roll: Deque[bytes] = deque(maxlen=max(1, self.pre_roll_ms // self.frame_ms))
         self._pre_roll_states = deque(maxlen=self._pre_roll.maxlen)
+        self._pre_roll_usable_voice = deque(maxlen=self._pre_roll.maxlen)
+        self._pre_roll_dbfs = deque(maxlen=self._pre_roll.maxlen)
         self._speech_streak = 0
         self._silence_ms = 0
         self._active_pcm: Optional[bytearray] = None
@@ -224,6 +244,7 @@ class SpeakerIdentityService:
         self._active_started_at = None
         self._active_start_sequence = None
         self._active_voiced_start_sequence = None
+        self._active_voiced_end_sequence = None
         self._active_last_voice_at = None
         self._active_provisional_attempted = False
         self._active_provisional: Optional[tuple[int, asyncio.Task]] = None
@@ -247,6 +268,7 @@ class SpeakerIdentityService:
         self._subscribers: set = set()
         self._inference_ms: Deque[float] = deque(maxlen=200)
         self._queue_wait_ms: Deque[float] = deque(maxlen=200)
+        self._embedding_total_ms: Deque[float] = deque(maxlen=200)
         self._identity_ready_ms: Deque[float] = deque(maxlen=200)
         self._provisional_ready_ms: Deque[float] = deque(maxlen=200)
         self._final_after_last_voice_ms: Deque[float] = deque(maxlen=200)
@@ -272,9 +294,13 @@ class SpeakerIdentityService:
             return True
         self.phase = "loading"
         try:
+            # Load the persisted listening target before the model.  If model
+            # startup fails, target-only mode must fail closed instead of
+            # silently forwarding every nearby voice.
+            self._load_profiles()
+            self._load_listening_target()
             loop = asyncio.get_running_loop()
             self.model = await loop.run_in_executor(self.executor, self.provider.load)
-            self._load_profiles()
             self.ready = True
             self.phase = "ready"
             self.last_error = None
@@ -351,12 +377,75 @@ class SpeakerIdentityService:
         os.chmod(temporary, 0o600)
         temporary.replace(self.registry_path)
 
+    def _load_listening_target(self) -> None:
+        self._listening_target_id = None
+        if not self.listening_target_path.is_file():
+            return
+        try:
+            payload = json.loads(self.listening_target_path.read_text(encoding="utf-8"))
+            speaker_id = str(payload.get("speaker_id") or "").strip()
+            if speaker_id in self.profiles:
+                self._listening_target_id = speaker_id
+            elif speaker_id:
+                LOG.warning("ignoring missing listening target speaker=%s", speaker_id)
+        except (OSError, ValueError, TypeError):
+            LOG.exception("could not load listening target")
+
+    def _save_listening_target(self, speaker_id: Optional[str]) -> None:
+        self.listening_target_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.listening_target_path.with_suffix(
+            self.listening_target_path.suffix + ".tmp"
+        )
+        temporary.write_text(
+            json.dumps({"version": 1, "speaker_id": speaker_id}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.chmod(temporary, 0o600)
+        temporary.replace(self.listening_target_path)
+
     def list_profiles(self) -> List[Dict[str, Any]]:
         return [
             {key: value for key, value in profile.items()
              if key not in {"embedding", "anchor_embedding", "learning_samples", "learning_history"}}
             for profile in sorted(self.profiles.values(), key=lambda item: item["speaker_id"])
         ]
+
+    @property
+    def listening_target_id(self) -> Optional[str]:
+        return self._listening_target_id
+
+    def listening_target(self) -> Dict[str, Any]:
+        profile = self.profiles.get(self._listening_target_id or "")
+        return {
+            "enabled": profile is not None,
+            "speaker_id": profile["speaker_id"] if profile else None,
+            "display_name": profile["display_name"] if profile else None,
+            "threshold": self.threshold,
+            "gate": {
+                "localized_threshold": self.localized_candidate_threshold,
+                "counts": dict(self._listening_gate_counts),
+            },
+        }
+
+    def set_listening_target(self, speaker_id: Optional[str]) -> Dict[str, Any]:
+        target = str(speaker_id or "").strip() or None
+        if target is not None and target not in self.profiles:
+            raise ValueError("speaker not found")
+        if target == self._listening_target_id:
+            return self.listening_target()
+        self._save_listening_target(target)
+        self._listening_target_id = target
+        status = self.listening_target()
+        self._publish_raw({
+            "type": "speaker.listening_target",
+            "speaker_id": status["speaker_id"],
+            "display_name": status["display_name"],
+            "enabled": status["enabled"],
+        })
+        return status
+
+    def record_listening_gate(self, outcome: str) -> None:
+        self._listening_gate_counts[str(outcome or "unknown")] += 1
 
     def _binding_now(self) -> float:
         return time.monotonic()
@@ -667,6 +756,8 @@ class SpeakerIdentityService:
         removed = self.profiles.pop(str(speaker_id), None)
         if removed is not None:
             self._save_profiles()
+            if removed["speaker_id"] == self._listening_target_id:
+                self.set_listening_target(None)
         return removed is not None
 
     def rollback_learning(self, speaker_id: str) -> Dict[str, Any]:
@@ -714,7 +805,12 @@ class SpeakerIdentityService:
             self.gap_count += 1
         self.last_sequence = frame.sequence
 
-        acoustic_state = self._acoustic_state()
+        acoustic_state = (
+            str(frame.acoustic_state)
+            if frame.acoustic_state in {"idle", "suppressed", "near_end"}
+            else self._acoustic_state()
+        )
+        self._offer_near_end_window(frame, acoustic_state)
         rms = audioop.rms(frame.pcm, 2) if frame.pcm else 0
         dbfs = 20.0 * math.log10(rms / 32768.0) if rms else -96.0
         voice_threshold_dbfs = self._voice_threshold_dbfs()
@@ -742,16 +838,28 @@ class SpeakerIdentityService:
         if self._active_pcm is None:
             self._pre_roll.append(frame.pcm)
             self._pre_roll_states.append(acoustic_state)
+            self._pre_roll_usable_voice.append(usable_voice)
+            self._pre_roll_dbfs.append(dbfs)
             if self._speech_streak >= self.start_frames:
                 self._turn_counter += 1
                 self._active_pcm = bytearray(b"".join(self._pre_roll))
                 self._active_started_at = time.monotonic()
                 self._active_start_sequence = frame.sequence - len(self._pre_roll) + 1
-                self._active_voiced_start_sequence = frame.sequence
+                voiced_indexes = [
+                    index for index, usable in enumerate(self._pre_roll_usable_voice) if usable
+                ]
+                first_voiced_index = voiced_indexes[0]
+                self._active_voiced_start_sequence = self._active_start_sequence + first_voiced_index
+                self._active_voiced_end_sequence = frame.sequence
                 self._active_last_voice_at = self._active_started_at
                 self._silence_ms = 0
-                self._active_voiced_pcm = bytearray(frame.pcm if usable_voice else b"")
-                self._active_voiced_dbfs = [dbfs] if usable_voice else []
+                self._active_voiced_pcm = bytearray(b"".join(
+                    pcm for pcm, usable in zip(self._pre_roll, self._pre_roll_usable_voice) if usable
+                ))
+                self._active_voiced_dbfs = [
+                    level for level, usable in zip(self._pre_roll_dbfs, self._pre_roll_usable_voice)
+                    if usable
+                ]
                 self._active_playback_frames = sum(s in {"suppressed", "near_end"} for s in self._pre_roll_states)
                 self._active_near_end_frames = sum(s == "near_end" for s in self._pre_roll_states)
                 await self._publish({
@@ -765,6 +873,7 @@ class SpeakerIdentityService:
             if usable_voice:
                 self._active_voiced_dbfs.append(dbfs)
                 self._active_voiced_pcm.extend(frame.pcm)
+                self._active_voiced_end_sequence = frame.sequence
                 self._active_last_voice_at = time.monotonic()
             if acoustic_state in {"suppressed", "near_end"}:
                 self._active_playback_frames += 1
@@ -776,6 +885,8 @@ class SpeakerIdentityService:
                 voiced_pcm = bytes(self._active_voiced_pcm)
                 started_at = self._active_started_at or time.monotonic()
                 start_sequence = self._active_start_sequence
+                voiced_start_sequence = self._active_voiced_start_sequence
+                voiced_end_sequence = self._active_voiced_end_sequence
                 last_voice_at = self._active_last_voice_at
                 provisional = self._active_provisional
                 turn_id = f"speaker-{self._instance_id}-{self._turn_counter}"
@@ -784,12 +895,15 @@ class SpeakerIdentityService:
                 self._active_started_at = None
                 self._active_start_sequence = None
                 self._active_voiced_start_sequence = None
+                self._active_voiced_end_sequence = None
                 self._active_last_voice_at = None
                 self._active_provisional_attempted = False
                 self._active_provisional = None
                 self._silence_ms = 0
                 self._pre_roll.clear()
                 self._pre_roll_states.clear()
+                self._pre_roll_usable_voice.clear()
+                self._pre_roll_dbfs.clear()
                 segment_ms = len(pcm) * 1000 // (self.sample_rate * 2)
                 audio_ms = len(voiced_pcm) * 1000 // (self.sample_rate * 2)
                 voiced_dbfs = self._active_voiced_dbfs
@@ -801,6 +915,8 @@ class SpeakerIdentityService:
                 await self._publish({
                     "type": "speaker.turn.ended", "speaker_turn_id": turn_id,
                     "audio_start_sequence": start_sequence, "audio_end_sequence": frame.sequence,
+                    "voiced_start_sequence": voiced_start_sequence,
+                    "voiced_end_sequence": voiced_end_sequence,
                     "audio_ms": audio_ms, "segment_ms": segment_ms,
                 })
                 await self._complete_segment(
@@ -814,6 +930,8 @@ class SpeakerIdentityService:
                     playback_frames=playback_frames,
                     near_end_frames=near_end_frames,
                     segment_ms=segment_ms,
+                    voiced_start_sequence=voiced_start_sequence,
+                    voiced_end_sequence=voiced_end_sequence,
                     last_voice_at=last_voice_at,
                     provisional=provisional,
                 )
@@ -890,6 +1008,8 @@ class SpeakerIdentityService:
         playback_frames: int,
         near_end_frames: int,
         segment_ms: int,
+        voiced_start_sequence: Optional[int] = None,
+        voiced_end_sequence: Optional[int] = None,
         last_voice_at: Optional[float] = None,
         provisional: Optional[tuple[int, asyncio.Task]] = None,
     ) -> None:
@@ -900,6 +1020,8 @@ class SpeakerIdentityService:
             "audio_ms": audio_ms,
             "audio_start_sequence": start_sequence,
             "audio_end_sequence": end_sequence,
+            "voiced_start_sequence": voiced_start_sequence,
+            "voiced_end_sequence": voiced_end_sequence,
         }
         if self.timing_only:
             self._clear_evidence()
@@ -934,42 +1056,30 @@ class SpeakerIdentityService:
             })
             return
 
-        now = time.monotonic()
         evidence_pcm = bytes(pcm)
-        evidence_turns = 1
-        if (
-            self._evidence_pcm
-            and (now - self._evidence_updated_at) * 1000.0 <= self.evidence_max_gap_ms
-            and audio_ms < self.evidence_target_ms
-        ):
-            evidence_pcm = bytes(self._evidence_pcm) + evidence_pcm
-            evidence_turns += self._evidence_turns
-
         evidence_ms = len(evidence_pcm) * 1000 // (self.sample_rate * 2)
         if evidence_ms < self.min_audio_ms:
-            self._evidence_pcm = bytearray(evidence_pcm)
-            self._evidence_updated_at = now
-            self._evidence_turns = evidence_turns
+            # Never concatenate separate speaking turns. The following turn may
+            # belong to another person, so pooling short clips corrupts both
+            # recognition and automatic registration.
+            self._clear_evidence()
             self._filter_counts["too_short"] += 1
             await self._publish({
                 "type": "speaker.identity",
                 "status": "insufficient_audio",
                 "reason": "too_short",
                 "evidence_audio_ms": evidence_ms,
-                "evidence_turns": evidence_turns,
+                "evidence_turns": 1,
                 "quality": quality,
                 "segment_ms": segment_ms,
                 **common,
             })
             return
 
-        self._evidence_pcm.clear()
-        self._evidence_updated_at = 0.0
-        self._evidence_turns = 0
-        # Reuse only the embedding of the exact final audio, without merged evidence.
+        self._clear_evidence()
         reusable = (
             provisional[1]
-            if provisional is not None and evidence_turns == 1 and provisional[0] == len(pcm)
+            if provisional is not None and provisional[0] == len(pcm)
             else None
         )
         self._schedule_identification(
@@ -980,8 +1090,10 @@ class SpeakerIdentityService:
             end_sequence,
             audio_ms,
             evidence_audio_ms=evidence_ms,
-            evidence_turns=evidence_turns,
+            evidence_turns=1,
             quality=quality,
+            voiced_start_sequence=voiced_start_sequence,
+            voiced_end_sequence=voiced_end_sequence,
             last_voice_at=last_voice_at,
             provisional_task=reusable,
         )
@@ -1016,46 +1128,146 @@ class SpeakerIdentityService:
             return "low_snr", quality
         return None, quality
 
-    def _match_embedding(self, embedding: List[float]):
+    def _match_embedding(
+        self,
+        embedding: List[float],
+        *,
+        threshold_override: Optional[float] = None,
+        target_id: Optional[str] = None,
+        require_margin: bool = True,
+    ):
         ranked = sorted(
             ((_cosine(embedding, profile["embedding"]), profile) for profile in self.profiles.values()),
             key=lambda item: item[0],
             reverse=True,
         )
-        best_score, best = ranked[0] if ranked else (-1.0, {})
-        second_score = ranked[1][0] if len(ranked) > 1 else -1.0
+        target = self.profiles.get(target_id or "") if target_id is not None else None
+        if target is not None:
+            best = target
+            best_score = _cosine(embedding, target["embedding"])
+            competitors = [score for score, profile in ranked if profile is not target]
+            second_score = competitors[0] if competitors else -1.0
+        else:
+            best_score, best = ranked[0] if ranked else (-1.0, {})
+            second_score = ranked[1][0] if len(ranked) > 1 else -1.0
         margin = best_score - second_score
-        threshold = float(best.get("threshold", self.threshold))
+        threshold = float(
+            threshold_override
+            if threshold_override is not None
+            else best.get("threshold", self.threshold)
+        )
         reason = None
         if best_score < threshold:
             reason = "low_score"
-        elif margin < self.min_margin:
+        elif require_margin and margin < self.min_margin:
             reason = "low_margin"
         return best, best_score, margin, threshold, reason
 
-    def submit_shared_window(self, window: SharedAudioWindow) -> None:
-        now = time.monotonic()
-        if (not self.shared_window_enabled or not self.ready or not self.profiles
-                or self.enrollment is not None or len(window.pcm) != PCM_BYTES
-                or not 0 <= now - window.end_mono <= .5
-                or window.end_mono <= self._last_shared_window_end
-                or (self._shared_window_task is not None and not self._shared_window_task.done())):
+    def _offer_near_end_window(self, frame: AudioFrame, acoustic_state: str) -> None:
+        """Build exact 512 ms speaker windows from confirmed double-talk audio.
+
+        Sound localization deliberately stops while the robot is speaking, so
+        it cannot supply the normal shared window needed by the listening gate.
+        These frames have already passed the echo suppressor's near-end test;
+        they are used only for speaker identity and never for sound direction.
+        """
+        compatible = (
+            self.near_end_window_enabled
+            and self.ready
+            and self._listening_target_id is not None
+            and self.enrollment is None
+            and acoustic_state == "near_end"
+            and not frame.discontinuity
+            and frame.sample_rate == self.sample_rate
+            and frame.channels == 1
+            and frame.sample_width == 2
+        )
+        if not compatible:
+            self._near_end_window_pcm.clear()
+            self._last_near_end_window_mono = float("-inf")
             return
-        self._last_shared_window_end = window.end_mono
+
+        self._near_end_window_pcm.extend(frame.pcm)
+        if len(self._near_end_window_pcm) > PCM_BYTES:
+            del self._near_end_window_pcm[:-PCM_BYTES]
+        if len(self._near_end_window_pcm) < PCM_BYTES:
+            return
+
+        end_mono = frame.captured_at_ns / 1_000_000_000
+        if end_mono - self._last_near_end_window_mono < self.near_end_window_hop_ms / 1000:
+            return
+        if self._submit_realtime_window(
+            pcm=bytes(self._near_end_window_pcm),
+            end_mono=end_mono,
+            window_id=f"near-end:{end_mono:.9f}",
+            timing_source="echo_suppressed_near_end",
+            azimuth_deg=None,
+            required_acoustic_state="near_end",
+            require_shared_receiver=False,
+        ):
+            self._last_near_end_window_mono = end_mono
+            self._near_end_windows_submitted += 1
+
+    def submit_shared_window(self, window: SharedAudioWindow) -> None:
+        self._submit_realtime_window(
+            pcm=window.pcm,
+            end_mono=window.end_mono,
+            window_id=window.window_id,
+            timing_source="alsa_shared_capture",
+            azimuth_deg=window.azimuth_deg,
+            required_acoustic_state="idle",
+            require_shared_receiver=True,
+        )
+
+    def _submit_realtime_window(
+        self,
+        *,
+        pcm: bytes,
+        end_mono: float,
+        window_id: str,
+        timing_source: str,
+        azimuth_deg: Optional[float],
+        required_acoustic_state: str,
+        require_shared_receiver: bool,
+    ) -> bool:
+        now = time.monotonic()
+        if ((require_shared_receiver and not self.shared_window_enabled)
+                or not self.ready or not self.profiles or self.enrollment is not None
+                or len(pcm) != PCM_BYTES or not 0 <= now - end_mono <= .5
+                or end_mono <= self._last_shared_window_end
+                or (self._shared_window_task is not None and not self._shared_window_task.done())):
+            return False
+        self._last_shared_window_end = end_mono
         pending = tuple(self._inference_tasks)
+
+        def acoustic_state_is_valid() -> bool:
+            # A near-end window carries the per-frame decision captured before
+            # it was queued.  The global echo state may advance to the next
+            # frame while BPU inference runs, so re-reading it would discard a
+            # valid interruption window.  ALSA localization windows have no
+            # per-frame marker and retain the race guard against playback.
+            return (
+                required_acoustic_state == "near_end"
+                or self._acoustic_state() == required_acoustic_state
+            )
 
         async def run():
             try:
                 if pending:
                     await asyncio.gather(*pending)
-                if (time.monotonic() - window.end_mono > .5 or self.enrollment is not None
-                        or self._acoustic_state() != "idle"):
+                if (time.monotonic() - end_mono > .5 or self.enrollment is not None
+                        or not acoustic_state_is_valid()):
                     return
-                embedding, timings = await self._embed(window.pcm, queued_at=now)
-                if (time.monotonic() - window.end_mono > .5 or self.enrollment is not None
-                        or self._acoustic_state() != "idle"):
+                embedding, timings = await self._embed(pcm, queued_at=now)
+                if (time.monotonic() - end_mono > .5 or self.enrollment is not None
+                        or not acoustic_state_is_valid()):
                     return
-                best, score, margin, threshold, reason = self._match_embedding(embedding)
+                best, score, margin, threshold, reason = self._match_embedding(
+                    embedding,
+                    threshold_override=self.localized_candidate_threshold,
+                    target_id=self._listening_target_id,
+                    require_margin=False,
+                )
                 accepted = bool(best) and reason is None
                 self._last_shared_identity = self._publish_raw({
                     "type": "speaker.identity.localized_candidate",
@@ -1065,21 +1277,22 @@ class SpeakerIdentityService:
                     "confidence": round(score, 4),
                     "margin": round(margin, 4),
                     "threshold": round(threshold, 4),
-                    "window_id": window.window_id,
+                    "window_id": window_id,
                     "audio_ms": WINDOW_MS,
-                    "audio_start_captured_mono": window.end_mono - WINDOW_MS / 1000,
-                    "audio_end_captured_mono": window.end_mono,
-                    "audio_timing_source": "alsa_shared_capture",
-                    "azimuth_deg": window.azimuth_deg,
-                    "window_end_to_identity_ms": round((time.monotonic() - window.end_mono) * 1000, 3),
+                    "audio_start_captured_mono": end_mono - WINDOW_MS / 1000,
+                    "audio_end_captured_mono": end_mono,
+                    "audio_timing_source": timing_source,
+                    "azimuth_deg": azimuth_deg,
+                    "window_end_to_identity_ms": round((time.monotonic() - end_mono) * 1000, 3),
                     **timings,
                 })
             except Exception:
-                LOG.exception("shared window speaker identification failed")
+                LOG.exception("realtime window speaker identification failed source=%s", timing_source)
 
         task = self._shared_window_task = asyncio.create_task(run(), name="speaker-shared-window")
         self._inference_tasks.add(task)
         task.add_done_callback(self._inference_tasks.discard)
+        return True
 
     def _schedule_provisional(self, end_sequence: int) -> None:
         self._active_provisional_attempted = True
@@ -1140,6 +1353,8 @@ class SpeakerIdentityService:
         evidence_audio_ms: Optional[int] = None,
         evidence_turns: int = 1,
         quality: Optional[Dict[str, Any]] = None,
+        voiced_start_sequence: Optional[int] = None,
+        voiced_end_sequence: Optional[int] = None,
         last_voice_at: Optional[float] = None,
         provisional_task: Optional[asyncio.Task] = None,
     ) -> None:
@@ -1192,8 +1407,12 @@ class SpeakerIdentityService:
                             self.profiles, embedding, best_id=best.get("speaker_id"),
                             score=best_score, margin=margin, verified=verified,
                             audio_ms=evidence_audio_ms or audio_ms, evidence_turns=evidence_turns,
-                            quality=quality or {}, start_sequence=start_sequence,
-                            end_sequence=end_sequence, frame_ms=self.frame_ms,
+                            quality=quality or {},
+                            start_sequence=(voiced_start_sequence
+                                            if voiced_start_sequence is not None else start_sequence),
+                            end_sequence=(voiced_end_sequence
+                                          if voiced_end_sequence is not None else end_sequence),
+                            frame_ms=self.frame_ms,
                             threshold=profile_threshold, speaker_turn_id=turn_id,
                         )
                         if learned:
@@ -1223,20 +1442,30 @@ class SpeakerIdentityService:
     async def _embed(
         self, pcm: bytes, queued_at: Optional[float] = None
     ) -> tuple[List[float], Dict[str, Any]]:
-        queued_at = queued_at or time.monotonic()
+        queued_at = time.monotonic() if queued_at is None else queued_at
         loop = asyncio.get_running_loop()
-        started = time.monotonic()
-        queue_wait_ms = (started - queued_at) * 1000.0
-        embedding = await loop.run_in_executor(
-            self.executor, self.provider.embed, pcm, self.sample_rate
+
+        def run_embedding():
+            worker_started = time.monotonic()
+            embedding = self.provider.embed(pcm, self.sample_rate)
+            worker_finished = time.monotonic()
+            return embedding, worker_started, worker_finished
+
+        embedding, worker_started, worker_finished = await loop.run_in_executor(
+            self.executor, run_embedding
         )
-        inference_ms = (time.monotonic() - started) * 1000.0
+        completed = time.monotonic()
+        queue_wait_ms = (worker_started - queued_at) * 1000.0
+        inference_ms = (worker_finished - worker_started) * 1000.0
+        total_ms = (completed - queued_at) * 1000.0
         self._queue_wait_ms.append(queue_wait_ms)
         self._inference_ms.append(inference_ms)
+        self._embedding_total_ms.append(total_ms)
         self._inference_count += 1
         return embedding, {
             "queue_wait_ms": round(queue_wait_ms, 3),
             "inference_ms": round(inference_ms, 3),
+            "embedding_total_ms": round(total_ms, 3),
         }
 
     async def benchmark(self, pcm: bytes, iterations: int = 5) -> Dict[str, Any]:
@@ -1303,6 +1532,7 @@ class SpeakerIdentityService:
         self._prune_binding_state(self._binding_now())
         inference = list(self._inference_ms)
         queue_wait = list(self._queue_wait_ms)
+        embedding_total = list(self._embedding_total_ms)
         identity_ready = list(self._identity_ready_ms)
         ingest = list(self._ingest_us)
         return {
@@ -1314,6 +1544,9 @@ class SpeakerIdentityService:
                 "enabled": self.shared_window_enabled,
                 "window_ms": WINDOW_MS,
                 "last_result": self._last_shared_identity,
+                "near_end_enabled": self.near_end_window_enabled,
+                "near_end_hop_ms": self.near_end_window_hop_ms,
+                "near_end_windows_submitted": self._near_end_windows_submitted,
             },
             "mode": "timing_only" if self.timing_only else ("identity" if self.enabled else "disabled"),
             "capture_ready": self.ready or self.timing_only,
@@ -1322,6 +1555,7 @@ class SpeakerIdentityService:
             "provider": getattr(self.provider, "name", type(self.provider).__name__),
             "model": self.model,
             "profile_count": len(self.profiles),
+            "listening_target": self.listening_target(),
             "enrollment": self.enrollment_status(),
             "learning": self.learning.status(),
             "identity_binding": {
@@ -1341,6 +1575,7 @@ class SpeakerIdentityService:
                 "inference_ms_p50": _percentile(inference, 0.50),
                 "inference_ms_p95": _percentile(inference, 0.95),
                 "queue_wait_ms_p95": _percentile(queue_wait, 0.95),
+                "embedding_total_ms_p95": _percentile(embedding_total, 0.95),
                 "identity_ready_ms_p95": _percentile(identity_ready, 0.95),
                 "provisional_ready_ms_p50": _percentile(list(self._provisional_ready_ms), 0.50),
                 "provisional_ready_ms_p95": _percentile(list(self._provisional_ready_ms), 0.95),
@@ -1349,8 +1584,9 @@ class SpeakerIdentityService:
             },
             "decisions": dict(self._filter_counts),
             "evidence": {
-                "buffered_audio_ms": len(self._evidence_pcm) * 1000 // (self.sample_rate * 2),
-                "buffered_turns": self._evidence_turns,
+                "cross_turn_aggregation_enabled": False,
+                "buffered_audio_ms": 0,
+                "buffered_turns": 0,
                 "target_ms": self.evidence_target_ms,
                 "max_gap_ms": self.evidence_max_gap_ms,
             },
@@ -1362,6 +1598,7 @@ class SpeakerIdentityService:
                 "energy_ceiling_dbfs": self.energy_ceiling_dbfs,
                 "vad_snr_db": self.vad_snr_db,
                 "speaker": self.threshold,
+                "localized_candidate": self.localized_candidate_threshold,
                 "min_margin": self.min_margin,
                 "min_audio_ms": self.min_audio_ms,
                 "min_snr_db": self.min_snr_db,

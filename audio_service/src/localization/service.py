@@ -55,6 +55,11 @@ class LocalizationService:
         shared = self.config.get("shared_speaker_window", {})
         self._shared_window_port = int(shared["port"]) if shared.get("enabled") is True else None
         self._shared_window_channel = int(shared.get("channel", 0))
+        self._shared_window_hop_ms = int(shared.get("hop_ms", WINDOW_MS))
+        if not 1 <= self._shared_window_hop_ms <= WINDOW_MS:
+            raise ValueError(
+                f"shared_speaker_window.hop_ms must be within 1..{WINDOW_MS}"
+            )
         self._shared_window_socket = None
         self._last_shared_window_mono = float("-inf")
         vendor_config = self.config.get("vendor_doa", {})
@@ -465,7 +470,8 @@ class LocalizationService:
         if result.get("valid") is True:
             result["analysis_window"]["azimuth_deg"] = result["candidate_azimuth_deg"]
         if (result.get("valid") is not True or result.get("speech_active") is not True
-                or self.model_errors or captured - self._last_shared_window_mono < WINDOW_MS / 1000):
+                or self.model_errors
+                or captured - self._last_shared_window_mono < self._shared_window_hop_ms / 1000):
             return
         pcm = self.localizer.shared_window_pcm(WINDOW_SAMPLES)
         if pcm is None:

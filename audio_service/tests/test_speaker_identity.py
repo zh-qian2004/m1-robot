@@ -115,6 +115,51 @@ def frame(sequence: int, value: int = 2000):
     )
 
 
+def test_listening_target_is_validated_persisted_and_published(tmp_path):
+    cfg = config(tmp_path)
+    cfg["listening_target_path"] = str(tmp_path / "listening-target.json")
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    service.profiles["owner"] = {
+        "speaker_id": "owner", "display_name": "Owner", "embedding": [1.0, 0.0, 0.0]
+    }
+    queue = service.subscribe()
+
+    with pytest.raises(ValueError, match="speaker not found"):
+        service.set_listening_target("missing")
+    result = service.set_listening_target("owner")
+    assert result["enabled"] is True and result["speaker_id"] == "owner"
+    assert queue.get_nowait()["type"] == "speaker.listening_target"
+
+    restored = SpeakerIdentityService(cfg, provider=FakeProvider())
+    restored.profiles = dict(service.profiles)
+    restored._load_listening_target()
+    assert restored.listening_target_id == "owner"
+    assert restored.set_listening_target(None)["enabled"] is False
+
+
+def test_localized_candidate_uses_one_target_threshold_without_margin_gate(tmp_path):
+    cfg = config(tmp_path)
+    cfg.update(threshold=.55, localized_candidate_threshold=.45)
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    service.profiles["owner"] = {"speaker_id": "owner", "embedding": [1., 0., 0.]}
+    service.profiles["rival"] = {
+        "speaker_id": "rival", "embedding": [.99, (1 - .99 ** 2) ** .5, 0.]
+    }
+    embedding = [.50, 3 ** .5 / 2, 0.]
+
+    assert service._match_embedding(
+        embedding, target_id="owner", require_margin=False
+    )[-1] == "low_score"
+    best, score, _margin, _threshold, reason = service._match_embedding(
+        embedding,
+        threshold_override=service.localized_candidate_threshold,
+        target_id="owner",
+        require_margin=False,
+    )
+    assert best["speaker_id"] == "owner" and score == pytest.approx(.5)
+    assert reason is None
+
+
 @pytest.mark.asyncio
 async def test_enrollment_persists_profile_without_raw_audio(tmp_path):
     service = SpeakerIdentityService(config(tmp_path), provider=FakeProvider())
@@ -238,7 +283,7 @@ async def test_benchmark_reports_realtime_factor(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_short_segments_accumulate_evidence_instead_of_being_discarded(tmp_path):
+async def test_short_segments_are_never_concatenated_across_speaking_turns(tmp_path):
     cfg = config(tmp_path)
     cfg["evidence_target_ms"] = 1000
     cfg["early_identification_enabled"] = True
@@ -271,9 +316,36 @@ async def test_short_segments_accumulate_evidence_instead_of_being_discarded(tmp
             break
     assert identities[0]["status"] == "insufficient_audio"
     assert identities[0]["reason"] == "too_short"
-    assert identities[1]["status"] == "verified"
-    assert identities[1]["evidence_turns"] == 2
-    assert service.status()["decisions"]["too_short"] == 1
+    assert identities[1]["status"] == "insufficient_audio"
+    assert all(item["evidence_turns"] == 1 for item in identities)
+    assert service.status()["decisions"]["too_short"] == 2
+    assert service.status()["evidence"]["cross_turn_aggregation_enabled"] is False
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_vad_keeps_every_trigger_frame_and_reports_true_voiced_bounds(tmp_path):
+    cfg = config(tmp_path)
+    cfg.update(start_frames=3, pre_roll_ms=60, end_silence_ms=20)
+    cfg["learning"] = {"enabled": True}
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    assert await service.start()
+    queue = service.subscribe()
+
+    for sequence in range(1, 4):
+        await service.accept(frame(sequence))
+    await service.accept(frame(4, 0))
+
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    ended = next(item for item in events if item["type"] == "speaker.turn.ended")
+    identity = next(item for item in events if item["type"] == "speaker.identity")
+    assert ended["audio_ms"] == 60
+    assert ended["voiced_start_sequence"] == 1
+    assert ended["voiced_end_sequence"] == 3
+    assert identity["status"] == "insufficient_audio"
+    assert identity["evidence_audio_ms"] == 60
     await service.stop()
 
 
@@ -327,6 +399,73 @@ async def test_playback_dominated_segment_is_not_identified(tmp_path):
     assert identity["status"] == "unknown"
     assert identity["reason"] == "playback_active"
     assert service.status()["decisions"]["playback_active"] == 1
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_near_end_window_identifies_target_while_playback_is_active(tmp_path):
+    cfg = config(tmp_path)
+    cfg.update(near_end_window_enabled=True, near_end_window_hop_ms=256)
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    assert await service.start()
+    service.profiles["owner"] = {
+        "speaker_id": "owner", "display_name": "Owner", "role": "owner",
+        "embedding": [1.0, 0.0, 0.0], "created_at": 1.0, "updated_at": 1.0,
+    }
+    service._listening_target_id = "owner"
+    queue = service.subscribe()
+    capture_base = time.monotonic_ns() - 520_000_000
+
+    for sequence in range(1, 27):
+        await service.accept(make_frame(
+            sequence=sequence,
+            pcm=(2000).to_bytes(2, "little", signed=True) * 320,
+            fmt=AudioFormat(16000, 1, 2),
+            captured_at_ns=capture_base + sequence * 20_000_000,
+            acoustic_state="near_end",
+        ))
+
+    candidate = None
+    for _ in range(5):
+        event = await asyncio.wait_for(queue.get(), timeout=1.0)
+        if event["type"] == "speaker.identity.localized_candidate":
+            candidate = event
+            break
+    assert candidate is not None
+    assert candidate["status"] == "candidate"
+    assert candidate["speaker_id"] == "owner"
+    assert candidate["audio_ms"] == 512
+    assert candidate["audio_timing_source"] == "echo_suppressed_near_end"
+    assert candidate["azimuth_deg"] is None
+    assert service.status()["shared_window"]["near_end_windows_submitted"] == 1
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_playback_echo_does_not_create_a_near_end_speaker_window(tmp_path):
+    cfg = config(tmp_path)
+    cfg["near_end_window_enabled"] = True
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    assert await service.start()
+    service.profiles["owner"] = {
+        "speaker_id": "owner", "display_name": "Owner",
+        "embedding": [1.0, 0.0, 0.0],
+    }
+    service._listening_target_id = "owner"
+    capture_base = time.monotonic_ns() - 520_000_000
+
+    for sequence in range(1, 27):
+        await service.accept(make_frame(
+            sequence=sequence,
+            pcm=(2000).to_bytes(2, "little", signed=True) * 320,
+            fmt=AudioFormat(16000, 1, 2),
+            captured_at_ns=capture_base + sequence * 20_000_000,
+            acoustic_state="suppressed",
+        ))
+
+    await asyncio.sleep(0)
+    assert service.status()["shared_window"]["near_end_windows_submitted"] == 0
+    assert service.status()["shared_window"]["last_result"] is None
     await service.stop()
 
 

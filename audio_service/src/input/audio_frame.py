@@ -77,6 +77,7 @@ class AudioFrame:
     pcm: bytes
     input_sequence: int = 0
     discontinuity: bool = False
+    acoustic_state: Optional[str] = None
 
     @property
     def block_align(self) -> int:
@@ -117,6 +118,7 @@ def make_frame(
     source_timestamp_ns: Optional[int] = None,
     input_sequence: int = 0,
     discontinuity: bool = False,
+    acoustic_state: Optional[str] = None,
 ) -> AudioFrame:
     return AudioFrame(
         sequence=int(sequence),
@@ -129,4 +131,5 @@ def make_frame(
         pcm=bytes(pcm),
         input_sequence=int(input_sequence),
         discontinuity=discontinuity,
+        acoustic_state=acoustic_state,
     )

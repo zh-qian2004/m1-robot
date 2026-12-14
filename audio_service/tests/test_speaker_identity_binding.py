@@ -132,8 +132,9 @@ async def test_pending_start_is_rejected_when_final_audio_is_bad(tmp_path):
     service = await make_service(tmp_path)
     await service._publish({"type": "speaker.turn.started", "speaker_turn_id": "speaker-one"})
     assert (await service.bind_identity(**request()))["status"] == "pending"
-    await service._publish(identity(speaker_id=None, evidence_audio_ms=1000))
-    assert (await service.bind_identity(**request()))["status"] == "unavailable"
+    await service._publish(identity(speaker_id=None, evidence_audio_ms=780))
+    result = await service.bind_identity(**request())
+    assert result["status"] == "unavailable" and result["reason"] == "insufficient_audio"
     service.profiles["guest-one"] = profile()
     await service._publish({"type": "speaker.auto_registered", "speaker_id": "guest-one", "evidence": ["speaker-one"]})
     assert service.profiles["guest-one"]["display_name"] == "guest-one"
@@ -284,7 +285,7 @@ async def test_persistence_failure_restores_full_profile_and_does_not_break_even
 @pytest.mark.asyncio
 async def test_real_identification_learning_pipeline_completes_pending_registration(tmp_path):
     service = await make_service(tmp_path, learning={"enabled": True})
-    for index in range(4):
+    for index in range(5):
         turn = f"real-{index}"
         await service._complete_segment(pcm=b"\x10\x00" * 48000, turn_id=turn,
             started_at=time.monotonic(), start_sequence=index * 250,
@@ -292,8 +293,8 @@ async def test_real_identification_learning_pipeline_completes_pending_registrat
             playback_frames=0, near_end_frames=0, segment_ms=3000)
         while service._inference_tasks:
             await asyncio.gather(*list(service._inference_tasks))
-        if index == 0:
-            assert (await service.bind_identity(**request(turn)))["status"] == "pending"
+        if index in (0, 3):
+            assert (await service.bind_identity(**request("real-0")))["status"] == "pending"
     assert (await service.bind_identity(**request("real-0")))["status"] == "bound"
     assert len(service.profiles) == 1
     assert next(iter(service.profiles.values()))["display_name"] == "小明"
