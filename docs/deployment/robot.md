@@ -90,7 +90,7 @@ test -f "$base/runtime/qwen-code-0.27.2/node_modules/@qwen-code/qwen-code/cli-en
 chmod 600 /userdata/audio_service/config/runtime.env /userdata/developer/audio-agent/config/edge-credentials.env
 ```
 
-如需让表情服务根据对话内容选择表情，将具备表情决策模型权限的 `DASHSCOPE_API_KEY` 写入设备的 `/userdata/vision_service/config/decision.env` 并设置权限 `600`。用已安装的 Node 准备表情服务的可信证书 bundle。聆听、思考和休眠等交互状态的表情切换可独立运行。
+如需让表情服务根据对话内容选择表情，将具备配置模型权限的 `DASHSCOPE_API_KEY` 写入设备的 `/userdata/vision_service/config/decision.env` 并设置权限 `600`。表情服务通过工作区的 OpenAI 兼容 `/chat/completions` 接口请求严格 JSON 决策；端点、模型和有界超时统一配置在 `vision_service/config/service.json`。用已安装的 Node 准备表情服务的可信证书 bundle。聆听、思考和休眠等交互状态的表情切换可独立运行。
 
 ```sh
 bash /userdata/vision_service/scripts/prepare_expression_ca.sh

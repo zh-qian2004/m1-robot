@@ -66,7 +66,7 @@ flowchart LR
 
 靠近任务接单后只简短回应一次，找到人或开始移动等中间状态在用户询问时报告，最终结果再主动反馈。工具的成功播报策略用于减少重复回应；异步任务通过后续结果事件回到对话。模型不能因自己说了“好的”就推断动作已经开始或完成。
 
-这部分由 [M1 profile](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md)、工具描述和运行时交付策略共同表达；profile 的当前注入限制见下文。
+小麦的语气和性格由 [ASSISTANT.md](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md) 定义。[ROBOT.md](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ROBOT.md) 规定跨工具选择和反馈时机，具体参数和结果解释见工具描述。
 
 ## 打断对话、取消任务与停止运动
 
@@ -93,13 +93,11 @@ flowchart LR
 
 明确的“过来”指令还可以通过实时转写桥接和本地 ASR 专用路径触发，减少等待模型调用的延迟。这些入口复用靠近工具的上下文与执行管理；同一已绑定讲话轮次复用请求标识和任务，避免重复启动。缺少讲话轮次时存在临时上下文，不能据此承诺所有重连或重试都严格只执行一次。发布时的实际接线包含 [overlays](../../deploy/audio-agent-edge/overlays)，需结合补丁阅读主入口。
 
-本次文档核对还发现三项实现与交互约定之间的差异：
+[前台上下文装配](../../deploy/audio-agent-edge/bundle/server/src/conversation/frontend-agent-context.mjs) 在 `m1-robot` 配置下将固定的机器人规则追加到通用系统提示词。会话自定义人设仍放在 `persona_only` 区域，不能覆盖操作规则。
 
-- **M1 profile 的权威范围与内容不一致。** 基础 [`PROMPT.md`](../../deploy/audio-agent-edge/bundle/config/frontend-agent/PROMPT.md) 将 `<assistant_profile>` 限定为名称、人格、关系和表达风格，但当前 M1 [`ASSISTANT.md`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md) 同时包含大量工具路由和执行规则。上下文装配又把整份文件放在 `authority="persona_only"` 标签中，因此这些行为规则不应被视为可靠的工具契约；工具描述和执行层仍是当前有效依据。
-- **默认前台 profile 注入不完整。** [启动器](../../deploy/audio-agent-edge/bundle/examples/m1-robot/start.mjs)默认将 `QWEN_AUDIO_AGENT_ASSISTANT_MAX_CHARS` 设为 4500，[上下文装配](../../deploy/audio-agent-edge/bundle/server/src/conversation/frontend-agent-context.mjs)按该上限截取文本。当前 M1 profile 超过 5000 字符，未覆盖默认上限时，尾部开放目标分派、取消任务并停止等专用规则会被截掉。通用任务工具仍会注册，但不能认为整份 M1 交互约定已经注入默认前台；修改 profile 时应检查实际装配结果。
-- **靠近工具描述有历史文字。** `m1_approach_caller` 的描述仍有几何预锁和侧移降级的遗留内容。当前执行链以厂家 polar 和 FullPlan 为准，具体见[现行靠近链路](caller-prelock-v2.md)。主动靠近 V2 的前左、正前、前右实机验收仍待完成。
+[现行靠近链路](caller-prelock-v2.md) 使用厂家 polar 目标和 FullPlan。前左、正前、前右实机验收仍待完成。
 
-本文记录这些差异，没有调整运行代码。屏幕、声纹等能力的接入条件继续以[功能清单](../reference/agent-capabilities.md)为准。
+屏幕、声纹等能力的接入条件见[功能清单](../reference/agent-capabilities.md)。
 
 ## 代码入口
 
@@ -110,4 +108,4 @@ flowchart LR
 | 工具提供给模型、调用及结果回送 | [客户端工具适配](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/client-tool-source.mjs)、[ToolCallHandler](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/tool-call-handler.mjs)、[ClientActionPort](../../deploy/audio-agent-edge/bundle/server/src/client/client-action-port.mjs) |
 | 后台任务管理与机器人 MCP | [任务工具](../../deploy/audio-agent-edge/bundle/server/src/frontend/tools/features/agent-task-tools.mjs)、[backend-mcp.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/backend-mcp.mjs) |
 | 靠近结果进入对话 | [approach-lifecycle.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/approach-lifecycle.mjs) |
-| 交互风格与分派约定 | [M1 profile](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md) |
+| 交互风格与分派约定 | [小麦人设](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md)、[机器人规则](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ROBOT.md) |

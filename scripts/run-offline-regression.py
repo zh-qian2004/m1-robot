@@ -17,8 +17,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def junit_summary(path):
-    suite = ET.parse(path).getroot().find("testsuite")
-    return {key: int(float(suite.attrib.get(key, 0))) for key in ("tests", "failures", "errors", "skipped")}
+    root = ET.parse(path).getroot()
+    suites = [root] if root.tag.rsplit("}", 1)[-1] == "testsuite" else root.findall(".//testsuite")
+    totals = {
+        key: sum(int(float(suite.attrib.get(key, 0))) for suite in suites)
+        for key in ("tests", "failures", "errors", "skipped")
+    }
+    testcases = sum(1 for suite in suites for _ in suite.findall(".//testcase"))
+    totals.update({
+        "testcases": testcases,
+        "subtests": max(0, totals["tests"] - testcases),
+        "passed": max(0, testcases - totals["failures"] - totals["errors"] - totals["skipped"]),
+    })
+    return totals
 
 
 def run(name, command, output, junit=None):
@@ -71,7 +82,8 @@ def main(argv=None):
     path = output / "summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"output": str(output), "passed": summary["passed"],
-                      "results": [{key: item.get(key) for key in ("name", "exit_code", "tests", "failures", "errors", "skipped")}
+                      "results": [{key: item.get(key) for key in ("name", "exit_code", "tests", "testcases",
+                                                                   "subtests", "passed", "failures", "errors", "skipped")}
                                   for item in results]}, ensure_ascii=False, indent=2))
     return 0 if summary["passed"] else 1
 

@@ -60,9 +60,10 @@ flowchart LR
 - **默认运行模式**：[`run-input.sh`](../../audio_service/scripts/run-input.sh) 默认 `AUDIO_INPUT_SPEAKER_MODE=auto`。仓库当前 [`config/speaker.json`](../../audio_service/config/speaker.json) 使用 `x5_bpu_campplus`，因此进入 `identity` 模式；切换到 CPU `sherpa_onnx_campplus` 时，`auto` 会降级为 `timing_only`，只输出讲话起止与 `CaptureTimingIndex` 时序。
 - **双推理后端**：支持 CPU `sherpa_onnx_campplus`（最小有效语音 1000 ms）与地瓜 X5 BPU [`X5CampPlusSpeakerProvider`](../../audio_service/src/speaker_bpu.py)（`ctypes` 调用 `libdnn.so` + 80 维 Fbank，输出 192 维 L2 归一化嵌入，最小语音 500 ms），均在单工作线程内串行执行。
 - **分段、质检与匹配**：采用自适应底噪能量 VAD（抑制帧不可用），3 帧起段、500 ms 静音或 12 s 上限结段；起段确认前的有效语音帧会随预滚一并保留。先过质量门（拒绝纯播报期、削波 >1%、SNR <8 dB）；不足模型最小时长的单轮直接标记 `insufficient_audio`，**绝不跨说话轮次拼接 PCM**。完整话轮余弦匹配门槛为 `0.55`，用于注册、学习、身份查询和诊断，不控制实时对话。实时听取目标使用 512 ms 窗口，静音期窗口由声源定位服务提供并带方位，机器人播报期间由双讲抑制后的近端语音生成且不带方位。音频服务以单一 `0.50` 门槛发布或拒绝目标候选，不要求分差或下游二次确认。对话流只回放成功目标窗口覆盖的缓存，不会补送窗口前的未知说话人音频。
-- **防漂移自学习（`SpeakerLearning`）**：**只保存嵌入向量，不保存原始 PCM**，档案原子写入 `data/speakers.json`（`0600`）。准入要求单轮、零播报帧、≥800 ms、SNR ≥15 dB、削波 ≤0.1%；候选间隔按真实有效语音边界计算，不把 300 ms 预滚和 500 ms 结尾静音误算成说话间隔：
+- **防漂移自学习（`SpeakerLearning`）** 只保存声纹向量和元数据，不保存原始 PCM。正式档案保存在 `data/speakers.json`（`0600`）。所有样本要求单轮、零播报帧、削波 ≤0.1%。已有档案增强仍要求 ≥800 ms、SNR ≥15 dB。
   - **自动增强**：高置信且高间隔的已验证说话人以 ≤0.10 权重做 EMA 更新，若相对初始 `anchor_embedding` 余弦相似度低于 `0.90` 则拒绝更新防漂移，并保留最近 5 版支持接口回滚。
-  - **自动注册**：低分陌生人在候选池按全连接余弦 ≥0.55 聚类，满 5 段且累计有效语音 ≥5 s 后晋升为 `guest-<hex>` 档案。
+  - **自动注册** 使用 ≥600 ms、SNR ≥10 dB、已有档案最高相似度 ≤0.45 的陌生人样本。与候选组归一化平均向量的余弦相似度须 ≥0.50，存在第二组时须领先 ≥0.05。同组有效语音边界须相隔 ≥400 ms。满 3 段且累计 ≥4 秒后，再检查中心与已有档案的相似度，合格后创建 `guest-<hex>`。
+  - **临时身份** 随未确认的语音轮次返回 `candidate_id`，仅供比较，不能用于姓名确认或锁定。候选向量和元数据异步保存在 `data/speakers.candidates.json`（`0600`），重启后恢复，距最后一次收样满 24 小时过期。历史轮次中的临时编号随轮次记录保留。
   - **姓名绑定**：`bind_identity` 通过 `claim_id` 幂等绑定服务端已观测的 `speaker_turn_ids`，拒绝覆盖已命名档案。
 
 实时门控、完整话轮身份、档案学习和 Agent 工具之间的边界见[说话人身份与听取目标](speaker-identity-and-listening.md)。

@@ -26,9 +26,14 @@ python -m venv .test-venv
 .\.test-venv\Scripts\python.exe -m pip install -r dashboard/config/requirements.txt -r audio_service/config/requirements.txt -r vision_service/config/requirements.txt numpy
 ```
 
-日常修改优先运行受影响的测试文件。例如，改动说话人门控时运行 `.\.test-venv\Scripts\python.exe -m pytest audio_service/tests/test_speaker_gate.py`。仅修改文档链接时运行 `python scripts/check_docs_links.py`。
+验证分为四层，避免把所有检查都塞进每次修改：
 
-需要跨服务回归时，`python scripts/run-offline-regression.py` 会运行三个 Python 服务和 Dashboard UI 的离线测试，在 Linux 上还会运行端侧守护进程测试。报告保存在 `artifacts/offline-regression-*/`。汇总中的 `tests` 取自 JUnit，可能包含子用例和跳过项。各服务的通过、失败和跳过数量见对应的日志。也可以按目录单独运行以下命令。
+1. **快速回归**：`python scripts/run-fast-regression.py`，覆盖文档链接、声纹门控共享窗口、Dashboard 关键路径、前端 UI 和 Agent 关键契约；目标在常用开发机上 15 秒内完成，不接触机器人。
+2. **模块回归**：运行受影响模块的完整测试目录，例如 `.\.test-venv\Scripts\python.exe -m pytest audio_service/tests`。只改文档链接时运行 `python scripts/check_docs_links.py`。
+3. **发布包回放**：运行 `deploy/audio-agent-edge/sync-edge.ps1`，验证发布包、覆盖层和模拟硬件接线。
+4. **实机验收**：部署后验证真实唤醒、声纹、声源、厂家 FullPlan 和停止距离。离线测试与发布包回放不能替代这一层。
+
+需要完整跨服务回归时，`python scripts/run-offline-regression.py` 会运行三个 Python 服务和 Dashboard UI 的离线测试，在 Linux 上还会运行端侧守护进程测试。报告保存在 `artifacts/offline-regression-*/`。汇总中的 `tests` 是 JUnit 报告总数，`testcases` 是普通测试用例数，`subtests` 是框架报告的子用例数；`passed`、`failures`、`errors` 和 `skipped` 分开统计。也可以按目录单独运行以下命令。
 
 ```powershell
 .\.test-venv\Scripts\python.exe -m pytest dashboard/tests
