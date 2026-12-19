@@ -17,8 +17,6 @@
   "min_audio_ms": 500,
   "early_identification_enabled": true,
   "max_audio_ms": 12000,
-  "evidence_target_ms": 1800,
-  "evidence_max_gap_ms": 0,
   "min_snr_db": 8.0,
   "max_clip_ratio": 0.01,
   "enrollment_sample_ms": 2000,

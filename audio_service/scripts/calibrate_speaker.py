@@ -49,7 +49,6 @@ async def capture(args):
     cfg = json.loads((session / "speaker-config.before.json").read_text(encoding="utf-8"))
     cfg["registry_path"] = str(session / "speakers.snapshot.json")
     cfg["learning"] = {"enabled": False}
-    cfg["evidence_max_gap_ms"] = 0
     cfg["min_audio_ms"] = 1500
     cfg["max_audio_ms"] = 6000
     cfg["history_size"] = 500

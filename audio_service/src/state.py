@@ -218,10 +218,3 @@ class IdempotencyCache:
             return
         with self._lock:
             self._items[client_request_id] = (task_id, time.time() + self.ttl)
-
-    def purge(self) -> None:
-        now = time.time()
-        with self._lock:
-            expired = [key for key, (_, expires_at) in self._items.items() if expires_at < now]
-            for key in expired:
-                self._items.pop(key, None)

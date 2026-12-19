@@ -171,7 +171,6 @@ class SpeakerIdentityService:
         self.binding_min_margin = float(cfg.get("binding_min_margin", cfg.get("min_margin", 0.04)))
         self.min_snr_db = max(0.0, float(cfg.get("min_snr_db", 8.0)))
         self.max_clip_ratio = min(1.0, max(0.0, float(cfg.get("max_clip_ratio", 0.01))))
-        self.evidence_max_gap_ms = max(0, int(cfg.get("evidence_max_gap_ms", 5000)))
         self.auto_finish_enrollment = bool(cfg.get("auto_finish_enrollment", True))
         self.num_threads = max(1, int(cfg.get("num_threads", 2)))
         self.history_size = max(10, int(cfg.get("history_size", 100)))
@@ -210,7 +209,6 @@ class SpeakerIdentityService:
             int(cfg.get("min_audio_ms", 1500)),
         )
         self.max_audio_ms = max(self.min_audio_ms, int(cfg.get("max_audio_ms", 12000)))
-        self.evidence_target_ms = max(self.min_audio_ms, int(cfg.get("evidence_target_ms", 1800)))
         self.enrollment_sample_ms = max(self.min_audio_ms, int(cfg.get("enrollment_sample_ms", 2000)))
         self.enrollment_min_samples = max(2, int(cfg.get("enrollment_min_samples", 3)))
         self.enrollment_target_ms = max(
@@ -263,9 +261,6 @@ class SpeakerIdentityService:
         self._active_playback_frames = 0
         self._active_near_end_frames = 0
         self._noise_floor_dbfs = min(-55.0, self.energy_threshold_dbfs - 12.0)
-        self._evidence_pcm = bytearray()
-        self._evidence_updated_at = 0.0
-        self._evidence_turns = 0
 
         self._events: Deque[Dict[str, Any]] = deque(maxlen=self.history_size)
         self._subscribers: set = set()
@@ -1068,7 +1063,6 @@ class SpeakerIdentityService:
             "voiced_end_sequence": voiced_end_sequence,
         }
         if self.timing_only:
-            self._clear_evidence()
             self._filter_counts["timing_only"] += 1
             await self._publish({
                 "type": "speaker.identity",
@@ -1079,7 +1073,6 @@ class SpeakerIdentityService:
             })
             return
         if not self.profiles and not self.learning.config["enabled"]:
-            self._clear_evidence()
             self._filter_counts["no_profiles"] += 1
             await self._publish({"type": "speaker.identity", "status": "no_profiles", **common})
             return
@@ -1088,7 +1081,6 @@ class SpeakerIdentityService:
             pcm, voiced_dbfs, playback_frames, near_end_frames
         )
         if reason is not None:
-            self._clear_evidence()
             self._filter_counts[reason] += 1
             await self._publish({
                 "type": "speaker.identity",
@@ -1106,7 +1098,6 @@ class SpeakerIdentityService:
             # Never concatenate separate speaking turns. The following turn may
             # belong to another person, so pooling short clips corrupts both
             # recognition and automatic registration.
-            self._clear_evidence()
             self._filter_counts["too_short"] += 1
             await self._publish({
                 "type": "speaker.identity",
@@ -1120,7 +1111,6 @@ class SpeakerIdentityService:
             })
             return
 
-        self._clear_evidence()
         reusable = (
             provisional[1]
             if provisional is not None and provisional[0] == len(pcm)
@@ -1141,11 +1131,6 @@ class SpeakerIdentityService:
             last_voice_at=last_voice_at,
             provisional_task=reusable,
         )
-
-    def _clear_evidence(self) -> None:
-        self._evidence_pcm.clear()
-        self._evidence_updated_at = 0.0
-        self._evidence_turns = 0
 
     def _segment_quality(
         self,
@@ -1634,13 +1619,7 @@ class SpeakerIdentityService:
                 "ingest_us_p95": _percentile(ingest, 0.95),
             },
             "decisions": dict(self._filter_counts),
-            "evidence": {
-                "cross_turn_aggregation_enabled": False,
-                "buffered_audio_ms": 0,
-                "buffered_turns": 0,
-                "target_ms": self.evidence_target_ms,
-                "max_gap_ms": self.evidence_max_gap_ms,
-            },
+            "evidence": {"cross_turn_aggregation_enabled": False},
             "thresholds": {
                 "energy_dbfs": self.energy_threshold_dbfs,
                 "adaptive_energy_enabled": self.adaptive_energy_enabled,

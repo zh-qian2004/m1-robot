@@ -261,7 +261,6 @@ async def test_benchmark_reports_realtime_factor(tmp_path):
 @pytest.mark.asyncio
 async def test_short_segments_are_never_concatenated_across_speaking_turns(tmp_path):
     cfg = config(tmp_path)
-    cfg["evidence_target_ms"] = 1000
     cfg["early_identification_enabled"] = True
     service = SpeakerIdentityService(cfg, provider=FakeProvider())
     assert await service.start()

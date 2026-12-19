@@ -179,11 +179,6 @@ class RosRuntime:
         except Exception:  # pragma: no cover
             return None
 
-    def now_stamp(self):
-        if self._node is None:
-            return None
-        return self._node.get_clock().now().to_msg()
-
     def status(self) -> Dict[str, Any]:
         return {
             "available": self.available,
