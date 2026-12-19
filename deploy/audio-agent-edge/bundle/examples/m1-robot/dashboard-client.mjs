@@ -119,12 +119,6 @@ export class DashboardClient {
       maxResponseBytes: 128_000,
     })
   }
-  approachPrelock(utterance) {
-    return this.request('/api/approach/prelock', {
-      method: 'POST', body: { utterance }, timeoutMs: Math.max(this.timeoutMs, 23_000),
-      maxResponseBytes: 128_000,
-    })
-  }
   approachStatus(operationId, options = {}) {
     return this.request('/api/approach/status' + (operationId ? `?operation_id=${encodeURIComponent(operationId)}` : ''), options)
   }

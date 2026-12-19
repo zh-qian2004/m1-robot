@@ -18,7 +18,7 @@ const source = resolve(args['source-directory'] || join(here, '../bundle/example
 const python = args.python || join(root, '.test-venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
 const fixture = JSON.parse(await readFile(args.fixture || join(here, 'fixtures/approach-recorded-turns.json'), 'utf8'))
 const moduleUrl = name => pathToFileURL(join(source, name)).href
-const { resolveApproachUtterance } = await import(moduleUrl('approach-context.mjs'))
+const { ApproachToolContext } = await import(moduleUrl('approach-context.mjs'))
 const { M1RobotTools } = await import(moduleUrl('robot-tools.mjs'))
 const { DashboardClient } = await import(moduleUrl('dashboard-client.mjs'))
 const { ApproachLifecycle } = await import(moduleUrl('approach-lifecycle.mjs'))
@@ -32,9 +32,8 @@ for (const name of ['approach-context.mjs', 'robot-tools.mjs', 'dashboard-client
   report.files[name] = createHash('sha256').update(await readFile(join(source, name))).digest('hex')
 }
 for (const name of ['dashboard/src/main.py', 'dashboard/src/approach_person.py',
-  'dashboard/src/approach_perception.py', 'dashboard/src/person_fusion.py',
-  'dashboard/src/head_search.py', 'dashboard/src/head_tracking.py',
-  'dashboard/config/dashboard.json', 'dashboard/data/approach-calibration.json']) {
+  'dashboard/src/interaction_ros.py', 'dashboard/src/approach_ros.py',
+  'dashboard/config/dashboard.json', 'dashboard/tests/approach_replay_bridge.py']) {
   report.files[name] = createHash('sha256').update(await readFile(join(root, name))).digest('hex')
 }
 
@@ -86,41 +85,46 @@ class Bridge {
 
 const bridge = new Bridge()
 try {
-  for (const saved of fixture.cases) {
-    const binding = resolveApproachUtterance(saved)
-    assert.equal(binding.status, 'ready', `${saved.id}: ${JSON.stringify(binding)}`)
-    report.cases.push({ name: saved.id, scope: 'recorded_speech_timing', status: binding.status,
-      binding_method: binding.utterance.binding_method, speaker_turn_ids: binding.utterance.speaker_turn_ids })
-  }
-  // Exercise persisted orphan state without changing the actual recorded cases.
   const recorded = fixture.cases.at(-1)
-  const recovered = structuredClone(recorded)
-  recovered.turns.unshift({ id: 'injected-pre-restart-turn', start: recorded.now - 60000,
-    end: null, text: '', transcript_status: 'pending' })
-  assert.equal(resolveApproachUtterance(recovered).status, 'ready', 'old Gateway turn survived restart')
-  report.cases.push({ name: 'restart_with_orphan_turn', scope: 'recorded_timing_with_injected_fault', status: 'ready' })
+  for (const saved of fixture.cases) {
+    const turn = saved.turns.find(item => item.id === saved.turnId)
+    let now = turn.start
+    const context = new ApproachToolContext({ now: () => now })
+    context.observe({ type: 'turn.started', turnId: turn.id })
+    now = turn.end
+    context.observe({ type: 'transcript.final', role: 'user', turnId: turn.id, text: turn.text })
+    now = saved.now
+    assert.deepEqual(context.currentViewUtterance(saved.turnId, saved.sessionId), {
+      session_id: saved.sessionId, turn_id: saved.turnId, selection_mode: 'current_view',
+      command_received_time_ms: turn.end,
+    })
+    report.cases.push({ name: saved.id, scope: 'recorded_gateway_turn', status: 'ready' })
+  }
+  const context = new ApproachToolContext({ now: () => recorded.now })
+  const event = { type: 'turn.started', turnId: recorded.turnId }
+  context.observe(event)
+  context.clear()
+  context.observe(event, { replayed: true })
+  assert.equal(context.currentViewUtterance(recorded.turnId, recorded.sessionId), null)
+  report.cases.push({ name: 'restart_ignores_replayed_turn', scope: 'gateway_restart', status: 'passed' })
 
   // Exercise the live caller route with factory arrival, missing acquisition,
   // and loss after the FullPlan session starts.
-  for (const scenario of ['arrival', 'native_missing', 'target_lost']) {
-    const binding = resolveApproachUtterance(recorded)
+  for (const scenario of ['arrival', 'native_missing', 'target_lost', 'fullplan_failed']) {
     const reset = await bridge.request('POST', '/__replay/reset', {
-      scenario, start_mono: binding.utterance.end_captured_mono + 1,
+      scenario, start_mono: recorded.segments.at(-1).capture.audio_end_captured_mono + 1,
     })
     assert.equal(reset.status, 200, JSON.stringify(reset))
     let now = recorded.now
     const events = []
     const dashboard = new DashboardClient({ baseUrl: 'http://offline.invalid', fetchImpl: bridge.fetch.bind(bridge) })
-    const lifecycle = new ApproachLifecycle({ dashboard, now: () => now,
-      delay: async ms => { now += ms }, schedule: () => null, unschedule: () => {},
-      publishEvent: async event => { events.push(event); return { accepted: true } } })
-    const tools = new M1RobotTools({ dashboard, approachLifecycle: lifecycle,
+    // Startup failures publish directly. Later outcomes use the lifecycle observer.
+    const publishEvent = async event => { events.push(event); return { accepted: true } }
+    const lifecycle = new ApproachLifecycle({ dashboard, now: () => now, publishEvent,
+      delay: async ms => { now += ms }, schedule: () => null, unschedule: () => {} })
+    const tools = new M1RobotTools({ dashboard, approachLifecycle: lifecycle, publishApproachEvent: publishEvent,
       speakers: {
         turnStore: { sessionId: recorded.sessionId },
-        approachUtterance: async ({ turnId }) => {
-          assert.equal(turnId, recorded.turnId)
-          return resolveApproachUtterance(recorded)
-        },
       } })
     tools.approachContext.now = () => now
     try {
@@ -146,6 +150,10 @@ try {
       assert.equal(final.perception_mode, 'vendor_polar')
       assert.equal(details.physical_success_evidence, false)
       assert.equal(details.search_replays.length, 0)
+      assert.equal(details.profile_id, null)
+      assert.equal(details.perception, null)
+      assert.equal(details.native_calls[0].action, 'prepare_perception')
+      assert.equal(details.native_calls.filter(call => call.action === 'release_preparation').length, 1)
       if (scenario === 'arrival') {
         assert.equal(final.state, 'arrived', JSON.stringify({ final, details }))
         assert.equal(final.started, true)
@@ -154,6 +162,13 @@ try {
         assert.equal(final.native_feedback, 11)
         assert.equal(final.target.source, '/audio_track/polar_target')
         assert.ok(events.some(event => event.text.includes('「我到了。」')) || startup.status === 'arrived')
+      } else if (scenario === 'fullplan_failed') {
+        assert.equal(final.state, 'failed', JSON.stringify(final))
+        assert.equal(final.reason, 'native_start_unconfirmed')
+        assert.equal(final.started, false)
+        assert.equal(final.completion_confirmed, false)
+        assert.ok(details.native_calls.some(call => call.action === 'FullPlan.start'))
+        assert.ok(events.some(event => event.text.includes('厂家运动服务未确认启动，尚未确认开始靠近。')))
       } else {
         assert.equal(final.completion_confirmed, false)
         const missing = scenario === 'native_missing'
@@ -168,7 +183,8 @@ try {
         }))
       }
       assert.equal(events.length, 1, JSON.stringify(events))
-      assert.ok(!/正在过去|开始靠近|sensor_time|lidar|FullPlan|operation_id/.test(events[0].text))
+      const speech = events[0].text.replace('尚未确认开始靠近。', '')
+      assert.ok(!/正在过去|开始靠近|sensor_time|lidar|FullPlan|operation_id/.test(speech))
       report.cases.push({ name: scenario, scope: 'software_chain_simulated_hardware',
         initial: initial.output, final_state: final.state, reason: final.reason,
         completion_confirmed: final.completion_confirmed, lifecycle_events: events.map(event => event.text), details })

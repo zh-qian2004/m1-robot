@@ -45,25 +45,6 @@ function dashboardFixture() {
         },
       }
     },
-    async approachPrelock(utterance) {
-      calls.push({ prelock: utterance })
-      return {
-        schema: 'm1-caller-prelock/v1', status: 'locked',
-        call_event_id: 'call-event-1',
-        direction: {
-          available: true, utterance_id: 'utterance-1', azimuth_deg: 34,
-          frame: 'base_link', analysis_interval_mono: [10.1, 10.9],
-        },
-        target: {
-          track_id: 7, bearing_deg: 31, distance_m: 1.7,
-          position_base_m: { x: 1.45, y: 0.88 }, sequence: 'epoch:frame:scan',
-          ignored_large_payload: 'x'.repeat(30_000),
-        },
-        vendor_preparation: { ignored: 'x'.repeat(30_000) },
-        target_lock_verified: true, native_target_lock_verified: false,
-        motion_ready: false, movement_requested: false, movement_started: false,
-      }
-    },
     async approachPerson(payload) {
       calls.push({ approach: payload })
       return {
@@ -87,13 +68,6 @@ function dashboardFixture() {
 function speakerFixture() {
   return {
     turnStore: { sessionId: 'session-1' },
-    async approachUtterance({ turnId }) {
-      return { status: 'ready', utterance: {
-        session_id: 'session-1', turn_id: turnId,
-        start_captured_mono: 10, end_captured_mono: 11,
-        discontinuity: false,
-      } }
-    },
   }
 }
 
@@ -105,7 +79,7 @@ function bindCallerTool(tools, args) {
   })
 }
 
-test('exposes a front-hemisphere caller prelock tool when voice evidence is available', async () => {
+test('exposes the current-view caller tool', async () => {
   const dashboard = dashboardFixture()
   const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
   await tools.initialize()
@@ -153,7 +127,6 @@ test('approach-caller starts current-view confirmation without waiting for speak
   const dashboard = dashboardFixture()
   const speakers = {
     turnStore: { sessionId: 'session-1' },
-    approachUtterance: () => { throw new Error('current view must not require speaker binding') },
   }
   const tools = new M1RobotTools({ dashboard, speakers })
   await tools.initialize()
@@ -264,14 +237,9 @@ test('overlapping model and local ASR paths share one turn-bound Dashboard reque
   assert.equal(dashboard.calls.length, 1)
 })
 
-test('model and deterministic paths share a current-view request when audio binding fails', async () => {
+test('model and deterministic paths share a current-view request without speaker segments', async () => {
   const dashboard = dashboardFixture()
-  let bindingCalls = 0
   const speakers = speakerFixture()
-  speakers.approachUtterance = async () => {
-    bindingCalls += 1
-    return { status: 'needs_target', reason: 'ambiguous_utterance_audio' }
-  }
   const tools = new M1RobotTools({ dashboard, speakers })
   await tools.initialize()
   const args = { reason: 'model selected approach before evidence was ready' }
@@ -287,7 +255,6 @@ test('model and deterministic paths share a current-view request when audio bind
   })
   assert.equal(retried.status, 'moving')
   assert.equal(dashboard.calls.length, 1)
-  assert.equal(bindingCalls, 0)
 })
 
 test('approach-caller without an exact current tool-call binding never falls back to moving', async () => {
@@ -349,19 +316,6 @@ test('caller tool reports a confirmed arrival observed during startup', async ()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(events.length, 1)
   assert.match(events[0].text, /「我到了。」/u)
-})
-
-test('associated approach accepts the requested 0.3 metre distance', async () => {
-  const dashboard = dashboardFixture()
-  const tools = new M1RobotTools({ dashboard, speakers: speakerFixture() })
-  await tools.initialize()
-  const args = { stop_distance_m: 0.3 }
-  tools.observeGatewayEvent({ type: 'turn.started', turnId: 'turn-1' })
-  tools.observeGatewayEvent({ type: 'tool.call', name: 'm1_approach_person', callId: 'call-1',
-    turnId: 'turn-1', status: 'received', arguments: args })
-  const result = await tools.handle({ name: 'm1_approach_person', arguments: args })
-  assert.equal(result.status, 'completed')
-  assert.equal(dashboard.calls[0].approach.stop_distance_m, 0.3)
 })
 
 test('approach-caller converts charging rejection to one actionable public reason', async () => {

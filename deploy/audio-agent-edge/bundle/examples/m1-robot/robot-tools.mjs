@@ -741,8 +741,7 @@ export class M1RobotTools {
       else if (name === 'm1_get_vehicle_status') output = await this.dashboard.vehicleStatus()
       else if (name === 'm1_get_vision_status') output = summarizeVisionStatus(await this.dashboard.visionStatus())
       else if (name === 'm1_locate_people') output = await this.#locatePeople()
-      else if (name === 'm1_approach_person') output = await this.#approachPerson(args)
-      else if (['m1_get_approach_caller_status', 'm1_get_approach_status'].includes(name)) output = summarizeCallerApproach(
+      else if (name === 'm1_get_approach_caller_status') output = summarizeCallerApproach(
         await this.dashboard.approachStatus(args.operation_id))
       else if (name === 'm1_locate_sound') output = summarizeSoundLocalization(
         await this.dashboard.soundLocalization(),
@@ -750,7 +749,7 @@ export class M1RobotTools {
       )
       else if (name === 'm1_get_speaker' && this.speakers) output = await (this.speakers.querySpeakerWhenReady?.(args) ?? this.speakers.querySpeaker(args))
       else if (name === 'm1_get_listening_target' && this.speakers) output = await this.#getListeningTarget()
-      else if (['m1_set_listening_target', 'm1_set_sound_gaze_target'].includes(name) && this.speakers) output = await this.#setSoundGazeTarget(args)
+      else if (name === 'm1_set_listening_target' && this.speakers) output = await this.#setSoundGazeTarget(args)
       else if (name === 'm1_bind_speaker_identity' && this.speakers) output = await this.speakers.bindSpeakerIdentity(args)
       else if (name === 'm1_get_utterance' && this.speakers) output = this.speakers.queryUtterance({ target: 'previous', ...args })
       else if (name === 'm1_manage_speaker' && this.speakers) output = await this.speakers.manage(args)
@@ -821,28 +820,6 @@ export class M1RobotTools {
       reason: args.reason || 'qwen audio agent motion sequence',
     })
     return summarizeSequence(result)
-  }
-
-  async #approachPerson(args) {
-    const context = this.approachContext.take(args)
-    if (!context || !this.speakers?.approachUtterance) return {
-      status: 'needs_target', reason: 'trusted_voice_turn_unavailable', started: false, completion_confirmed: false,
-    }
-    const distance = args.stop_distance_m
-    if (distance !== undefined && (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 0.3 || distance > 2)) {
-      throw new DashboardError('invalid_stop_distance', '停止距离需在 0.3 到 2.0 米之间；实际到达以测距及停稳为准。')
-    }
-    const binding = await this.speakers.approachUtterance({ turnId: context.turnId })
-    if (binding.status !== 'ready') return binding
-    if (!this.approachContext.isCurrent(context)) return {
-      status: 'needs_target', reason: 'voice_turn_superseded', started: false, completion_confirmed: false,
-    }
-    const operation = await this.dashboard.approachPerson({
-      client_request_id: approachRequestId(binding.utterance.session_id, context.callId),
-      reason: String(args.reason || 'voice requested approach to the current speaker').slice(0, 200),
-      ...(distance === undefined ? {} : { stop_distance_m: distance }), utterance: binding.utterance,
-    })
-    return this.approachLifecycle.startup(operation)
   }
 
   async #executeVehicleAction(name, args) {

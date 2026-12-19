@@ -1,5 +1,3 @@
-const APPROACH_TOOL_NAMES = new Set(['m1_approach_caller', 'm1_approach_person'])
-
 function compact(text) {
   return String(text || '')
     .normalize('NFKC')
@@ -31,16 +29,8 @@ export class ApproachIntentBridge {
     if (!turnId) return
     const toolName = String(event.name || '').replace(/^client\.tool\./u, '')
     if (event.type === 'tool.call' && event.status === 'received'
-      && APPROACH_TOOL_NAMES.has(toolName)) {
-      if (toolName !== 'm1_approach_caller') {
-        this.#cancel(turnId)
-        this.handled.add(turnId)
-        return
-      }
-      // The model can issue the tool call before the final transcript and
-      // speaker segment have reached the local turn store.  Keep a delayed,
-      // idempotent retry instead of treating receipt of the call as proof that
-      // the caller-bound Dashboard request actually started.
+      && toolName === 'm1_approach_caller') {
+      // Receipt alone does not confirm that Dashboard started the request.
       this.#schedule(turnId, this.toolFallbackDelayMs, { replace: true })
       return
     }

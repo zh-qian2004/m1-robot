@@ -266,19 +266,6 @@ export class SpeakerIdentityBridge {
     return this.turnStore.queryUtterance(args, { refresh: this.readOnlyTurnStore })
   }
 
-  async approachUtterance({ turnId } = {}) {
-    const deadline = performance.now() + Math.min(2500, Math.max(0, this.queryWaitMs))
-    let result
-    do {
-      result = this.turnStore.approachUtterance(turnId, { refresh: this.readOnlyTurnStore })
-      if (result.status !== 'pending') return result
-      const remaining = deadline - performance.now()
-      if (remaining <= 0) break
-      await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(1, this.queryPollMs), remaining)))
-    } while (true)
-    return { ...result, status: 'needs_target', started: false, completion_confirmed: false }
-  }
-
   observeGatewayEvent(event = {}) {
     if (!this.readOnlyTurnStore) this.turnStore.observe(event)
   }

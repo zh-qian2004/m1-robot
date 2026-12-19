@@ -55,10 +55,11 @@ try {
     }) {
         Copy-File $file.FullName "examples/m1-robot/$($file.Name)"
     }
-    Copy-File (Join-Path $m1 'm1-robot.config.json') 'examples/m1-robot/m1-robot.config.json'
-    Copy-File (Join-Path $m1 'wake-asr-onnxruntime.conf') 'examples/m1-robot/wake-asr-onnxruntime.conf'
-    Copy-File (Join-Path $m1 'profile/ASSISTANT.md') 'examples/m1-robot/profile/ASSISTANT.md'
-    Copy-File (Join-Path $m1 'profile/frontend-profile.json') 'examples/m1-robot/profile/frontend-profile.json'
+    foreach ($relative in @('m1-robot.config.json', 'm1-robot.config.edge.json',
+        'wake-asr-onnxruntime.conf', 'profile/ASSISTANT.md', 'profile/ROBOT.md',
+        'profile/frontend-profile.json')) {
+        Copy-File (Join-Path $m1 $relative) "examples/m1-robot/$relative"
+    }
     foreach ($asset in @('NotoSansCJKsc-Regular.otf', 'OFL-NotoSansCJK.txt')) {
         Copy-File (Join-Path $m1 "assets/$asset") "examples/m1-robot/assets/$asset"
     }
@@ -84,21 +85,6 @@ try {
         (Join-Path $base 'overlays/local-wake-output-preconnect.patch'))
     Invoke-Checked 'git' @('-C', $repositoryRoot, 'apply', "--directory=$stageRelative",
         (Join-Path $base 'overlays/local-wake-expression-loading.patch'))
-    # Robot-specific behavior is versioned in this repository. Overlay these
-    # files after importing the shared Qwen Agent source so a release can be
-    # reproduced from the m1-robot commit that documents and tests it.
-    Copy-File (Join-Path $bundle 'examples/m1-robot/robot-tools.mjs') 'examples/m1-robot/robot-tools.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/audio-service-bridge.mjs') 'examples/m1-robot/audio-service-bridge.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/expression-bridge.mjs') 'examples/m1-robot/expression-bridge.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/dashboard-client.mjs') 'examples/m1-robot/dashboard-client.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/approach-context.mjs') 'examples/m1-robot/approach-context.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/approach-lifecycle.mjs') 'examples/m1-robot/approach-lifecycle.mjs'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/approach-intent.mjs') 'examples/m1-robot/approach-intent.mjs'
-    Copy-File (Join-Path $m1 'profile/ROBOT.md') 'examples/m1-robot/profile/ROBOT.md'
-    Copy-File (Join-Path $bundle 'examples/m1-robot/m1-robot.config.edge.json') 'examples/m1-robot/m1-robot.config.edge.json'
-    # A bounded HeadOnly + prelock + FullPlan request legitimately exceeds the
-    # shared Gateway's historical five-second Client Action deadline.
-    Copy-File (Join-Path $bundle 'server/src/client/client-action-port.mjs') 'server/src/client/client-action-port.mjs'
     foreach ($relative in @('package.json', 'package-lock.json', 'edge-health.mjs',
         'edge-preflight.mjs', 'verify-release.mjs', 'packages/webrtc/package.json',
         'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'SOURCE_PROVENANCE.json')) {

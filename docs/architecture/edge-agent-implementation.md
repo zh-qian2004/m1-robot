@@ -55,7 +55,7 @@ flowchart LR
 - **端侧硬性安全互锁**：`m1_move` 执行前查询 `/api/state/current`，采用 fail-closed 策略——装车状态未知或在车时拒绝原地旋转（`unsupported_in_wheeled_mode`），电量/充电状态未知或在充电时拒绝所有底盘移动（`robot_charging`）；`m1_set_volume` 硬上限 60%（`echo_risk_volume_limit`）。
 - **HTTP 客户端防护**：`DashboardClient` 统一处理 `AbortController` 超时、响应字节上限（普通接口 24 KiB，状态与靠近接口放宽至 128–256 KiB）和结构化 `DashboardError` 错误码；视觉查询把 HTTP 503 且 `available === false` 识别为有效观测状态而非崩溃。
 - **前台 vs 后台（[`backend-mcp.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/backend-mcp.mjs)）差异**：
-  - **前台**：注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`，以及查询和设置听取目标的专用工具；历史 `m1_approach_person` 处理器保留兼容，但不再出现在工具目录。物理动作工具默认标注 `response_on_success: 'if_silent'` 减少重复播报。
+  - **前台**注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`，以及查询和设置听取目标的专用工具。靠近指令只接受 `m1_approach_caller`，使用当前对话轮次发起请求。旧工具 `m1_approach_person` 返回 `unsupported`。物理动作工具默认标注 `response_on_success: 'if_silent'` 减少重复播报。
   - **后台 MCP（`m1-robot`）**：通过 `definitions({ includeBackgroundTools: true })` 暴露，去掉前台专属的提示前缀和 `m1_show_text`，并新增 `m1_wait_for_motion` 轮询等待物理动作进入终态；其 `SpeakerIdentityBridge` 以 `readOnlyTurnStore: true` 打开，只读前台写入的轮次存储文件，避免多进程写冲突。
 
 ## 4. 讲话轮次与声纹身份绑定

@@ -4,7 +4,7 @@ import test from 'node:test'
 import { M1RobotTools } from '../bundle/examples/m1-robot/robot-tools.mjs'
 
 
-test('front tool surface exposes one unambiguous route for each user intent', () => {
+test('front tool surface exposes one unambiguous route for each user intent', async () => {
   const tools = new M1RobotTools({ dashboard: {}, speakers: {} })
 
   for (const includeBackgroundTools of [false, true]) {
@@ -18,6 +18,10 @@ test('front tool surface exposes one unambiguous route for each user intent', ()
     assert.ok(!names.includes('m1_set_sound_gaze_target'))
     assert.ok(!names.includes('m1_get_approach_status'))
     assert.ok(!names.includes('m1_approach_person'))
+  }
+  for (const name of ['m1_approach_person', 'm1_get_approach_status', 'm1_set_sound_gaze_target']) {
+    const result = await tools.handle({ name })
+    assert.equal(result.status, 'unsupported')
   }
 })
 

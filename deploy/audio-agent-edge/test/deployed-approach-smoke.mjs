@@ -13,7 +13,7 @@ const robotTools = new M1RobotTools({
   dashboard: new DashboardClient({ baseUrl }),
   // The smoke test verifies registration and the fail-closed path only. It
   // must not consume a live utterance or request any motion.
-  speakers: { approachUtterance: async () => { throw new Error('unexpected speaker lookup') } },
+  speakers: {},
 })
 
 try {

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { robotEvidenceRequest, isCountingTranscript, concatenatedCountingSequence } from '../../shared/robot-evidence.mjs'
-import { captureTiming, resolveApproachUtterance } from './approach-context.mjs'
+import { captureTiming } from './approach-context.mjs'
 
 // Background-only projection. No text from this store is pushed to the model.
 export class SpeakerTurnStore {
@@ -117,12 +117,6 @@ export class SpeakerTurnStore {
     // rewriting the complete turn history for each one only blocks Agent I/O.
     if (changed) this.save()
     return changed
-  }
-
-  approachUtterance(turnId, { refresh = false } = {}) {
-    if (refresh) this.load()
-    return resolveApproachUtterance({ turns: this.turns, segments: this.segments,
-      sessionId: this.sessionId, turnId, now: this.now() })
   }
 
   resolveTurn({ target = 'current', turn_id, query, subject } = {}, kind = 'speaker', questionTurnId) {

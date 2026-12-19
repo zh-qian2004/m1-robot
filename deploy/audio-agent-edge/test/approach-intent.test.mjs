@@ -81,23 +81,3 @@ test('a tool call received before the final transcript retains the delayed retry
   assert.equal(calls.length, 1)
   assert.equal(calls[0].turnId, 'turn-4')
 })
-
-test('the separate associated-person tool still cancels caller fallback', async () => {
-  let scheduled
-  let cancelled = false
-  const calls = []
-  const bridge = new ApproachIntentBridge({
-    tools: { approachCallerForTurn: async value => calls.push(value) },
-    setTimer: callback => { scheduled = callback; return 1 },
-    clearTimer: () => { cancelled = true },
-  })
-
-  bridge.observe({ type: 'transcript.final', role: 'user', turnId: 'turn-5', content: '靠近我' })
-  bridge.observe({ type: 'tool.call', status: 'received', name: 'm1_approach_person', turnId: 'turn-5' })
-  scheduled()
-  await new Promise(resolve => setImmediate(resolve))
-
-  assert.equal(cancelled, true)
-  assert.deepEqual(calls, [])
-})
-
