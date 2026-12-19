@@ -491,10 +491,13 @@ class ApproachRosTransport:
             return self.sequences.get("camera_source_header", 0) > previous
 
     def sensor_snapshot(self, *, include_transforms=True, include_histories=True,
-                        include_geometry_history=False):
+                        include_geometry_history=False, cache_keys=None):
         with self.lock:
             now = self.clock()
-            result = copy.deepcopy(self.cache)
+            # Select before copying. The FullPlan control loop never needs scan ranges.
+            current = self.cache if cache_keys is None else {
+                key: self.cache[key] for key in cache_keys if key in self.cache}
+            result = copy.deepcopy(current)
             vehicle_history = copy.deepcopy(list(self.vehicle_history)) if include_histories else None
             camera_headers = copy.deepcopy(list(self.camera_source_headers)) if include_histories else None
             if include_geometry_history:

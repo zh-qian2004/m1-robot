@@ -69,6 +69,16 @@ class ApproachRosTest(unittest.TestCase):
         self.transport.observe_map(frame_id="map", width=20, height=20, resolution=.05, unknown_fraction=.1,
             stamp_seconds=990, ros_now_seconds=1000)
 
+    def test_motion_snapshot_skips_geometry_without_changing_diagnostic_data(self):
+        self.ready()
+        motion = self.transport.sensor_snapshot(include_transforms=False, include_histories=False,
+                                                cache_keys=("business", "vehicle", "pose"))
+        self.assertEqual(motion["business"]["is_on_car"], 1)
+        self.assertIn("pose", motion)
+        self.assertNotIn("scan", motion)
+        self.assertNotIn("map", motion)
+        self.assertIn("scan", self.transport.sensor_snapshot())
+
     def test_start_is_read_only_and_unknown_wheel_capability_stays_blocked(self):
         status = self.transport.status()
         self.assertFalse(status["ready"])

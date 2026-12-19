@@ -10,8 +10,6 @@ import time
 import uuid
 from collections import OrderedDict, deque
 
-from approach_perception import call_event_id
-
 
 TERMINAL = frozenset({"blocked", "arrived", "cancelled", "failed", "stop_unconfirmed"})
 
@@ -22,6 +20,31 @@ def finite(value):
 
 def fresh(value, maximum):
     return finite(value) and 0 <= value <= maximum
+
+
+def call_event_id(utterance):
+    """Return a stable audit id for one captured voice turn.
+
+    Only trusted capture identity fields participate.  Wall-clock receipt time
+    is deliberately excluded so replaying the same turn produces the same id.
+    Invalid/unbound input has no id instead of sharing a synthetic global id.
+    """
+    if not isinstance(utterance, dict) or not utterance.get("session_id") or not utterance.get("turn_id"):
+        return None
+    identity = {
+        "session_id": str(utterance["session_id"]),
+        "turn_id": str(utterance["turn_id"]),
+    }
+    for key in ("audio_instance_id", "speaker_turn_id"):
+        value = utterance.get(key)
+        if value is not None:
+            identity[key] = str(value)
+    for key in ("audio_start_sequence", "audio_end_sequence"):
+        value = utterance.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            identity[key] = value
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return "call-" + digest[:24]
 
 
 class ApproachError(ValueError):
@@ -37,7 +60,9 @@ ApproachControlError = ApproachError
 
 
 class ApproachController:
-    def __init__(self, perception, session, ros, motion, config=None, *, clock=time.monotonic, auto_run=True):
+    def __init__(self, perception, session, ros, motion, config=None, *, clock=time.monotonic, auto_run=True,
+                 fixed_goal_bearing=None):
+        self.fixed_goal_bearing = fixed_goal_bearing
         self.perception, self.session, self.ros, self.motion = perception, session, ros, motion
         self._motion_ros_online = getattr(ros, "motion_ros_online", None) or (
             lambda: ros.status().get("ros_online") is True)
@@ -57,6 +82,9 @@ class ApproachController:
         histories or TF lookups.  Keeping those out of the motion path avoids
         copying hundreds of camera headers while the robot is moving.
         """
+        if self._uses_vendor_target():
+            return self.ros.sensor_snapshot(include_transforms=False, include_histories=False,
+                                            cache_keys=("business", "vehicle", "odometry", "odom", "pose"))
         return self.ros.sensor_snapshot(include_transforms=False, include_histories=False)
 
     def _development_motion(self):
@@ -65,6 +93,22 @@ class ApproachController:
 
     def _uses_vendor_target(self):
         return (self._development_motion() or {}).get("perception_mode") == "vendor_polar"
+
+    def _vendor_target(self, *, since_mono):
+        """Read the factory target directly for FullPlan motion supervision."""
+        value = self.session.polar_target()
+        distance, age_ms = value.get("distance_m"), value.get("age_ms")
+        if value.get("valid") is not True or not finite(distance) or distance <= 0:
+            return {"available": False, "reason": "native_target_unavailable", "blocking_reasons": ["native_target_unavailable"]}
+        now = self.clock()
+        if (not finite(age_ms) or not 0 <= age_ms <= self.config.get("target_max_age_ms", 700)
+                or now - age_ms / 1000 < since_mono):
+            return {"available": False, "reason": "native_target_time_mismatch", "blocking_reasons": ["native_target_time_mismatch"]}
+        return {"available": True, "target": {
+            "source": "/audio_track/polar_target", "range_scope": "vendor_fullplan_polar_target",
+            "distance_m": distance, "age_ms": age_ms, "identity_verified": False,
+            "azimuth_deg": value.get("azimuth_deg"), "received_mono": value.get("received_mono"),
+        }}
 
     def _track_perception(self, lock_context):
         lock_context = copy.deepcopy(lock_context)
@@ -181,7 +225,7 @@ class ApproachController:
                     op["blocking_reasons"] = ["native_session_busy"]
                     self._finish(op, "blocked", "native_session_busy")
                 return self.snapshot(identifier)
-            status_method = getattr(self.perception, "status", None)
+            status_method = None if self._uses_vendor_target() else getattr(self.perception, "status", None)
             perception_status = status_method() if callable(status_method) else {}
             development = self._development_motion()
             if callable(status_method) and perception_status.get("motion_authorized") is not True and not development:
@@ -364,7 +408,8 @@ class ApproachController:
                 or track_mono < op["created_mono"] or abs(track_mono - received) > .3
                 or not finite(pose.get("received_mono")) or abs(pose["received_mono"] - received) > .3):
             raise ValueError("fixed_goal_sample_unavailable")
-        bearing = self.perception.fixed_goal_bearing(target, self.ros.head_sample(at_or_before=received))
+        project = self.fixed_goal_bearing or self.perception.fixed_goal_bearing
+        bearing = project(target, self.ros.head_sample(at_or_before=received))
         if not -90 < bearing < 90:
             raise ValueError("fixed_goal_outside_front_hemisphere")
         qx, qy, qz, qw = pose["quaternion"]
@@ -509,6 +554,8 @@ class ApproachController:
                 if op is None or op["state"] in TERMINAL:
                     return
                 state = op["state"]
+            if not self._uses_vendor_target() and self.auto_run:
+                self.perception.sample_for(3.)
             if state == "warming":
                 if self.clock() >= op["_warm_until"]:
                     with self.lock:
@@ -560,7 +607,7 @@ class ApproachController:
         fixed_goal = op["goal_mode"] == "fixed"
         needs_motion = True
         if vendor_target:
-            observation = self.perception.vendor_target(since_mono=op["created_mono"])
+            observation = self._vendor_target(since_mono=op["created_mono"])
         elif development:
             observation = self.perception.prelock_call(
                 copy.deepcopy(op["utterance"]), vendor_head_search=copy.deepcopy(op["_vendor_head_search"]))
@@ -692,10 +739,9 @@ class ApproachController:
                 return False
             if op["_preparation_attempted"] or not callable(method):
                 return True
-        status_method = getattr(self.perception, "status", None)
+        status_method = None if self._uses_vendor_target() else getattr(self.perception, "status", None)
         profile = status_method() if callable(status_method) else {}
-        if not self._uses_vendor_target() and (profile.get("profile_error")
-                or (profile.get("missing_calibration") and not self._development_motion())):
+        if profile.get("profile_error") or (profile.get("missing_calibration") and not self._development_motion()):
             return True  # acquire supplies the precise calibration failure without warming unused perception.
         with self.lock:
             if op["state"] != "acquiring":
@@ -864,7 +910,7 @@ class ApproachController:
         if native.get("last_error") or native.get("execution_state") == "error":
             self._request_stop(op, "native_session_error", "failed")
             return
-        observation = (self.perception.vendor_target(since_mono=op["created_mono"])
+        observation = (self._vendor_target(since_mono=op["created_mono"])
                        if vendor_target else self._track_perception(op["_lock_context"]))
         with self.lock:
             if op["state"] != "approaching":

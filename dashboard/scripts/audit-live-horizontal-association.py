@@ -193,7 +193,7 @@ def _idle(preflight, head, preparation_id=None, *, allow_charging_metadata_only=
 # Half a second is enough because each record carries bounded 1 s scan and
 # 1.5 s head callback histories. A larger JSON window delays evaluation until
 # otherwise fresh evidence has expired on the robot clock.
-OBSERVATIONS_PATH = "/api/approach/diagnostics/observations?seconds=0.5&latest_only=true"
+OBSERVATIONS_PATH = "/api/approach/diagnostics/observations?seconds=0.5&latest_only=true&sample=true"
 
 
 def _cached_observations(provider, value, previous_server_mono=None):

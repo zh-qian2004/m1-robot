@@ -23,6 +23,41 @@ class PerceptionDiagnosticsTest(unittest.TestCase):
             self.source, self.source, self.source, self.source.native_target,
             config={"profile": make_profile()}, clock=self.clock)
 
+    def test_history_worker_is_shared_expires_and_can_restart(self):
+        p = self.provider
+        self.addCleanup(p.close)
+        self.assertIsNone(p.thread)
+        self.assertFalse(p.status()["running"])
+        first_sample = threading.Event()
+        original = p.poll_once
+
+        def poll():
+            original()
+            first_sample.set()
+
+        p.poll_once = poll
+        p.sample_for(3.)
+        worker = p.thread
+        self.assertTrue(first_sample.wait(2))
+        self.assertTrue(p.history)
+        self.clock.value += 2.
+        p.sample_for(3.)
+        self.assertIs(p.thread, worker)
+        self.assertEqual(p.sample_until, self.clock() + 3.)
+        self.clock.value += 4.
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(p.thread)
+        self.assertEqual(p.status()["history_records"], 0)
+        self.assertEqual(p.search_vision(), {})
+        first_sample.clear()
+        p.sample_for(3.)
+        self.assertTrue(first_sample.wait(2))
+        self.assertIsNot(p.thread, worker)
+        self.assertFalse(p.close()["running"])
+        with self.assertRaises(RuntimeError):
+            p.sample_for(3.)
+
     def forbid_polling(self):
         for owner, name in ((self.source, "latest_tracks"), (self.source, "snapshot"),
                             (self.source, "sensor_snapshot"),
@@ -127,6 +162,18 @@ class PerceptionDiagnosticsTest(unittest.TestCase):
 
 @unittest.skipUnless(AVAILABLE, REASON)
 class PerceptionDiagnosticsApiTest(unittest.TestCase):
+    def test_preflight_is_idle_and_only_explicit_sampling_starts_history(self):
+        with mock.patch.object(main, "APPROACH_PERCEPTION", None):
+            self.assertFalse(main._perception_status()["running"])
+            self.assertIsNone(main.APPROACH_PERCEPTION)
+            with mock.patch("approach_perception.ApproachPerception") as factory:
+                provider = factory.return_value
+                asyncio.run(main.approach_diagnostic_observations())
+                provider.sample_for.assert_not_called()
+                asyncio.run(main.approach_diagnostic_observations(sample=True))
+                provider.sample_for.assert_called_once_with(3.)
+                factory.assert_called_once()
+
     def test_route_uses_worker_and_only_the_cache_provider(self):
         main_thread = threading.get_ident()
         def read(*, recent_seconds, latest_only):

@@ -703,23 +703,6 @@ class MotionState:
         return bool(speeds) and max(speeds) >= WHEEL_SPEED_THRESHOLD
 
     @classmethod
-    def _locomotion_active(cls, observation):
-        if cls._base_moving(observation):
-            return True
-        gait_type = observation.get("gait_type")
-        if observation.get("control_mode") == 1 and gait_type is not None and gait_type not in IDLE_GAITS:
-            return True
-        linear_velocity = observation.get("linear_velocity_x")
-        angular_rate = observation.get("angular_rate_z")
-        return (
-            isinstance(linear_velocity, (int, float))
-            and abs(float(linear_velocity)) >= LINEAR_VELOCITY_THRESHOLD
-        ) or (
-            isinstance(angular_rate, (int, float))
-            and abs(float(angular_rate)) >= ANGULAR_RATE_THRESHOLD
-        )
-
-    @classmethod
     def locomotion_mode(cls, observation):
         if cls._base_moving(observation):
             return "wheeled"

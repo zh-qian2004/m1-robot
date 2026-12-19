@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 
+from approach_person import call_event_id
 from head_search import closest_to_image_center
 from person_fusion import PersonFusion, _bearing_center, _bearing_interval, FusionUnavailable
 
@@ -24,31 +25,6 @@ CALL_EVENT_SCHEMA = "m1-call-event/v1"
 CALL_DIRECTION_SCHEMA = "m1-call-direction/v1"
 VISUAL_CENTER_TOLERANCE_DEG = 8.0
 VISUAL_CENTER_RETRY_TOLERANCE_DEG = 12.0
-
-
-def call_event_id(utterance):
-    """Return a stable audit id for one captured voice turn.
-
-    Only trusted capture identity fields participate.  Wall-clock receipt time
-    is deliberately excluded so replaying the same turn produces the same id.
-    Invalid/unbound input has no id instead of sharing a synthetic global id.
-    """
-    if not isinstance(utterance, dict) or not utterance.get("session_id") or not utterance.get("turn_id"):
-        return None
-    identity = {
-        "session_id": str(utterance["session_id"]),
-        "turn_id": str(utterance["turn_id"]),
-    }
-    for key in ("audio_instance_id", "speaker_turn_id"):
-        value = utterance.get(key)
-        if value is not None:
-            identity[key] = str(value)
-    for key in ("audio_start_sequence", "audio_end_sequence"):
-        value = utterance.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            identity[key] = value
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return "call-" + digest[:24]
 
 
 def bind_vision_capture_header(vision, sensors):
@@ -135,10 +111,9 @@ def _tf_matrix(value):
 
 class ApproachPerception:
     def __init__(self, vision_client, sound_client, ros_transport, native_target_provider,
-                 profile_path=None, config=None, *, motion_target_provider=None, clock=time.monotonic):
+                 profile_path=None, config=None, *, clock=time.monotonic):
         self.vision, self.sound, self.ros = vision_client, sound_client, ros_transport
         self.native_target_provider = native_target_provider
-        self.motion_target_provider = motion_target_provider or native_target_provider
         self.config, self.clock = dict(config or {}), clock
         self.interval = max(.05, min(.5, float(self.config.get("poll_seconds", .1))))
         self.history_seconds = max(2., min(30., float(self.config.get("history_seconds", 30.))))
@@ -148,6 +123,7 @@ class ApproachPerception:
         self.poll_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
+        self.sample_until = 0.
         self.closed = False
         self.history = deque(maxlen=math.ceil(self.history_seconds/self.interval)+10)
         self.profile_path = str(profile_path) if profile_path else None
@@ -178,24 +154,6 @@ class ApproachPerception:
                 "target_lock_verified": False, "native_target_lock_verified": False,
                 "native_target_evidence": None, "identity_verified": False, **extra}
 
-    def vendor_target(self, *, since_mono):
-        """Read the factory target directly for FullPlan motion supervision."""
-        if self.closed:
-            return self._unavailable("perception_closed")
-        value = self.motion_target_provider()
-        distance, age_ms = value.get("distance_m"), value.get("age_ms")
-        if value.get("valid") is not True or not _finite(distance) or distance <= 0:
-            return self._unavailable("native_target_unavailable")
-        now = self.clock()
-        if (not _finite(age_ms) or not 0 <= age_ms <= self.config.get("target_max_age_ms", 700)
-                or now - age_ms / 1000 < since_mono):
-            return self._unavailable("native_target_time_mismatch")
-        return {"available": True, "target": {
-            "source": "/audio_track/polar_target", "range_scope": "vendor_fullplan_polar_target",
-            "distance_m": distance, "age_ms": age_ms, "identity_verified": False,
-            "azimuth_deg": value.get("azimuth_deg"), "received_mono": value.get("received_mono"),
-        }}
-
     def fixed_goal_bearing(self, target, head):
         """Project a stationary factory target using the existing polar contract."""
         mapping = self.config.get("development_native_target") or {}
@@ -208,21 +166,25 @@ class ApproachPerception:
             raise ValueError("fixed_goal_polar_mapping_unavailable")
         return self._native_base_bearing(raw_angle, mapping, {"sensors": {"head": head}}, received, skew / 1000, {})
 
-    def start(self):
+    def sample_for(self, seconds):
+        """Extend a bounded history window. Concurrent readers share one poller."""
+        if not _finite(seconds) or not 0 < seconds <= 120:
+            raise ValueError("sampling duration must be in (0, 120] seconds")
         with self.lock:
-            if self.thread and self.thread.is_alive():
-                return self.status()
-            self.stop_event.clear()
-            self.closed = False
-            self.thread = threading.Thread(target=self._loop, name="approach-perception-history", daemon=True)
-            self.thread.start()
-        return self.status()
+            if self.closed:
+                raise RuntimeError("perception_closed")
+            self.sample_until = max(self.sample_until, self.clock() + seconds)
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._loop, name="approach-perception-history", daemon=True)
+                self.thread.start()
 
     def close(self):
-        self.closed = True
-        self.stop_event.set()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3.)
+        with self.lock:
+            self.closed = True
+            self.stop_event.set()
+            thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.)
         with self.lock:
             self.history.clear()
             self.last_result = self._unavailable("perception_closed")
@@ -230,10 +192,17 @@ class ApproachPerception:
 
     def _loop(self):
         while not self.stop_event.is_set():
-            started = self.clock()
+            with self.lock:
+                started = self.clock()
+                if started >= self.sample_until:
+                    # Release the worker and its scan history atomically with renewal.
+                    self.thread = None
+                    self.history.clear()
+                    self.last_poll_mono = None
+                    self.poll_errors.clear()
+                    self.last_result = self._unavailable("perception_idle")
+                    return
             self.poll_once()
-            # The configured period includes upstream work. Adding a full
-            # period after each HTTP read needlessly drops sensor observations.
             self.stop_event.wait(max(0., self.interval-(self.clock()-started)))
 
     def poll_once(self):

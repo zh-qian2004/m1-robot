@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import Future
 
-from head_search import HeadSearchCancelled
+from head_tracking import HeadSearchCancelled
 
 LOG = logging.getLogger("dashboard.head_tracking.ros")
 

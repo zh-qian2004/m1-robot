@@ -20,7 +20,6 @@ from audio_monitor import AudioMonitor
 from camera_stream import CameraStream
 from approach_head_follow import ApproachHeadFollow
 from approach_person import ApproachController, ApproachError
-from approach_perception import ApproachPerception, bind_vision_capture_header
 from approach_route import audit_geometric_route
 from approach_ros import ApproachRosTransport
 from interaction_ros import VendorInteractionSessionTransport
@@ -87,8 +86,8 @@ HEAD_TRACKING = HeadTrackingController(
     HeadTrackingRosTransport(submission_lock=BASE_GATE_LOCK), _head_tracking_observation,
     STORE.audio_source_localization,
     visual_target=STORE.audio_visual_target,
-    search_vision=lambda: APPROACH_PERCEPTION.search_vision(),
-    visual_aim=lambda evidence: APPROACH_PERCEPTION.visual_aim(evidence),
+    search_vision=lambda: _sampling_perception().search_vision(),
+    visual_aim=lambda evidence: _perception().visual_aim(evidence),
     head_move=lambda **kwargs: HEAD_COMMAND.move(**kwargs),
     search_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("pitch_command_deg", 0.),
     search_feedback_pitch=CONFIG.get("person_approach", {}).get("head_search", {}).get("expected_feedback_pitch_deg"),
@@ -105,13 +104,50 @@ APPROACH_SESSION = VendorInteractionSessionTransport(
     follow_observer=(lambda data: APPROACH_HEAD_FOLLOW.observe(data))
     if VISUAL_HEAD_CONFIG.get("enabled") is True else None,
 )
-APPROACH_PERCEPTION = ApproachPerception(
-    VISION, SOUND_LOCALIZATION, APPROACH_ROS, STORE.audio_visual_target,
-    profile_path=ROOT / APPROACH_CONFIG.get("calibration_path", "data/approach-calibration.json"),
-    config=APPROACH_CONFIG,
-    motion_target_provider=APPROACH_SESSION.polar_target,
-)
-APPROACH = ApproachController(APPROACH_PERCEPTION, APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG)
+APPROACH_PROFILE = ROOT / APPROACH_CONFIG.get("calibration_path", "data/approach-calibration.json")
+APPROACH_PERCEPTION = None
+_PERCEPTION_LOCK = threading.Lock()
+
+
+def _perception():
+    """Create the optional local observer once, without starting its poller."""
+    global APPROACH_PERCEPTION
+    with _PERCEPTION_LOCK:
+        if APPROACH_PERCEPTION is None:
+            from approach_perception import ApproachPerception
+            APPROACH_PERCEPTION = ApproachPerception(
+                VISION, SOUND_LOCALIZATION, APPROACH_ROS, STORE.audio_visual_target,
+                profile_path=APPROACH_PROFILE, config=APPROACH_CONFIG)
+        return APPROACH_PERCEPTION
+
+
+def _sampling_perception():
+    # Only active readers renew the history. Do not keep polling for the full
+    # search timeout when a person is found immediately or search is cancelled.
+    provider = _perception()
+    provider.sample_for(3.)
+    return provider
+
+
+def _perception_status():
+    # Preflight is also used by the UI. Reading it must not activate diagnostics.
+    if APPROACH_PERCEPTION is not None:
+        return APPROACH_PERCEPTION.status()
+    try:
+        profile_id = json.loads(APPROACH_PROFILE.read_text(encoding="utf-8")).get("profile_id")
+        error = None
+    except (OSError, ValueError, AttributeError) as exc:
+        profile_id, error = None, str(exc)
+    return {"running": False, "ready": False, "closed": False, "history_records": 0,
+            "profile_id": profile_id, "profile_path": str(APPROACH_PROFILE), "profile_error": error,
+            "blocking_reasons": ["perception_profile_invalid" if error else "perception_idle"]}
+
+
+_DEVELOPMENT = APPROACH_CONFIG.get("development_motion") or {}
+_VENDOR_POLAR = _DEVELOPMENT.get("enabled") is True and _DEVELOPMENT.get("perception_mode") == "vendor_polar"
+APPROACH = ApproachController(
+    None if _VENDOR_POLAR else _perception(), APPROACH_SESSION, APPROACH_ROS, MOTION, APPROACH_CONFIG,
+    fixed_goal_bearing=lambda target, head: _perception().fixed_goal_bearing(target, head))
 BASE_CONTROL_LOCK = threading.RLock()
 HEAD_COMMAND = HeadCommand(
     AUDIT,
@@ -179,6 +215,7 @@ def _search_cancelled(epoch):
 
 def _search_head(epoch):
     _check_base_gate(epoch)
+    _sampling_perception()
     token = SOUND_GAZE.yield_head(19)
     try:
         return HEAD_TRACKING.search_once(timeout=18, vendor_timeout=6,
@@ -322,6 +359,7 @@ async def _sound_gaze_speaker_events():
 
 @asynccontextmanager
 async def lifespan(_):
+    global APPROACH_PERCEPTION
     SYSTEM.start()
     ROS.start()
     MOTION.start()
@@ -336,7 +374,6 @@ async def lifespan(_):
     if APPROACH_HEAD_FOLLOW is not None:
         APPROACH_HEAD_FOLLOW.start()
     APPROACH_SESSION.start()
-    APPROACH_PERCEPTION.start()
     speaker_events_task = asyncio.create_task(_sound_gaze_speaker_events(), name="dashboard-speaker-gaze")
     state_broadcast_task = asyncio.create_task(_state_broadcast_loop(), name="dashboard-state-broadcast")
     LOG.info("Dashboard started on %s:%d (motion control enabled)", CONFIG["host"], CONFIG["port"])
@@ -354,7 +391,10 @@ async def lifespan(_):
         else:
             await asyncio.to_thread(APPROACH.close)
         await asyncio.to_thread(APPROACH_SESSION.close)
-        APPROACH_PERCEPTION.close()
+        if APPROACH_PERCEPTION is not None:
+            await asyncio.to_thread(APPROACH_PERCEPTION.close)
+            if _VENDOR_POLAR:
+                APPROACH_PERCEPTION = None
         await asyncio.to_thread(APPROACH_ROS.close)
         await asyncio.to_thread(SOUND_GAZE.close)
         SOUND_LOCALIZATION.stop()
@@ -638,11 +678,14 @@ async def approach_status(operation_id: str | None = None):
 
 
 @app.get("/api/approach/diagnostics/observations")
-async def approach_diagnostic_observations(seconds: float = 2., latest_only: bool = False):
-    """Read existing perception metadata; never polls or prepares hardware."""
+async def approach_diagnostic_observations(seconds: float = 2., latest_only: bool = False, sample: bool = False):
+    """Read cached metadata. Explicit sampling renews a short window without moving hardware."""
     try:
+        provider = await asyncio.to_thread(_perception)
+        if sample and .5 <= seconds <= 3.:
+            provider.sample_for(3.)
         return await asyncio.to_thread(
-            APPROACH_PERCEPTION.diagnostic_observations,
+            provider.diagnostic_observations,
             recent_seconds=seconds, latest_only=latest_only)
     except ValueError as error:
         return JSONResponse(status_code=422, content={"error": str(error)})
@@ -658,7 +701,7 @@ async def approach_resolve(payload: ApproachResolveRequest):
             "movement_requested": False,
             "movement_started": False,
         })
-    return await asyncio.to_thread(APPROACH_PERCEPTION.resolve_call, payload.utterance)
+    return await asyncio.to_thread(_perception().resolve_call, payload.utterance)
 
 
 @app.post("/api/approach/direction")
@@ -673,7 +716,7 @@ async def approach_direction(payload: ApproachResolveRequest):
             "movement_started": False,
             "head_command_requested": False,
         })
-    return await asyncio.to_thread(APPROACH_PERCEPTION.resolve_sound_direction, payload.utterance)
+    return await asyncio.to_thread(_perception().resolve_sound_direction, payload.utterance)
 
 
 @app.post("/api/approach/prelock")
@@ -698,11 +741,12 @@ async def approach_prelock(payload: ApproachResolveRequest):
     preparation = None
     try:
         preparation = await asyncio.to_thread(APPROACH_SESSION.prepare_perception, timeout=2)
+        _sampling_perception()
         # The producer must publish a frame newer than the enable response.
         await asyncio.sleep(.8)
         _check_base_gate(epoch)
         result = await asyncio.to_thread(
-            APPROACH_PERCEPTION.prelock_call, payload.utterance,
+            _perception().prelock_call, payload.utterance,
             vendor_head_search=head_search)
         result["vendor_head_search"] = copy.deepcopy(head_search)
         result["vendor_preparation"] = copy.deepcopy(preparation)
@@ -725,7 +769,7 @@ async def approach_prelock(payload: ApproachResolveRequest):
 @app.get("/api/approach/preflight")
 async def approach_preflight():
     # Inspection only: never starts a vendor interaction session or moves a base.
-    return {"controller": APPROACH.snapshot(), "perception": APPROACH_PERCEPTION.status(),
+    return {"controller": APPROACH.snapshot(), "perception": await asyncio.to_thread(_perception_status),
             "sensors": await asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_histories=False),
             "ros": await asyncio.to_thread(APPROACH_ROS.status), "native_session": APPROACH_SESSION.snapshot(),
             "visual_head_follow": APPROACH_HEAD_FOLLOW.snapshot() if APPROACH_HEAD_FOLLOW else None,
@@ -739,8 +783,8 @@ async def approach_route_audit(stop_distance_m: float = 1.2):
         APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False
     )
     return audit_geometric_route(
-        APPROACH_PERCEPTION.snapshot(), sensors,
-        APPROACH_PERCEPTION.profile.get("geometric_motion_route") or {},
+        _perception().snapshot(), sensors,
+        _perception().profile.get("geometric_motion_route") or {},
         stop_distance_m=stop_distance_m,
     )
 
@@ -758,14 +802,14 @@ async def approach_route_audit_for_call(payload: ApproachRouteAuditRequest):
             "movement_authorized": False,
             "blocking_reasons": ["approach_busy"],
         })
-    resolved = await asyncio.to_thread(APPROACH_PERCEPTION.resolve_call, payload.utterance)
+    resolved = await asyncio.to_thread(_perception().resolve_call, payload.utterance)
     sensors = await asyncio.to_thread(
         APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False
     )
     association = resolved.get("association") if isinstance(resolved, dict) else None
     result = audit_geometric_route(
         association, sensors,
-        APPROACH_PERCEPTION.profile.get("geometric_motion_route") or {},
+        _perception().profile.get("geometric_motion_route") or {},
         stop_distance_m=payload.stop_distance_m,
         call_event_id=resolved.get("call_event_id") if isinstance(resolved, dict) else None,
     )
@@ -818,6 +862,7 @@ async def approach_calibration_sample():
         asyncio.to_thread(SOUND_LOCALIZATION.snapshot),
     )
     sensors = await asyncio.to_thread(APPROACH_ROS.sensor_snapshot, include_transforms=False, include_histories=False)
+    from approach_perception import bind_vision_capture_header
     bound_vision = bind_vision_capture_header(tracks[1], sensors)
     sensors = _compact_approach_calibration_sensors(sensors)
     return {"server_mono": time.monotonic(), "server_time_ms": time.time()*1000,
@@ -900,13 +945,16 @@ def _start_approach(payload, actor, control_epoch=None, vendor_head_search=None)
             raise ApproachError("motion_busy", "已有运动任务正在执行。")
         # Release persistent HeadOnly before FullPlan. Sound gaze continues
         # during caller acquisition and yields when FullPlan actually starts.
-        sensors = APPROACH_ROS.sensor_snapshot(include_transforms=False, include_histories=False)
+        sensors = APPROACH_ROS.sensor_snapshot(include_transforms=False, include_histories=False,
+                                               cache_keys=("business",))
         business = sensors.get("business", {})
         if (business.get("is_on_car") in (1, True)
                 and business.get("is_on_charger") in (0, False)
                 and business.get("is_charging") in (0, False)):
             HEAD_TRACKING.yield_head(30)
         _check_base_gate(control_epoch)
+        if not _VENDOR_POLAR:
+            _sampling_perception()
         return APPROACH.start(
             payload.utterance, payload.stop_distance_m, payload.client_request_id,
             payload.reason, actor, vendor_head_search=vendor_head_search, fixed_goal=payload.fixed_goal)

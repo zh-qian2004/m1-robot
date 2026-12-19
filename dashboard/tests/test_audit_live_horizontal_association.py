@@ -64,7 +64,8 @@ class AuditLiveHorizontalAssociationTest(unittest.TestCase):
 
 class ProductionGeometryAuditTest(unittest.TestCase):
     def setUp(self):
-        from approach_replay_bridge import Clock, ExternalSources
+        from approach_replay_bridge import Clock
+        from experimental_approach_replay import ExternalSources
         self.clock = Clock()
         self.clock.value = 100.
         self.profile = json.loads((ROOT/"dashboard/data/approach-calibration.json").read_text(encoding="utf-8"))

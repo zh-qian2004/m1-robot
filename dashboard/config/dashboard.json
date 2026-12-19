@@ -68,7 +68,6 @@
       "scope": "single_static_caller_front_hemisphere",
       "perception_mode": "vendor_polar",
       "backend": "vendor_fullplan",
-      "requires_native_target_lock": true,
       "allow_fullplan_target_acquisition_probe": true,
       "allow_relaxed_visual_lidar_probe": true,
       "allow_visual_lidar_runtime_lock": true,
