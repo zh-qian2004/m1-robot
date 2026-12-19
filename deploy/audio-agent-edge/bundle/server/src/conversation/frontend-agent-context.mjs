@@ -11,6 +11,10 @@ const assistantLimit = /^\d+$/.test(assistantLimitSetting) ? Number(assistantLim
 const MAX_ASSISTANT_CHARS = Number.isInteger(assistantLimit) && assistantLimit >= 4000 && assistantLimit <= 6000
   ? assistantLimit : 4000
 const MAX_RECENT_CHARS = 3500
+// Only the packaged M1 rules have instruction authority. Session profiles stay persona-only.
+const robotRules = config.frontendProfile.name === 'm1-robot'
+  ? readFileSync(new URL('../../../examples/m1-robot/profile/ROBOT.md', import.meta.url), 'utf8').trim()
+  : ''
 
 function clean(value) {
   return String(value || '').replace(/\s+/g, ' ').trim()
@@ -88,7 +92,8 @@ export function loadFrontendPrompt() {
     'utf8',
   ).trim()
   if (!content) throw new Error(`${PROMPT_FILE} must not be empty`)
-  return [...content].slice(0, MAX_PROMPT_CHARS).join('')
+  const prompt = [...content].slice(0, MAX_PROMPT_CHARS).join('')
+  return robotRules ? [prompt, robotRules].join('\n\n') : prompt
 }
 
 export function loadAssistantProfile() {

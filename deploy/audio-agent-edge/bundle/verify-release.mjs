@@ -61,17 +61,24 @@ if (!approachIntent.includes('approachCallerForTurn')
 const actionSpeechConstraint = '立即调用动作工具。当动作需要明显等待时，可用自然且极短的表达告知用户。'
 const robotTools = await readReleaseFile('examples/m1-robot/robot-tools.mjs')
 const assistantProfile = await readReleaseFile('examples/m1-robot/profile/ASSISTANT.md')
+const robotRules = await readReleaseFile('examples/m1-robot/profile/ROBOT.md')
+if (!assistantProfile.includes('小麦') || [...assistantProfile.trim()].length > 4000
+  || /\bm1_\w+|spawn_thinking/.test(assistantProfile)) {
+  throw new Error('M1 persona must fit the default profile limit and exclude tool routing')
+}
+for (const name of ['m1_stop', 'm1_emergency_stop', 'm1_approach_caller', 'cancel_agent_task']) {
+  if (!robotRules.includes(name)) throw new Error(`Missing M1 routing rule for ${name}`)
+}
 if (!robotTools.includes("tool('m1_execute_sequence'")
   || !robotTools.includes("name === 'm1_execute_sequence'")
   || !robotTools.includes('禁止拆成多个 m1_execute_action')
   || !robotTools.includes('move_forward、move_backward')
   || !robotTools.includes("sequenceSchema, 'none'")
-  || !robotTools.includes('Number(args.duration_ms) || this.maxMoveMs')
-  || !assistantProfile.includes('必须只调用一次 `m1_execute_sequence`')) {
+  || !robotTools.includes('Number(args.duration_ms) || this.maxMoveMs')) {
   throw new Error('M1 serial action sequence tool is not present in the release')
 }
-if (!robotTools.includes(actionSpeechConstraint) || !assistantProfile.includes(actionSpeechConstraint)
-  || robotTools.includes('好，我现在执行') || assistantProfile.includes('好，我先找一下你')) {
+if (!robotTools.includes(actionSpeechConstraint)
+  || robotTools.includes('好，我现在执行') || robotRules.includes('好，我先找一下你')) {
   throw new Error('M1 actions must use the non-scripted speech constraint')
 }
 const wakeWord = await readReleaseFile('examples/m1-robot/wake-word.mjs')

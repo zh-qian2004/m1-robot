@@ -333,7 +333,13 @@ export class SpeakerTurnStore {
       const failure = results.find(item => item.status === 'failed')
       if (failure) return { ...base, status: 'unavailable', reason: 'recognition_failed' }
       const diagnostic = bestScore || results.at(-1)
-      return { ...base, status: 'unknown', reason: diagnostic.reason || diagnostic.status }
+      const candidates = new Set(results.map(item => item.candidate_id).filter(Boolean))
+      const unknown = { ...base, status: 'unknown', reason: diagnostic.reason || diagnostic.status }
+      if (candidates.size === 1 && !base.subsequent_registrations.length) {
+        unknown.candidate_id = [...candidates][0]
+        unknown.candidate_note = '临时声纹编号仅供比较不同轮次，不能确认姓名或用于锁定说话人。'
+      }
+      return unknown
     }
     if (this.ready && this.now() - (selected.end ?? selected.start) < this.settleMs) {
       return { ...base, status: 'pending', reason: 'processing', retry_after_ms: 500 }

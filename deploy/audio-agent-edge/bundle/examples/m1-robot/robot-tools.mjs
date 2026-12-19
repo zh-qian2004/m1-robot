@@ -631,7 +631,7 @@ export class M1RobotTools {
             turn_id: { type: 'string', minLength: 1, maxLength: 200, description: '可省略，使用当前轮次；指定时必须是这句自我介绍的准确轮次。' },
           }, required: ['display_name'], additionalProperties: false,
         }, 'auto', 1),
-        tool('m1_get_speaker', '查询某个语音轮次实际是谁在说话，例如“我是谁、刚才是谁说的、上一句声纹分数多少”。它不查询持续生效的只听/锁定目标；“现在只听谁、锁定谁”必须用 m1_get_listening_target。current 查询当前提问者，previous 查询上一句话，turn_id 精确指定，search 查历史原话。工具内部已限时等待；pending/unavailable 时不要轮询，verified 才确认姓名。分数是声纹相似度，不是身份正确概率。', {
+        tool('m1_get_speaker', '查询某个语音轮次实际是谁在说话，例如“我是谁、刚才是谁说的、上一句声纹分数多少”。它不查询持续生效的只听/锁定目标；“现在只听谁、锁定谁”必须用 m1_get_listening_target。current 查询当前提问者，previous 查询上一句话，turn_id 精确指定，search 查历史原话，查数数的人时加 subject=counting。追问上次身份查询的分数用 last_query，按返回的 confidence 和 threshold 报告，缺值时说明无可用数值。工具内部已限时等待；pending/unavailable 时不要轮询，verified 才确认姓名。分数是声纹相似度，不是身份正确概率。', {
           type: 'object',
           properties: {
             target: { type: 'string', enum: ['current', 'previous', 'search', 'last_query'], default: 'current' },
@@ -648,7 +648,7 @@ export class M1RobotTools {
             subject: { type: 'string', enum: ['counting'] },
           }, additionalProperties: false,
         }, 'auto', 1),
-        tool('m1_manage_speaker', '管理声纹音频档案。用户明确说“记住/注册/重新录我的声音”时用 enroll；这会启动多段语音采集，不等同于“我叫小明”，后者使用 m1_bind_speaker_identity。enroll 需提供 display_name，必须等返回 active=true 才说采集已开始，不能提前宣称注册成功。cancel_enrollment 取消采集；list 列出档案；delete 删除指定 ID。不要用本工具设置只听目标或查询当前说话人。', {
+        tool('m1_manage_speaker', '管理声纹音频档案。用户明确说“记住/注册/重新录我的声音”时用 enroll；这会启动多段语音采集，不等同于“我叫小明”，后者使用 m1_bind_speaker_identity。enroll 需提供 display_name，必须等返回 active=true 才说采集已开始，再请用户分几段自然说话，累计约 8～12 秒。采集期间的朗读和数数是样本，不重复注册。等自动完成后才能确认注册成功。cancel_enrollment 取消采集；list 列出档案；delete 删除指定 ID。不要用本工具设置只听目标或查询当前说话人。', {
           type: 'object',
           properties: {
             action: { type: 'string', enum: ['enroll', 'cancel_enrollment', 'list', 'delete'] },
@@ -676,13 +676,13 @@ export class M1RobotTools {
     definitions.splice(3, 0, ...vehicleTools)
     if (this.safeActionIds.length) {
       definitions.splice(3, 0,
-        tool('m1_execute_action', `${ACTION_ACK}仅执行一个非移动、非小车、非靠近的预编排动作，例如挥手、点头或手臂复位。方向移动必须用 m1_move；靠近用户必须用 m1_approach_caller；上下小车、回充和驶离充电桩必须用对应专用工具。若同一句话要求两个或更多动作按顺序执行，必须只调用一次 m1_execute_sequence。工具返回 completion_confirmed=false 时只能说动作已开始，不能说已经完成。`, actionSchema))
+        tool('m1_execute_action', `${ACTION_ACK}仅执行一个非移动、非小车、非靠近的预编排动作，例如挥手、点头或手臂复位。方向移动必须用 m1_move；靠近用户必须用 m1_approach_caller；上下小车、回充和驶离充电桩必须用对应专用工具。若同一句话要求两个或更多动作按顺序执行，必须只调用一次 m1_execute_sequence。工具返回 completion_confirmed=false 时不能声称完成，是否开始以实际观测为准。`, actionSchema))
       definitions.splice(4, 0,
         tool('m1_execute_sequence', `${ACTION_ACK}用户在同一句话中要求两个或更多动作按“先、再、然后、最后”或给定列表顺序执行时，必须只调用一次本工具，按原顺序填写 steps；禁止拆成多个 m1_execute_action 或 m1_move，也禁止并行调用。支持两个到八个已启用动作，并支持 move_forward、move_backward、strafe_left、strafe_right 等有限时长移动步骤。只有前一步确认完成才启动下一步；任一步失败就终止剩余动作；用户要求停止时取消当前及剩余步骤。例如“先前进，再后退”应提交 move_forward、move_backward 两步；“先挥手，再把手臂复位”应提交 wave_hand、hand_reset 两步。序列受理后不要再调用任何动作工具补做步骤。`, sequenceSchema, 'none', 1))
     }
     if (this.moveDirections.length) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_move', `${ACTION_ACK}普通方向移动直接调用本工具，不要预先调用 m1_get_vehicle_status 或 m1_get_state；本工具内部完成充电和在车模式安全预检查。用户明确要求前进或后退多少米时填写 distance_m，Dashboard 按左右轮累计里程增量闭环停止；当前计数到米的比例仍待实车标定。横移不支持 distance_m，继续按 duration_ms 限时停止。厂商受理后立即返回；completion_confirmed=false 时只能说已开始运动。步态模式下轮速为 0 不是失败。`, {
+        tool('m1_move', `${ACTION_ACK}用于有限时长的前进、后退、横移和转向。返回 robot_charging 时说明移动未执行，需先离桩。用户明确要求前进或后退多少米时填写 distance_m，Dashboard 按左右轮累计里程增量闭环停止；当前计数到米的比例仍待实车标定。横移不支持 distance_m，继续按 duration_ms 限时停止。厂商受理后立即返回；受理不代表已观测到运动或完成。步态模式下轮速为 0 不是失败。`, {
           type: 'object',
           properties: {
             direction: { type: 'string', enum: this.moveDirections },
@@ -696,7 +696,7 @@ export class M1RobotTools {
     }
     if (this.speakers) {
       definitions.splice(this.safeActionIds.length ? 4 : 3, 0,
-        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。当前实验室 V2 假定静止呼叫者位于机器人前半球、相机已朝向说话人；工具绑定本轮指令，优先确认当前画面中最靠近中心的人，再用视觉和雷达确定位置，使用厂家 FullPlan 靠近。若厂家头部接管明确失败但视觉仍看到单人，则按人物在画面左/中/右执行一次有限的厂家左移/前进/右移动作，保证初版产生实际运动；该降级动作不声称精确到达，也绝不静默退回固定向前。按工具实际结果简短反馈。失败时只说明 failure_message 给出的原因，缺少具体原因就明确说尚未确认；禁止猜测路径规划失败、空间不足或障碍物。`, {
+        tool('m1_approach_caller', `${ACTION_ACK}用户说“过来”“靠近我”“到我这里来”或明确同义表达时直接调用。接单最多简短回应一次，中途仅在被问时报告进度。收到最终播报指令时照给出的结果句说一次。实验室场景为前半球内一名静止呼叫者。由厂家视觉提供目标，FullPlan 负责跟踪、规划和到达判断。绝不静默退回固定向前。searching 表示正在确认目标，preparing 表示已看到人、正在准备。只有 moving 表示已观测到移动，arrived 且确认完成才能说已到达。失败时只说明 failure_message 给出的原因，缺少具体原因就明确说尚未确认；禁止猜测路径规划失败、空间不足或障碍物。`, {
           type: 'object',
           properties: {
             reason: { type: 'string', maxLength: 200 },
