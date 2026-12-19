@@ -1,23 +1,10 @@
 """Synthetic-only opt-in SRP weak activity and stricter spatial admission tests."""
-import wave
 
 import numpy as np
 import pytest
 
 from localization.dsp import Localizer
-from localization.noise_profile import build_profile_from_wav
-from test_localization_srp_consistency import pcm_for
-from test_localization_srp_integration import model
-
-
-@pytest.fixture(scope="module")
-def quiet_profile(tmp_path_factory):
-    path = tmp_path_factory.mktemp("srp-weak") / "ambient.wav"
-    quiet = np.random.default_rng(119).integers(-6, 7, (24 * 1024, 6), dtype=np.int16)
-    with wave.open(str(path), "wb") as target:
-        target.setparams((6, 2, 16000, 0, "NONE", "not compressed"))
-        target.writeframes(quiet.astype("<i2").tobytes())
-    return build_profile_from_wav(path)
+from m1_localization_test_fixtures import pcm_for, streaming_srp_model as model
 
 
 def config(profile, **overrides):

@@ -7,12 +7,16 @@ import pytest
 
 from localization.dsp import Localizer
 from localization.service import LocalizationService
+from m1_audio_test_fixtures import (
+    FakeLocalizationCapture as FakeCapture,
+    FakeSpeakerProvider as FakeProvider,
+    LocalizationClock as Clock,
+    speaker_config as config,
+    speaker_frame as frame,
+)
+from m1_localization_test_fixtures import fusion_fingerprint as fingerprint, fusion_signal as signal
 from shared_audio_window import LOOPBACK, WINDOW_SAMPLES, SharedAudioWindow, SharedWindowReceiver
 from speaker_identity import SpeakerIdentityService
-from test_localization_fusion_integration import fingerprint, signal
-from test_localization_service import Clock, FakeCapture
-from test_localization_srp_weak_signal import quiet_profile
-from test_speaker_identity import FakeProvider, config, frame
 
 
 @pytest.mark.asyncio

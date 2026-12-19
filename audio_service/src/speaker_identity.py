@@ -168,7 +168,7 @@ class SpeakerIdentityService:
         self.localized_candidate_threshold = float(
             cfg.get("localized_candidate_threshold", 0.40)
         )
-        self.min_margin = float(cfg.get("min_margin", 0.04))
+        self.binding_min_margin = float(cfg.get("binding_min_margin", cfg.get("min_margin", 0.04)))
         self.min_snr_db = max(0.0, float(cfg.get("min_snr_db", 8.0)))
         self.max_clip_ratio = min(1.0, max(0.0, float(cfg.get("max_clip_ratio", 0.01))))
         self.evidence_max_gap_ms = max(0, int(cfg.get("evidence_max_gap_ms", 5000)))
@@ -227,6 +227,9 @@ class SpeakerIdentityService:
         self._listening_target_id: Optional[str] = None
         self._listening_gate_counts: Counter = Counter()
         self.learning = SpeakerLearning(cfg.get("learning", {}))
+        self._candidate_path = self.registry_path.with_suffix(".candidates.json")
+        self._candidate_writer = None
+        self._candidate_expiry = None
         self.enrollment: Optional[Enrollment] = None
 
         self.total_frames = 0
@@ -301,6 +304,16 @@ class SpeakerIdentityService:
             self._load_listening_target()
             loop = asyncio.get_running_loop()
             self.model = await loop.run_in_executor(self.executor, self.provider.load)
+            self._candidate_model = {"provider": self.model.get("provider"),
+                                     "dimension": self.model.get("dimension"),
+                                     "path": str(self.model_path)}
+            if self.learning.config["enabled"] and self.learning.config["auto_register"]:
+                try:
+                    self.learning.restore(self._candidate_path, self._candidate_model)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    LOG.exception("Could not restore temporary speaker candidates")
+                    self.learning.candidates.clear()
+                self._schedule_candidate_save()
             self.ready = True
             self.phase = "ready"
             self.last_error = None
@@ -317,6 +330,33 @@ class SpeakerIdentityService:
             LOG.exception("说话人模型加载失败")
             return False
 
+    def _schedule_candidate_save(self):
+        if self._candidate_expiry is not None:
+            self._candidate_expiry.cancel()
+            self._candidate_expiry = None
+        if self.learning.candidates:
+            oldest = min(item["updated_at"] for item in self.learning.candidates.values())
+            delay = oldest + self.learning.config["candidate_ttl_seconds"] - time.time()
+            self._candidate_expiry = asyncio.get_running_loop().call_later(
+                max(0.1, delay), self._expire_candidates)
+        if self.learning.dirty and (self._candidate_writer is None or self._candidate_writer.done()):
+            self._candidate_writer = asyncio.create_task(self._save_candidates())
+
+    def _expire_candidates(self):
+        self.learning.expire(time.time())
+        self._schedule_candidate_save()
+
+    async def _save_candidates(self):
+        while self.learning.dirty:
+            self.learning.dirty = False
+            try:
+                await asyncio.to_thread(self.learning.save, self._candidate_path,
+                                        self._candidate_model, self.learning.candidates.copy())
+            except (OSError, ValueError, TypeError):
+                self.learning.dirty = True
+                LOG.exception("Could not save temporary speaker candidates")
+                return
+
     async def stop(self) -> None:
         if self._enrollment_finish_task is not None:
             self._enrollment_finish_task.cancel()
@@ -328,6 +368,10 @@ class SpeakerIdentityService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._inference_tasks.clear()
+        if self._candidate_expiry is not None:
+            self._candidate_expiry.cancel()
+        if self._candidate_writer is not None:
+            await self._candidate_writer
         self._binding_turns.clear()
         self._binding_claims.clear()
         self.ready = False
@@ -521,7 +565,7 @@ class SpeakerIdentityService:
                 return "ambiguous_identity"
             if score > min(float(self.learning.config["unknown_max_score"]), threshold - 0.05):
                 return "ambiguous_identity"
-        elif score < threshold or margin < self.min_margin:
+        elif score < threshold or margin < self.binding_min_margin:
             return "ambiguous_identity"
         return None
 
@@ -1134,7 +1178,6 @@ class SpeakerIdentityService:
         *,
         threshold_override: Optional[float] = None,
         target_id: Optional[str] = None,
-        require_margin: bool = True,
     ):
         ranked = sorted(
             ((_cosine(embedding, profile["embedding"]), profile) for profile in self.profiles.values()),
@@ -1156,11 +1199,8 @@ class SpeakerIdentityService:
             if threshold_override is not None
             else best.get("threshold", self.threshold)
         )
-        reason = None
-        if best_score < threshold:
-            reason = "low_score"
-        elif require_margin and margin < self.min_margin:
-            reason = "low_margin"
+        # Report the gap for diagnostics and profile writes only.
+        reason = "low_score" if best_score < threshold else None
         return best, best_score, margin, threshold, reason
 
     def _offer_near_end_window(self, frame: AudioFrame, acoustic_state: str) -> None:
@@ -1266,7 +1306,6 @@ class SpeakerIdentityService:
                     embedding,
                     threshold_override=self.localized_candidate_threshold,
                     target_id=self._listening_target_id,
-                    require_margin=False,
                 )
                 accepted = bool(best) and reason is None
                 self._last_shared_identity = self._publish_raw({
@@ -1399,9 +1438,13 @@ class SpeakerIdentityService:
                     after_last_voice_ms = (ready_at - last_voice_at) * 1000.0
                     self._final_after_last_voice_ms.append(after_last_voice_ms)
                     payload["final_after_last_voice_ms"] = round(after_last_voice_ms, 3)
-                await self._publish(payload)
+                # Keep known-speaker results ahead of any profile update or disk I/O.
+                if verified:
+                    await self._publish(payload)
+                learned = None
                 if self.enrollment is None:
                     previous_profiles = copy.deepcopy(self.profiles)
+                    previous_candidates = self.learning.candidates.copy()
                     try:
                         learned = self.learning.observe(
                             self.profiles, embedding, best_id=best.get("speaker_id"),
@@ -1417,11 +1460,19 @@ class SpeakerIdentityService:
                         )
                         if learned:
                             self._save_profiles()
-                            await self._publish(learned)
+                        if self.learning.last_candidate_id:
+                            payload["candidate_id"] = self.learning.last_candidate_id
+                        self._schedule_candidate_save()
                     except Exception as exc:
                         self.profiles = previous_profiles
+                        self.learning.candidates = previous_candidates
+                        learned = None
                         LOG.exception("speaker learning failed turn=%s", turn_id)
                         await self._publish({"type": "speaker.learning.failed", "error": str(exc)})
+                if not verified:
+                    await self._publish(payload)
+                if learned:
+                    await self._publish(learned)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1599,7 +1650,8 @@ class SpeakerIdentityService:
                 "vad_snr_db": self.vad_snr_db,
                 "speaker": self.threshold,
                 "localized_candidate": self.localized_candidate_threshold,
-                "min_margin": self.min_margin,
+                "min_margin": 0.0,
+                "binding_min_margin": self.binding_min_margin,
                 "min_audio_ms": self.min_audio_ms,
                 "min_snr_db": self.min_snr_db,
                 "max_clip_ratio": self.max_clip_ratio,

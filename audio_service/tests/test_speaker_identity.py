@@ -3,23 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 
 import pytest
 
 from input.audio_frame import AudioFormat, make_frame
+from m1_audio_test_fixtures import (
+    FakeSpeakerProvider as FakeProvider,
+    speaker_config as config,
+    speaker_frame as frame,
+)
 from speaker_identity import SpeakerIdentityService
-
-
-class FakeProvider:
-    name = "fake"
-
-    def load(self):
-        return {"provider": self.name, "dimension": 3, "load_ms": 1.0}
-
-    def embed(self, pcm, sample_rate=16000):
-        assert pcm
-        return [1.0, 0.0, 0.0]
 
 
 class MustNotLoadProvider(FakeProvider):
@@ -87,34 +80,6 @@ async def test_turn_end_exposes_capture_interval_before_identity_inference(tmp_p
     await service.stop()
 
 
-def config(tmp_path: Path):
-    return {
-        "enabled": True,
-        "registry_path": str(tmp_path / "speakers.json"),
-        "sample_rate": 16000,
-        "frame_ms": 20,
-        "energy_threshold_dbfs": -60,
-        "start_frames": 1,
-        "end_silence_ms": 20,
-        "pre_roll_ms": 20,
-        "min_audio_ms": 1000,
-        "enrollment_sample_ms": 1000,
-        "enrollment_min_samples": 2,
-        "enrollment_target_ms": 2000,
-        "auto_finish_enrollment": False,
-    }
-
-
-def frame(sequence: int, value: int = 2000):
-    pcm = int(value).to_bytes(2, "little", signed=True) * 320
-    return make_frame(
-        sequence=sequence,
-        pcm=pcm,
-        fmt=AudioFormat(16000, 1, 2),
-        captured_at_ns=time.time_ns(),
-    )
-
-
 def test_listening_target_is_validated_persisted_and_published(tmp_path):
     cfg = config(tmp_path)
     cfg["listening_target_path"] = str(tmp_path / "listening-target.json")
@@ -137,6 +102,18 @@ def test_listening_target_is_validated_persisted_and_published(tmp_path):
     assert restored.set_listening_target(None)["enabled"] is False
 
 
+def test_identification_uses_highest_score_even_with_small_margin(tmp_path):
+    cfg = config(tmp_path)
+    cfg.update(threshold=.55, min_margin=.04)
+    service = SpeakerIdentityService(cfg, provider=FakeProvider())
+    for name, score in (("runner_up", .80), ("winner", .82)):
+        service.profiles[name] = {"speaker_id": name, "embedding": [score, (1 - score ** 2) ** .5, 0.]}
+    best, _, margin, _, reason = service._match_embedding([1., 0., 0.])
+    assert best["speaker_id"] == "winner" and reason is None
+    assert margin == pytest.approx(.02)
+    assert service._match_embedding([.6, 0., .8])[-1] == "low_score"
+
+
 def test_localized_candidate_uses_one_target_threshold_without_margin_gate(tmp_path):
     cfg = config(tmp_path)
     cfg.update(threshold=.55, localized_candidate_threshold=.45)
@@ -148,13 +125,12 @@ def test_localized_candidate_uses_one_target_threshold_without_margin_gate(tmp_p
     embedding = [.50, 3 ** .5 / 2, 0.]
 
     assert service._match_embedding(
-        embedding, target_id="owner", require_margin=False
+        embedding, target_id="owner"
     )[-1] == "low_score"
     best, score, _margin, _threshold, reason = service._match_embedding(
         embedding,
         threshold_override=service.localized_candidate_threshold,
         target_id="owner",
-        require_margin=False,
     )
     assert best["speaker_id"] == "owner" and score == pytest.approx(.5)
     assert reason is None

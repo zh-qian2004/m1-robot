@@ -7,15 +7,38 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+import wave
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from audio_converter import PcmAudio  # noqa: E402
+from localization.noise_profile import build_profile_from_wav  # noqa: E402
 from state import ServiceError  # noqa: E402
 from tts_service import TtsService  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def profile(tmp_path_factory):
+    path = tmp_path_factory.mktemp("srp-consistency") / "quiet.wav"
+    quiet = np.random.default_rng(491).integers(-6, 7, (24 * 1024, 6), dtype=np.int16)
+    with wave.open(str(path), "wb") as target:
+        target.setparams((6, 2, 16000, 0, "NONE", "not compressed"))
+        target.writeframes(quiet.astype("<i2").tobytes())
+    return build_profile_from_wav(path)
+
+
+@pytest.fixture(scope="module")
+def quiet_profile(tmp_path_factory):
+    path = tmp_path_factory.mktemp("srp-weak") / "ambient.wav"
+    quiet = np.random.default_rng(119).integers(-6, 7, (24 * 1024, 6), dtype=np.int16)
+    with wave.open(str(path), "wb") as target:
+        target.setparams((6, 2, 16000, 0, "NONE", "not compressed"))
+        target.writeframes(quiet.astype("<i2").tobytes())
+    return build_profile_from_wav(path)
 
 
 def base_config(**overrides) -> dict:

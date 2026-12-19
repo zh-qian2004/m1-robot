@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from api.speaker_routes import create_speaker_router
 from speaker_identity import SpeakerIdentityService
-from test_speaker_identity import FakeProvider, config
+from m1_audio_test_fixtures import FakeSpeakerProvider as FakeProvider, speaker_config as config
 
 
 def profile(speaker_id="guest-one", **overrides):

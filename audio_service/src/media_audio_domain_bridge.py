@@ -47,6 +47,7 @@ class MediaAudioDomainBridge:
         self._service_sequence = 0
         self._service_clock = None
         self._service_callback_group = None
+        self._aec3_publishers = ()
         self._stopping = False
 
     async def start(self) -> bool:
@@ -144,6 +145,8 @@ class MediaAudioDomainBridge:
                 "requested": 0, "completed": 0, "timeouts": 0,
                 "unavailable": 0, "errors": 0, "stopped": 0,
             }
+            if name == "/audio/set_mode_aec3":
+                self._watch_aec3(client, name)
 
             async def forward(request, response, *, target=client, service_name=name):
                 return await self._forward_service(target, service_name, request, response)
@@ -152,6 +155,44 @@ class MediaAudioDomainBridge:
                 service_type, name, forward, callback_group=self._service_callback_group
             )
             self._handles.append((self.host_runtime, "service", server))
+
+    def _watch_aec3(self, client, name: str) -> None:
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+        from std_srvs.srv import Trigger
+
+        node = self.media_runtime.node
+        self._aec3_publishers = ()
+
+        async def ensure_mode():
+            if self._stopping or not self._started:
+                return
+            try:
+                # A vendor restart replaces the DDS writer even if discovery
+                # never observes a gap in the capture stream.
+                writers = tuple(sorted(
+                    bytes(info.endpoint_gid)
+                    for info in node.get_publishers_info_by_topic("/audio/capture_pcm")
+                ))
+                if not writers or not client.service_is_ready():
+                    self._aec3_publishers = ()
+                    return
+                if writers == self._aec3_publishers:
+                    return
+                self._aec3_publishers = ()
+                reply = await self._forward_service(client, name, Trigger.Request(), Trigger.Response())
+                if reply.success:
+                    self._aec3_publishers = writers
+                    LOG.info("media_audio AEC3 selected: %s", reply.message)
+                elif not self._stopping:
+                    LOG.warning("media_audio AEC3 selection failed: %s", reply.message)
+            except Exception:
+                if not self._stopping:
+                    LOG.exception("media_audio AEC3 selection failed")
+
+        # Serialize retries independently of PCM callbacks and client replies.
+        timer = node.create_timer(2.0, ensure_mode, clock=self._service_clock,
+                                  callback_group=MutuallyExclusiveCallbackGroup())
+        self._handles.append((self.media_runtime, "timer", timer))
 
     async def _forward_service(self, client, name: str, request, response):
         from rclpy.task import Future
@@ -266,6 +307,7 @@ class MediaAudioDomainBridge:
             "relay_vendor_wake_events": self.relay_vendor_wake_events,
             "started": self._started,
             "private_domain_id": self.domain_id,
+            "aec3_startup_confirmed": self._started and bool(self._aec3_publishers),
             "error": self._error,
             "runtime": self.media_runtime.status(),
             "routes": dict(self._stats),

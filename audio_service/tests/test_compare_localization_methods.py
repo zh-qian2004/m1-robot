@@ -1,34 +1,15 @@
 """Diagnostic replay must preserve evidence and refusal denominators."""
-import importlib.util
 import json
-from pathlib import Path
 import shutil
 
 import pytest
 
-try:
-    from test_localization_verification_v3 import Bundle
-except ModuleNotFoundError:
-    from audio_service.tests.test_localization_verification_v3 import Bundle
-
-SPEC = importlib.util.spec_from_file_location(
-    "m1_test_comparison", Path(__file__).resolve().parents[1] / "scripts/compare-localization-methods.py")
-COMPARE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(COMPARE)
+from m1_replay_test_fixtures import COMPARE, comparison_bundle
 
 
 @pytest.fixture
 def bundle(tmp_path):
-    session = tmp_path / "session"
-    session.mkdir()
-    result = Bundle(session)
-    frozen = session / "frozen-runtime"
-    frozen.mkdir()
-    for source, name in [(result.model_path, "localization-calibration.json"),
-                         (result.fingerprint_path, "localization-steering-fingerprint.json"),
-                         (result.profile_path, "localization-noise-profile.npz")]:
-        shutil.copy2(source, frozen / name)
-    return result
+    return comparison_bundle(tmp_path)
 
 
 def save_dataset(bundle):

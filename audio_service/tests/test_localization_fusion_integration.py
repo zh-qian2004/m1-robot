@@ -6,29 +6,11 @@ import pytest
 
 from localization.dsp import Localizer
 from localization.srp_phat import SrpPhatModel
-from test_localization_fingerprint import model as fingerprint_fixture
-from test_localization_srp_consistency import pcm_for
-from test_localization_srp_integration import model as geometry_fixture
-from test_localization_srp_weak_signal import quiet_profile  # shared synthetic ambient fixture
-
-
-def fingerprint():
-    """Adapt the existing schema fixture to independent analytic propagation."""
-    value = fingerprint_fixture()
-    geometry = geometry_fixture()
-    positions = np.asarray(geometry['microphones_m'])
-    offsets = np.asarray(geometry['channel_delay_samples'])
-    frequencies = np.asarray(value['frequency_hz'])
-    elevation = np.deg2rad(30)
-    for template in value['templates']:
-        azimuth = np.deg2rad(template['azimuth_deg'])
-        direction = [np.cos(elevation)*np.cos(azimuth), np.cos(elevation)*np.sin(azimuth), np.sin(elevation)]
-        arrivals = -(positions @ direction)/343 + offsets/16000
-        for pair, (first, second) in zip(template['pairs'], [(0, 1), (0, 2), (1, 2)]):
-            phase = -2*np.pi*frequencies*(arrivals[first]-arrivals[second])
-            pair.update(phase_real=np.cos(phase).tolist(), phase_imag=np.sin(phase).tolist(),
-                        level_ratio_db=[0.0]*len(frequencies))
-    return value
+from m1_localization_test_fixtures import (
+    fusion_fingerprint as fingerprint,
+    fusion_signal as signal,
+    streaming_srp_model as geometry_fixture,
+)
 
 
 def config(profile, **overrides):
@@ -36,10 +18,6 @@ def config(profile, **overrides):
             'srp_fingerprint_fusion_model': fingerprint(), 'calibrated': True,
             'frame_samples': 1024, 'spectral_smoothing_frames': 3,
             'temporal_confirmation_frames': 2, 'min_level_dbfs': -62, 'min_snr_db': 6, **overrides}
-
-
-def signal(angle=90, weak=False):
-    return pcm_for(geometry_fixture(), angle, 30) * (.0045 if weak else 1)
 
 
 def settle(engine, samples, frames=6):

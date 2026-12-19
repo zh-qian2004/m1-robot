@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from localization.dsp import Localizer
 from localization.noise_profile import build_profile_from_wav, load_profile, save_profile
-from test_localization_dsp import coherent_pcm, delays_for, pair_delays
+from m1_localization_test_fixtures import coherent_pcm, delays_for, pair_delays
 
 
 def write_wav(path, samples):

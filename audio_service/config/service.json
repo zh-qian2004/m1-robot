@@ -74,7 +74,7 @@
     "reference_search_ms": 80,
     "reference_window_ms": 1500,
     "correlation_threshold": 0.65,
-    "echo_attenuation_db": 15,
+    "echo_attenuation_db": 0,
     "near_end_margin_db": 6,
     "near_end_frames": 3,
     "near_end_hold_ms": 500,

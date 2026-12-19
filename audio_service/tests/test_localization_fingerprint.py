@@ -9,29 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from localization.fingerprint import FingerprintModel
-
-
-def model(active=True):
-    frequencies = [500 + 15.625 * index for index in range(64)]
-    angles = [-180, -135, -90, -45, 0, 45, 90, 135]
-    templates = []
-    for angle in angles:
-        pairs = []
-        for pair, name in enumerate(("rear-left", "rear-right", "left-right"), 1):
-            phase = np.radians(angle) * pair + np.arange(len(frequencies)) * 0.002 * pair
-            pairs.append({"pair": name,
-                          "phase_real": np.cos(phase).tolist(),
-                          "phase_imag": np.sin(phase).tolist(),
-                          "reliability": [1.0] * len(frequencies),
-                          "level_ratio_db": [angle / 90 * pair] * len(frequencies)})
-        templates.append({"azimuth_deg": angle, "pairs": pairs})
-    return {"schema": "m1-localization-steering-fingerprint/v1",
-            "mode": "empirical_cross_spectrum", "sample_rate": 16000,
-            "channel_indices": [0, 2, 3],
-            "channel_mapping": ["rear", "left_shoulder", "right_shoulder"],
-            "nfft": 1024, "frequency_hz": frequencies, "angles_deg": angles,
-            "templates": templates, "activation_allowed": active,
-            "development_evidence": {"predictions": 64, "exact_rate": 0.9}}
+from m1_localization_test_fixtures import fingerprint_model as model
 
 
 class FingerprintModelTest(unittest.TestCase):

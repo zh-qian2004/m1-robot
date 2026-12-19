@@ -2,7 +2,12 @@
 import json
 import pytest
 
-from test_compare_localization_methods import bundle, COMPARE
+from m1_replay_test_fixtures import COMPARE, comparison_bundle
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    return comparison_bundle(tmp_path)
 
 
 def exclusion(bundle):

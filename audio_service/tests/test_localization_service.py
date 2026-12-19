@@ -15,33 +15,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from localization.capture import AlsaSharedCapture
 from localization.service import LocalizationError, LocalizationService
-try:
-    from test_localization_fingerprint import model as fingerprint_model
-except ModuleNotFoundError:
-    from audio_service.tests.test_localization_fingerprint import model as fingerprint_model
-
-
-class Clock:
-    def __init__(self):
-        self.value = 100.0
-
-    def __call__(self):
-        return self.value
-
-
-class FakeCapture:
-    def __init__(self, config):
-        self.online = True
-        self.config = config
-
-    def snapshot(self):
-        return {"online": self.online, "last_error": None if self.online else "missing PCM"}
-
-    def start(self, callback):
-        self.callback = callback
-
-    def stop(self):
-        pass
+from m1_audio_test_fixtures import (
+    FakeLocalizationCapture as FakeCapture,
+    LocalizationClock as Clock,
+)
+from m1_localization_test_fixtures import fingerprint_model
 
 
 class FakeLocalizer:

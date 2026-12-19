@@ -135,7 +135,6 @@ def evaluate(dataset, config):
     samples, known_labels, dimension = validate_dataset(dataset)
     config = copy.deepcopy(config)
     threshold = _number(config.get("threshold", 0.5), "threshold")
-    min_margin = _number(config.get("min_margin", 0.04), "min_margin", minimum=0)
     frame_ms = _number(config.get("frame_ms", 20), "frame_ms", minimum=1, integer=True)
     sample_rate = _number(config.get("sample_rate", 16000), "sample_rate", minimum=1, integer=True)
     learning_config = {**config.get("learning", {}), "enabled": True, "auto_register": True}
@@ -160,9 +159,9 @@ def evaluate(dataset, config):
         score, best = ranked[0] if ranked else (-1.0, {})
         margin = score - (ranked[1][0] if len(ranked) > 1 else -1.0)
         profile_threshold = float(best.get("threshold", threshold))
-        verified = not reason and bool(best) and score >= profile_threshold and margin >= min_margin
-        if not reason:
-            reason = "low_score" if score < profile_threshold else "low_margin" if margin < min_margin else None
+        verified = not reason and bool(best) and score >= profile_threshold
+        if not reason and score < profile_threshold:
+            reason = "low_score"
         speaker_id = best.get("speaker_id") if verified else None
         predicted = bindings.get(speaker_id, f"__unbound__:{speaker_id}") if verified else UNKNOWN
         identity = {"type": "speaker.identity", "sample_id": sample["id"],
@@ -227,7 +226,7 @@ def evaluate(dataset, config):
         "contaminated_registrations": sum(r["contaminated"] for r in registrations),
         "confusion_matrix": {k: dict(v) for k, v in matrix.items()}, "decisions": dict(counts),
         "learning": learner.status(), "matching_config": {"threshold": threshold,
-            "min_margin": min_margin, "frame_ms": frame_ms, "sample_rate": sample_rate},
+            "min_margin": 0.0, "frame_ms": frame_ms, "sample_rate": sample_rate},
         "evaluation_performed": frozen is not None, "evaluation_registry_unchanged": frozen_unchanged}
     return {"report": report, "events": events, "profiles": profiles}
 

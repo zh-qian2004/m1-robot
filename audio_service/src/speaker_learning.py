@@ -1,7 +1,9 @@
 """Bounded, conservative online speaker templates. Stores embeddings, never PCM."""
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 import uuid
 from collections import Counter
@@ -44,21 +46,64 @@ class SpeakerLearning:
         c["update_weight"] = min(0.10, max(0.001, float(c["update_weight"])))
         self.candidates = {}
         self.counts = Counter()
+        self.last_candidate_id = None
+        self.dirty = False
+
+    def expire(self, now):
+        expired = [key for key, item in self.candidates.items()
+                   if now - item["updated_at"] > self.config["candidate_ttl_seconds"]]
+        for key in expired:
+            del self.candidates[key]
+        if expired:
+            self.dirty = True
+
+    def restore(self, path, model):
+        if not path.is_file():
+            return
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["model"] != model:
+            self.dirty = True
+            return
+        restored = {}
+        for key, item in data["candidates"].items():
+            samples = item["samples"]
+            if (not samples or len(samples) > self.config["candidate_max_samples"]
+                    or any(len(v) != model["dimension"] for v in samples)):
+                continue
+            # Frame sequences start over when the input process restarts.
+            restored[key] = {**item, "last_end": None, "centre": centre(samples)}
+        self.candidates = restored
+        self.expire(time.time())
+
+    @staticmethod
+    def save(path, model, candidates):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        try:
+            with open(temporary, "w", encoding="utf-8",
+                      opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+                json.dump({"model": model, "candidates": candidates}, handle,
+                          separators=(",", ":"), allow_nan=False)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def observe(self, profiles, embedding, *, best_id, score, margin, verified,
                 audio_ms, evidence_turns, quality, start_sequence, end_sequence,
                 sample_rate=16000, frame_ms=20, threshold=0.3, now=None, speaker_turn_id=None):
         c = self.config
+        self.last_candidate_id = None
         if not c["enabled"]:
             return None
         now = time.time() if now is None else now
-        self.candidates = {k: v for k, v in self.candidates.items()
-                           if now - v["updated_at"] <= c["candidate_ttl_seconds"]}
+        self.expire(now)
         # Accumulated short turns may contain multiple people; learning only uses
         # a single sufficiently long segment with explicit acoustic provenance.
-        if (audio_ms < c["min_audio_ms"] or evidence_turns != 1
+        min_audio = c["min_audio_ms"] if verified else c.get("candidate_min_audio_ms", c["min_audio_ms"])
+        min_snr = c["min_snr_db"] if verified else c.get("candidate_min_snr_db", c["min_snr_db"])
+        if (audio_ms < min_audio or evidence_turns != 1
                 or quality.get("playback_frames") != 0
-                or quality.get("snr_db", -100) < c["min_snr_db"]
+                or quality.get("snr_db", -100) < min_snr
                 or quality.get("clip_ratio", 1) > c["max_clip_ratio"]):
             self.counts["quality_rejected"] += 1
             return None
@@ -92,7 +137,7 @@ class SpeakerLearning:
             return {"type": "speaker.enhanced", "speaker_id": best_id, "revision": profile["revision"]}
         if verified or not c["auto_register"] or score > min(c["unknown_max_score"], threshold - 0.05):
             return None
-        ranked = sorted(((min(cosine(embedding, v) for v in value["samples"]), key)
+        ranked = sorted(((cosine(embedding, value["centre"]), key)
                          for key, value in self.candidates.items()), reverse=True)
         if ranked and ranked[0][0] >= c["candidate_similarity"]:
             if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < c["candidate_margin"]:
@@ -114,18 +159,22 @@ class SpeakerLearning:
         if candidate["last_end"] is not None and (start_sequence is None
                 or (start_sequence - candidate["last_end"]) * frame_ms < 400):
             return None
-        candidate["updated_at"] = now
-        candidate["last_end"] = end_sequence
         if len(candidate["samples"]) >= c["candidate_max_samples"]:
             return None
-        candidate["samples"].append(embedding)
-        if speaker_turn_id:
-            candidate["evidence"].append(str(speaker_turn_id))
-        candidate["audio_ms"] += audio_ms
+        # Replace records so a background writer can safely retain a shallow snapshot.
+        samples = candidate["samples"] + [embedding]
+        candidate = self.candidates[key] = {
+            "samples": samples, "centre": centre(samples),
+            "updated_at": now, "last_end": end_sequence,
+            "audio_ms": candidate["audio_ms"] + audio_ms,
+            "evidence": candidate["evidence"] + ([str(speaker_turn_id)] if speaker_turn_id else []),
+        }
+        self.last_candidate_id = key
+        self.dirty = True
         if len(candidate["samples"]) < c["min_samples"] or candidate["audio_ms"] < c["target_audio_ms"]:
             self.counts["candidate_sample"] += 1
             return None
-        centroid = centre(candidate["samples"])
+        centroid = candidate["centre"]
         if any(cosine(centroid, p["embedding"]) > min(c["unknown_max_score"], threshold - 0.05)
                for p in profiles.values()) or len(profiles) >= c["max_profiles"]:
             return None
@@ -141,7 +190,7 @@ class SpeakerLearning:
         evidence = list(candidate["evidence"])
         del self.candidates[key]
         self.counts["registered"] += 1
-        return {"type": "speaker.auto_registered", "speaker_id": speaker_id,
+        return {"type": "speaker.auto_registered", "speaker_id": speaker_id, "candidate_id": key,
                 "role": "guest", "sample_count": profiles[speaker_id]["sample_count"],
                 "evidence": evidence}
 

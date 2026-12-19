@@ -2,9 +2,12 @@
 import numpy as np
 import pytest
 
-from test_localization_srp_consistency import engine, profile
-from test_localization_srp_phat import geometry, spectra
 from localization.srp_phat import SrpPhatModel
+from m1_localization_test_fixtures import (
+    srp_engine as engine,
+    srp_geometry as geometry,
+    srp_spectra as spectra,
+)
 
 
 @pytest.mark.parametrize("count",[256,512,1024,2048])

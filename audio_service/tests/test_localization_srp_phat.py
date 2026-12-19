@@ -4,43 +4,12 @@ import copy
 import numpy as np
 import pytest
 
-from localization.srp_phat import SCHEMA, SrpPhatModel
-
-
-def geometry(**overrides):
-    value = {"schema": SCHEMA, "sample_rate": 16000,
-             "channel_indices": [0, 2, 3],
-             "channel_mapping": ["rear", "left_shoulder", "right_shoulder"],
-             "geometry_source": "synthetic test fixture, not robot measurements",
-             "microphones_m": [[-.075, 0, 0], [.035, .065, 0], [.035, -.065, 0]],
-             "channel_delay_samples": [0, 0, 0]}
-    value.update(overrides)
-    return value
-
-
-def spectra(value, azimuth, elevation=0, *, nfft=1024, gain=(1, 1, 1)):
-    # Generate the pressure at each microphone from a plane-wave arrival time,
-    # independently of the scorer's pair delays or steering matrix.
-    az, el = np.deg2rad([azimuth, elevation])
-    direction = np.array([np.cos(az) * np.cos(el), np.sin(az) * np.cos(el), np.sin(el)])
-    arrival_seconds = -(np.asarray(value["microphones_m"]) @ direction) / 343
-    arrival_seconds += np.asarray(value["channel_delay_samples"]) / 16000
-    frequencies = np.fft.rfftfreq(nfft, 1 / 16000)
-    rng = np.random.default_rng(871)
-    source = np.exp(1j * rng.uniform(-np.pi, np.pi, len(frequencies))) * 10
-    pressure = source[:, None] * np.asarray(gain)[None, :] * np.exp(
-        -2j * np.pi * frequencies[:, None] * arrival_seconds[None, :])
-    power = np.abs(pressure) ** 2
-    # Ensemble cross spectra of a source plus independent background noise.
-    noise = np.ones_like(power)
-    cross = np.array([pressure[:, 0] * pressure[:, 1].conj(),
-                      pressure[:, 0] * pressure[:, 2].conj(),
-                      pressure[:, 1] * pressure[:, 2].conj()])
-    return power + noise, cross, noise
-
-
-def error(first, second):
-    return abs((first - second + 180) % 360 - 180)
+from localization.srp_phat import SrpPhatModel
+from m1_localization_test_fixtures import (
+    angle_error as error,
+    srp_geometry as geometry,
+    srp_spectra as spectra,
+)
 
 
 @pytest.mark.parametrize("azimuth", [-180, -177, -135, -90, -45, 0, 45, 90, 135, 177, 180])

@@ -1,11 +1,16 @@
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
 from speaker_learning import SpeakerLearning
 from speaker_identity import SpeakerIdentityService
-from test_speaker_identity import FakeProvider, config, frame
+from m1_audio_test_fixtures import (
+    FakeSpeakerProvider as FakeProvider,
+    speaker_config as config,
+    speaker_frame as frame,
+)
 
 
 def observation(**overrides):
@@ -170,3 +175,45 @@ def test_speaker_segment_namespace_is_unique_across_service_restarts(tmp_path):
     assert first._instance_id != second._instance_id
     first.executor.shutdown()
     second.executor.shutdown()
+
+
+def production_learning():
+    path = Path(__file__).parents[1] / "config" / "speaker.json"
+    return json.loads(path.read_text(encoding="utf-8"))["learning"]
+
+
+def test_candidate_centre_matches_across_voice_variation():
+    learner = SpeakerLearning(production_learning())
+    profiles = {}
+    quality = {"snr_db": 10, "clip_ratio": 0, "playback_frames": 0}
+    learn(learner, profiles, audio_ms=600, quality=quality)
+    key = learner.last_candidate_id
+    assert key
+    learn(learner, profiles, (.6, .8, 0), start_sequence=201, end_sequence=325, audio_ms=1600)
+    # Similarity to first sample is only .28, but .68 to the normalized centre.
+    event = learn(learner, profiles, (.28, .96, 0), start_sequence=401, end_sequence=525,
+                  audio_ms=1800)
+    assert event["candidate_id"] == key and event["type"] == "speaker.auto_registered"
+    assert profiles[event["speaker_id"]]["voiced_ms"] == 4000
+
+
+@pytest.mark.asyncio
+async def test_temporary_id_survives_restart_and_expires(tmp_path):
+    import asyncio
+    cfg = config(tmp_path)
+    cfg.update(learning=production_learning(), end_silence_ms=500, min_audio_ms=500)
+    for n in range(3):
+        service = SpeakerIdentityService(cfg, provider=FakeProvider())
+        assert await service.start()
+        for i in range(1, 76):
+            await service.accept(frame(i) if i <= 50 else frame(i, 0))
+        await asyncio.gather(*service._inference_tasks)
+        event = next(e for e in service._events if e["type"] == "speaker.identity")
+        assert event["status"] == "unknown" and not event["speaker_id"]
+        if n == 0:
+            key = event["candidate_id"]
+        assert event["candidate_id"] == key
+        assert not service.profiles and len(service.learning.candidates[key]["samples"]) == n + 1
+        await service.stop()
+    service.learning.expire(service.learning.candidates[key]["updated_at"] + 86401)
+    assert not service.learning.candidates

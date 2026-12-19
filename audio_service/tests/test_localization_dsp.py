@@ -8,40 +8,13 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from localization.dsp import Localizer, PAIRS
-
-
-FS = 16000
-POSITIONS = np.array([[0, -0.035, 0], [0, 0.035, 0], [0, 0, 0.045]])
-
-
-def direction(azimuth, elevation):
-    az, el = np.radians(azimuth), np.radians(elevation)
-    return np.array([np.cos(el)*np.cos(az), np.cos(el)*np.sin(az), np.sin(el)])
-
-
-def delays_for(azimuth, elevation, positions=POSITIONS, offsets=None):
-    arrivals = -positions @ direction(azimuth, elevation) * FS / 343
-    if offsets is not None:
-        arrivals += np.asarray(offsets)
-    return arrivals
-
-
-def pair_delays(arrivals):
-    return [float(arrivals[i]-arrivals[j]) for i, j in PAIRS]
-
-
-def coherent_pcm(arrivals, count=1024, seed=11):
-    """Band-limited common source with exact fractional frequency-domain delays."""
-    rng = np.random.default_rng(seed)
-    length = count*8
-    spectrum = np.fft.rfft(rng.standard_normal(length))
-    frequencies = np.fft.rfftfreq(length)
-    spectrum[(frequencies < 350/FS) | (frequencies > 3200/FS)] = 0
-    channels = [np.fft.irfft(spectrum * np.exp(-2j*np.pi*frequencies*delay), n=length)
-                for delay in arrivals]
-    values = np.column_stack(channels)[count*3:count*4]
-    values *= 0.12 / np.sqrt(np.mean(values**2))
-    return values
+from m1_localization_test_fixtures import (
+    DSP_POSITIONS as POSITIONS,
+    FS,
+    coherent_pcm,
+    delays_for,
+    pair_delays,
+)
 
 
 def geometry_config(**overrides):

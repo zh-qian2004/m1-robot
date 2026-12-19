@@ -4,16 +4,19 @@ No recorded verification audio or labels are read by this module. Conflicting
 spectra describe valid source-plus-independent-noise covariance at every bin.
 """
 import copy
-import wave
 
 import numpy as np
 import pytest
 
 from localization.dsp import Localizer
-from localization.noise_profile import build_profile_from_wav
 from localization.srp_phat import SrpPhatModel
-from test_localization_dsp import coherent_pcm
-from test_localization_srp_phat import error, geometry, spectra
+from m1_localization_test_fixtures import (
+    angle_error as error,
+    pcm_for,
+    srp_engine as engine,
+    srp_geometry as geometry,
+    srp_spectra as spectra,
+)
 
 
 POLICY = "two_equal_bands_v1"
@@ -37,35 +40,6 @@ def split_spectra(value, low_azimuth=0, high_azimuth=180, nfft=2048):
     power[mask] = low[0][mask] + 99
     cross[:, mask] = low[1][:, mask]
     return power, cross, noise
-
-
-@pytest.fixture(scope="module")
-def profile(tmp_path_factory):
-    path = tmp_path_factory.mktemp("srp-consistency") / "quiet.wav"
-    quiet = np.random.default_rng(491).integers(-6, 7, (24*1024, 6), dtype=np.int16)
-    with wave.open(str(path), "wb") as target:
-        target.setparams((6, 2, 16000, 0, "NONE", "not compressed"))
-        target.writeframes(quiet.astype("<i2").tobytes())
-    return build_profile_from_wav(path)
-
-
-def engine(profile, *, policy=POLICY, **model_options):
-    model = geometry(**model_options)
-    if policy is not None:
-        model["frequency_consistency"] = policy
-    return Localizer({"noise_profile": profile, "frame_samples": 1024,
-                      "sample_rate": 16000, "channel_indices": [0, 2, 3],
-                      "spectral_smoothing_frames": 5, "temporal_confirmation_frames": 2,
-                      "min_level_dbfs": -62, "min_snr_db": 6, "calibrated": True,
-                      "srp_phat_model": model})
-
-
-def pcm_for(value, azimuth, elevation=30):
-    az, el = np.deg2rad([azimuth, elevation])
-    u = [np.cos(az)*np.cos(el), np.sin(az)*np.cos(el), np.sin(el)]
-    arrivals = -np.asarray(value["microphones_m"]) @ u * 16000/343
-    arrivals += np.asarray(value["channel_delay_samples"])
-    return coherent_pcm(arrivals)
 
 
 @pytest.mark.parametrize("azimuth,elevation", [

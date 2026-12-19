@@ -9,21 +9,12 @@ import numpy as np
 
 from localization.dsp import Localizer
 from localization.noise_profile import build_profile_from_wav
-from test_localization_dsp import coherent_pcm
-
-
-POSITIONS = np.array([[-0.06, 0, 0], [0.04, 0.08, 0], [0.04, -0.08, 0]])
-OFFSETS = np.array([0, 0.4, -0.25])
-
-
-def model():
-    return {"schema": "m1-localization-srp-geometry/v1", "sample_rate": 16000,
-            "channel_indices": [0, 2, 3],
-            "channel_mapping": ["rear", "left_shoulder", "right_shoulder"],
-            "microphones_m": POSITIONS.tolist(), "channel_delay_samples": OFFSETS.tolist(),
-            "geometry_source": "synthetic test only; not robot dimensions",
-            "geometry_version": "synthetic-stream-test", "azimuth_step_deg": 3,
-            "elevation_grid_deg": [0, 10, 20, 30, 40, 50, 60]}
+from m1_localization_test_fixtures import (
+    STREAM_OFFSETS as OFFSETS,
+    STREAM_POSITIONS as POSITIONS,
+    coherent_pcm,
+    streaming_srp_model as model,
+)
 
 
 class SrpStreamingTest(unittest.TestCase):
