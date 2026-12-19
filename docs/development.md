@@ -33,7 +33,19 @@ python -m venv .test-venv
 3. **发布包回放**：运行 `deploy/audio-agent-edge/sync-edge.ps1`，验证发布包、覆盖层和模拟硬件接线。
 4. **实机验收**：部署后验证真实唤醒、声纹、声源、厂家 FullPlan 和停止距离。离线测试与发布包回放不能替代这一层。
 
-需要完整跨服务回归时，`python scripts/run-offline-regression.py` 会运行三个 Python 服务和 Dashboard UI 的离线测试，在 Linux 上还会运行端侧守护进程测试。报告保存在 `artifacts/offline-regression-*/`。汇总中的 `tests` 是 JUnit 报告总数，`testcases` 是普通测试用例数，`subtests` 是框架报告的子用例数；`passed`、`failures`、`errors` 和 `skipped` 分开统计。也可以按目录单独运行以下命令。
+跨服务离线回归按用途分组。报告保存在 `artifacts/offline-regression-*/`，其中 `suite` 记录本次范围。
+
+| 命令 | 范围 |
+|---|---|
+| `python scripts/run-offline-regression.py` | 默认 `service`，运行三个 Python 服务的日常测试、Dashboard UI 和 Linux 上的端侧守护进程测试 |
+| `python scripts/run-offline-regression.py --suite experiments` | 仅运行单独划出的搜索、融合、采集、标定和算法比较测试 |
+| `python scripts/run-offline-regression.py --suite all` | 原有完整跨服务离线回归，包含上述两组 |
+
+**靠近流程**。默认发布回放使用 `current_view → vendor_polar → FullPlan`。控制器直接读取厂家会话的 `/audio_track/polar_target`，检查目标是否在本次请求之后更新。模拟输入保留底座状态、车轮反馈、里程计和厂家会话，不提供本地相机、雷达扫描或标定结果。回放检查感知准备、启动失败、缺少目标、跟丢停车、到达停稳和资源释放。Dashboard 仍提供本地视觉与雷达诊断。显式搜索、视觉居中、融合和标定回放在 `dashboard/tests/test_experimental_approach_replay.py`，不参与默认发布验收。
+
+**声源定位**。日常回归保留经验互谱指纹（`empirical_cross_spectrum`）、定位服务、共享 512 ms 窗口、噪声处理及基础 DSP。几何标定、SRP-PHAT 专项、融合比较、采集计划、录音分析和独立验证归入实验组。分组只影响测试选择，机器人继续按配置加载定位模型。
+
+直接运行测试目录仍包含该目录的实验用例。汇总中的 `tests` 是 JUnit 报告总数，`testcases` 是普通测试用例数，`subtests` 是框架报告的子用例数，`passed`、`failures`、`errors` 和 `skipped` 分开统计。
 
 ```powershell
 .\.test-venv\Scripts\python.exe -m pytest dashboard/tests
