@@ -57,7 +57,7 @@ flowchart LR
 
 讲话分段采用自适应能量 VAD。完整话轮按余弦相似度选择第一名，达到其档案门槛（默认 `0.55`）即确认身份，分差只作记录。给已识别档案绑定姓名时仍要求分差达到 `binding_min_margin`（默认 `0.04`）。自动注册与增强沿用各自的规则。完整话轮结果不控制已经发生的实时对话。
 
-每段语音独立识别。语音太短时返回 `insufficient_audio`，不会拼接下一轮的 PCM。声纹状态保留 `evidence.cross_turn_aggregation_enabled=false`，不再报告跨轮缓存时长、轮数或拼接参数。
+每段语音独立识别。语音太短时返回 `insufficient_audio`，不会与下一轮音频拼接。状态字段 `evidence.cross_turn_aggregation_enabled=false` 表示识别只使用当前语音段。
 
 自动学习保存嵌入向量和样本统计，不保存原始 PCM。按仓库的 `audio_service/config/speaker.json`，自动注册要求同一陌生候选至少 3 个合格语音段，累计有效语音不少于 4 秒。自动增强受锚点相似度、冷却时间、样本质量和更新权重约束。
 

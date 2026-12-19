@@ -1,6 +1,6 @@
 # 开发与验证
 
-本页是当前开发入口。实验过程、现场日志和旧部署记录统一从[文档索引](README.md)进入，不作为新环境的安装指令。
+本页说明如何在开发机上构建端侧 Agent、选择离线测试范围和检查靠近流程。实机安装与服务检查见[机器人部署](deployment/robot.md)。
 
 ## 代码边界
 
@@ -41,7 +41,7 @@ python -m venv .test-venv
 | `python scripts/run-offline-regression.py --suite experiments` | 仅运行单独划出的搜索、融合、采集、标定和算法比较测试 |
 | `python scripts/run-offline-regression.py --suite all` | 原有完整跨服务离线回归，包含上述两组 |
 
-**靠近流程**。默认发布回放使用 `current_view → vendor_polar → FullPlan`。控制器直接读取厂家会话的 `/audio_track/polar_target`，检查目标是否在本次请求之后更新。模拟输入保留底座状态、车轮反馈、里程计和厂家会话，不提供本地相机、雷达扫描或标定结果。回放检查感知准备、启动失败、缺少目标、跟丢停车、到达停稳和资源释放。Dashboard 仍提供本地视觉与雷达诊断。显式搜索、视觉居中、融合和标定回放在 `dashboard/tests/test_experimental_approach_replay.py`，不参与默认发布验收。
+**靠近流程**。默认发布回放使用 `current_view → vendor_polar → FullPlan`。控制器直接读取厂家会话的 `/audio_track/polar_target`，检查目标是否在本次请求之后更新。模拟输入保留底座状态、车轮反馈、里程计和厂家会话，不提供本地相机、雷达扫描或标定结果。回放用两条录制的对话时间记录检查当前轮次绑定，验证重启后忽略重放事件，并模拟到达、缺少目标、跟丢和 FullPlan 启动失败四种结果。Dashboard 仍提供本地视觉与雷达诊断。显式搜索、视觉居中、融合和标定回放在 `dashboard/tests/test_experimental_approach_replay.py`，不参与默认发布验收。
 
 **声源定位**。日常回归保留经验互谱指纹（`empirical_cross_spectrum`）、定位服务、共享 512 ms 窗口、噪声处理及基础 DSP。几何标定、SRP-PHAT 专项、融合比较、采集计划、录音分析和独立验证归入实验组。分组只影响测试选择，机器人继续按配置加载定位模型。
 

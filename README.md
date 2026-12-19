@@ -292,7 +292,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy/audio-agent-edge/sync
 - [Agent 功能清单](docs/reference/agent-capabilities.md)：按语音、视频、运动、其他交互列出工具和启用条件。
 - [扩展 M1 能力](docs/guides/extend-m1.md)：从新增只读工具到验证发布包。
 - [实验报告](artifacts/README.md)：按主题索引的诊断与实机证据。
-- [工作日志](docs/worklogs/README.md)：按日期保存的历史记录。
 
 ## 许可证
 

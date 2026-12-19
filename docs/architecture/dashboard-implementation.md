@@ -56,6 +56,7 @@ stateDiagram-v2
     stopping --> stop_unconfirmed : 超 4s 未确认停稳\n触发急停并锁存 stop_fault
 ```
 
+- **默认目标来源**。`current_view` 请求使用 `vendor_polar`。控制器直接从厂家会话读取 `/audio_track/polar_target`，要求距离为正、目标在任务创建后更新且数据年龄不超过 1 秒。默认靠近不加载显式搜索策略，也不启动本地视觉与雷达联合观测线程。采集方法见[按需采集本地感知记录](caller-prelock-v2.md#按需采集本地感知记录)。
 - **独立安全监督**：持续核对装车/充电/举升状态、车轮反馈新鲜度（≤ 700 ms）、最长运行时间（15 s）、最大行程（3.0 m，结合 `/audio_track/odom_combined` 与保守速度上界）以及目标新鲜度（启动静止期给 2.0 s 宽限以容忍厂家视觉瞬时重启）。
 - **双线程独立停车与停稳证据**：`_request_stop()` 并发在两个线程调用 `MOTION.stop()` 与 `session.stop_interaction()`，避免厂家 Action 取消卡住底盘刹车；`_settle()` 要求 `APPROACH_ROS.fresh_stopped()` 连续收集 ≥ 3 帧静止轮速（跨越 ≥ 0.5 s、零里程变化、零故障）才确认停稳。若 4 秒内无法确认，进入 `stop_unconfirmed`、触发急停并锁存 `stop_fault` 禁止后续启动。
 - **辅助与只读诊断模块**：[`ApproachHeadFollow`](../../dashboard/src/approach_head_follow.py) 在 `approaching` 阶段根据 `/vision/follow_detect_result` 做偏航居中跟随；[`ApproachPerception`](../../dashboard/src/approach_perception.py)、[`PersonFusion`](../../dashboard/src/person_fusion.py)（无 I/O 纯几何融合）与 [`approach_route.py`](../../dashboard/src/approach_route.py)（`dry_run_only: True`）负责语音-视觉-LiDAR 关联与只读诊断，不作为当前默认 `vendor_polar` 路径的二次否决门槛。
@@ -72,7 +73,7 @@ stateDiagram-v2
 ## 5. 其他子系统与代码现状提示
 
 - **音量保护（[`speaker_volume.py`](../../dashboard/src/speaker_volume.py)）**：封装 ALSA `duplexaudio` 的 `DAC` 感知音量控制，硬限制最大 60%（`-5.0 dB`）以防自激回声，超限返回 409 `echo_risk_volume_limit`。
-- **TTS 与音频代理（[`tts_player.py`](../../dashboard/src/tts_player.py)、[`audio_monitor.py`](../../dashboard/src/audio_monitor.py)）**：纯代理 `:8091`，Dashboard 不再直接打开 ALSA 或调用 `espeak`；`AudioMonitor` 仅在浏览器有 PCM 查看者时才按需连 `:8091/ws/audio/input` 并只缓存最新 20 ms 帧。
+- **TTS 与音频代理（[`tts_player.py`](../../dashboard/src/tts_player.py)、[`audio_monitor.py`](../../dashboard/src/audio_monitor.py)）**：纯代理 `:8091`，音频服务负责采集和播报。`AudioMonitor` 仅在浏览器有 PCM 查看者时才按需连 `:8091/ws/audio/input` 并只缓存最新 20 ms 帧。
 - **表情代理**将 `GET/POST /api/expression` 转给机器人运行的视觉服务，由该服务负责表情仲裁并向 `/emoji/index` 发布索引。Dashboard 保留了租约式控制器实现，当前 HTTP 路由走视觉服务代理。[代理路由](../../dashboard/src/main.py) · [控制器](../../dashboard/src/expression_control.py)
 
 ## 6. 核心文件速查

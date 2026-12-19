@@ -1,6 +1,6 @@
 # Agent 功能清单
 
-本页按用户能提出的任务归类，以仓库端侧配置、工具注册和执行实现为依据。核对日期为 2026-12-14。实际运行还依赖机器人状态、厂家服务、模型凭据及配置。
+本页按用户能提出的任务归类，以仓库端侧配置、工具注册和执行实现为依据。实际运行还依赖机器人状态、厂家服务、模型凭据及配置。
 
 工具如何被模型选择、前后台怎样协作、执行结果如何回到对话，见[Agent 交互与设计](../architecture/agent-design.md)。
 
@@ -81,7 +81,7 @@ Dashboard 提供相机画面接口，当前 M1 Agent 默认工具只接入上述
 
 默认动作目录中的 `get_up` 需要确认，会被 Agent 通用动作筛掉。厂家演示模式、自我介绍、开心互动、进入跟随等命令默认关闭。底座与回充由专用工具处理。
 
-**主动靠近 V2 的实机验收仍有问题。** 当前范围为单人、静止呼叫者、前半球和平整空旷实验室，停止目标为 0.50 米。前左、正前、前右端到端结果仍待独立验证。当前执行使用厂家 polar 和 FullPlan，工具描述中仍有旧的几何预锁及侧移降级文字，功能判断以执行路径为准。[现行靠近链路](../architecture/caller-prelock-v2.md)
+**主动靠近 V2 尚未通过实机验收。** 适用范围为平整空旷实验室内、机器人前半球的一名静止呼叫者。`m1_approach_caller` 使用厂家视觉目标和 FullPlan，停止目标为 0.50 米。`searching` 表示正在确认目标，`moving` 表示已观测到移动。只有任务到达且确认停稳后，Agent 才能报告完成。前左、正前、前右三处均需独立验证。详见[靠近链路](../architecture/caller-prelock-v2.md)。
 
 实现位置见 [robot-tools.mjs](../../deploy/audio-agent-edge/bundle/examples/m1-robot/robot-tools.mjs)、[动作目录](../../dashboard/config/vendor_commands.json)和[运动控制](../../dashboard/src/motion_control.py)。
 

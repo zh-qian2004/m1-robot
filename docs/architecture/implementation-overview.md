@@ -8,7 +8,7 @@
 
 | 层次 | 涵盖内容 | 所在位置 | 说明 |
 | --- | --- | --- | --- |
-| **上游框架复用** | Qwen Audio Agent 的 Gateway、实时语音会话、前后台任务编排、网页检索、提醒/清单与通用工具框架 | `deploy/audio-agent-edge/bundle/{server,shared,cli,config,scripts,web}/` | 基线提交记录在 [`SOURCE_PROVENANCE.json`](../../deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)；其中少量通用文件在构建时由 `overlays/` 或打包脚本覆盖（见端侧实现文档） |
+| **上游框架复用** | Qwen Audio Agent 的 Gateway、实时语音会话、前后台任务编排、网页检索、提醒/清单与通用工具框架 | `deploy/audio-agent-edge/bundle/{server,shared,cli,config,scripts,web}/` | 基线提交记录在 [`SOURCE_PROVENANCE.json`](../../deploy/audio-agent-edge/bundle/SOURCE_PROVENANCE.json)；发布包的运行行为由 `bundle/` 源码和构建时应用的 `overlays/` 共同决定 |
 | **本项目自研** | M1 语音接入与工具层、构建补丁与守护脚本；音频三进程服务（含域桥、双讲抑制、声纹、声源）；视觉结果与短时跟踪服务；Dashboard 状态聚合、安全运动控制、靠近监督与声源转头 | `deploy/audio-agent-edge/bundle/examples/m1-robot/`、`deploy/audio-agent-edge/overlays/`、`audio_service/`、`vision_service/`、`dashboard/` | 本文及四篇子系统实现文档的重点说明对象 |
 | **厂家与第三方能力** | 厂家 ROS 2 中间件、`media_audio`（ROS Domain 43）、`utils_webctl_plugin`（:12321）、人员检测模型与 FullPlan/HeadOnly/Navigation 行为树、LCD 服务；第三方 sherpa-onnx / CAM++ / ffmpeg / 云端对话与生图模型 | 机器人系统环境（`/middleware/humble`、`/app/joyin`）与配置的云端模型服务 | 本仓库只负责桥接、调度、状态观测、安全监督与结果整理，不重新实现厂家底层规划或第三方模型 |
 
@@ -117,7 +117,7 @@ flowchart TB
 
 以下几处行为容易在阅读源码时造成困惑，先记录在此：
 
-- **端侧运行时不是直接运行 `bundle/` 原样文件**：[`sync-edge.ps1`](../../deploy/audio-agent-edge/sync-edge.ps1) 在构建发布包时会先打上 [`overlays/`](../../deploy/audio-agent-edge/overlays) 中的 7 个补丁，再覆盖一批 M1 专用文件。阅读 `main.mjs`、`wake-word.mjs` 等文件时，必须结合补丁理解最终上机行为。
+- **端侧发布包**由 [`sync-edge.ps1`](../../deploy/audio-agent-edge/sync-edge.ps1) 从 `bundle/` 选取源码、配置和资源，在打包目录应用 [`overlays/`](../../deploy/audio-agent-edge/overlays) 中的 7 个补丁。核对 `main.mjs`、`wake-word.mjs` 的运行行为时，查看构建产物中的对应文件。
 - **声纹服务默认选择 X5 BPU**：[`run-input.sh`](../../audio_service/scripts/run-input.sh) 默认 `AUDIO_INPUT_SPEAKER_MODE=auto`，仓库当前 [`speaker.json`](../../audio_service/config/speaker.json) 的 `x5_bpu_campplus` 会进入 `identity` 模式。运行环境必须另外提供 BPU 模型、`libdnn.so` 和 Fbank Python 模块；缺少任一依赖时身份服务不会就绪。CPU `sherpa_onnx_campplus` 仍可配置，`auto` 在该后端下回落为 `timing_only`。[说话人身份与听取目标](speaker-identity-and-listening.md)
 - **屏幕表情由视觉服务管理。** Agent 提交交互状态，视觉服务接收 `/api/expression` 请求并通过 `/emoji/index` 驱动屏幕。端侧发布包同时提供用于文字上屏的中文字体。[端侧屏幕实现](edge-agent-implementation.md#6-屏幕文字渲染与图片生成链路) · [部署检查](../deployment/robot.md#4-发布-agent)
 - [小麦人设](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ASSISTANT.md) 受前台人设长度限制。M1 启动器默认上限为 4500 字符，发布校验按通用默认值 4000 检查。[机器人操作规则](../../deploy/audio-agent-edge/bundle/examples/m1-robot/profile/ROBOT.md) 独立加载，不占用人设配额。

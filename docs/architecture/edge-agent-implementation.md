@@ -41,7 +41,7 @@ flowchart LR
 
 - **进程与推理模型**：端侧配置指定 `M1_WAKE_WORD_PYTHON` 时启用 `NativeWakeWordRuntime`，通过 stdio JSON-lines 驱动 `native-wake-word.py`。Python 子进程用 `sherpa_onnx.KeywordSpotter`（int8 zipformer，单线程 CPU）检测唤醒词，每 100 ms 批量送帧，带有背压保护和 5s 卡死看门狗（异常自动重启）。
 - **可选本地 ASR 兜底（[`wake_asr.py`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/wake_asr.py)）**：仅当 `M1_WAKE_ASR_MODEL_DIR` 非空时启动（当前 [`m1-robot.config.edge.json`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/m1-robot.config.edge.json) 未启用，且发布校验脚本显式断言其关闭）。内部实现 20 ms 能量 VAD（`SpeechSegmenter`）+ SenseVoice 离线识别，并限制 ONNX Runtime 内存池与 `malloc_trim(0)`。
-- **状态流转**：Gateway 连接后立即进入 `waiting`（向 Gateway 发送 `client.presence.update(sleeping)` 与 `input.mute`）。检测到“你好小麦”后切换至 `waking` → `awake`，发送 `wake` + `input.unmute`，并开启 30 秒指令窗口（`commandWindowUntil`）。应用延迟补丁后，纯唤醒词不再把唤醒词音频回放给云端模型（`replayMs = 0`），仅当本地 ASR 识别到同句后续指令时才回放尾段音频。无语音/播报活动持续 60 秒（`M1_WAKE_WORD_IDLE_MS`）或调用 `m1_sleep` 后回到休眠。
+- **状态流转**：Gateway 连接后立即进入 `waiting`（向 Gateway 发送 `client.presence.update(sleeping)` 与 `input.mute`）。检测到“你好小麦”后切换至 `waking` → `awake`，发送 `wake` + `input.unmute`，并开启 30 秒指令窗口（`commandWindowUntil`）。单独说出唤醒词时，端侧不向云端模型回放音频（`replayMs = 0`），仅当本地 ASR 识别到同句后续指令时才回放尾段音频。无语音/播报活动持续 60 秒（`M1_WAKE_WORD_IDLE_MS`）或调用 `m1_sleep` 后回到休眠。
 
 ### 厂家事件转发（[`vendor-event-bridge.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/vendor-event-bridge.mjs)）
 
@@ -55,7 +55,7 @@ flowchart LR
 - **端侧硬性安全互锁**：`m1_move` 执行前查询 `/api/state/current`，采用 fail-closed 策略——装车状态未知或在车时拒绝原地旋转（`unsupported_in_wheeled_mode`），电量/充电状态未知或在充电时拒绝所有底盘移动（`robot_charging`）；`m1_set_volume` 硬上限 60%（`echo_risk_volume_limit`）。
 - **HTTP 客户端防护**：`DashboardClient` 统一处理 `AbortController` 超时、响应字节上限（普通接口 24 KiB，状态与靠近接口放宽至 128–256 KiB）和结构化 `DashboardError` 错误码；视觉查询把 HTTP 503 且 `available === false` 识别为有效观测状态而非崩溃。
 - **前台 vs 后台（[`backend-mcp.mjs`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/backend-mcp.mjs)）差异**：
-  - **前台**注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`，以及查询和设置听取目标的专用工具。靠近指令只接受 `m1_approach_caller`，使用当前对话轮次发起请求。旧工具 `m1_approach_person` 返回 `unsupported`。物理动作工具默认标注 `response_on_success: 'if_silent'` 减少重复播报。
+  - **前台**注册 `[...wakeWord.definitions(), ...robotTools.definitions()]`，包含 `m1_sleep`、`m1_show_text`、`m1_approach_caller`，以及查询和设置听取目标的专用工具。靠近指令只接受 `m1_approach_caller`，使用当前对话轮次发起请求。物理动作工具默认标注 `response_on_success: 'if_silent'` 减少重复播报。
   - **后台 MCP（`m1-robot`）**：通过 `definitions({ includeBackgroundTools: true })` 暴露，去掉前台专属的提示前缀和 `m1_show_text`，并新增 `m1_wait_for_motion` 轮询等待物理动作进入终态；其 `SpeakerIdentityBridge` 以 `readOnlyTurnStore: true` 打开，只读前台写入的轮次存储文件，避免多进程写冲突。
 
 ## 4. 讲话轮次与声纹身份绑定
@@ -72,7 +72,7 @@ flowchart LR
 为降低“过来”指令的响应延迟并防止重复下发，主动靠近在端侧设计了**三条入口收敛到同一幂等任务**，并由独立观察器回注终态：
 
 1. **前台工具调用（`m1_approach_caller`）**：通过 [`ApproachToolContext`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/approach-context.mjs) 绑定本轮上下文，后台启动 `#callerJob` 并**立即返回 `status: 'searching'`**，不阻塞实时对话。
-2. **Gateway 转写确定性兜底（[`ApproachIntentBridge`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/approach-intent.mjs)）**：监听用户 `transcript.final`，命中“过来 / 靠近我”等肯定意图后等待 250 ms（给模型留出调工具窗口）；若模型已调 `m1_approach_caller` 则延长为 3 秒幂等兜底，确保不漏单。
+2. **Gateway 转写确定性兜底（[`ApproachIntentBridge`](../../deploy/audio-agent-edge/bundle/examples/m1-robot/approach-intent.mjs)）**：监听用户 `transcript.final`，命中“过来 / 靠近我”等肯定意图后等待 250 ms（给模型留出调工具窗口）；若模型已调 `m1_approach_caller` 则延长为 3 秒幂等兜底，同一轮次共用一个靠近请求。
 3. **本地 ASR 快路径（仅在启用本地 SenseVoice 时生效）**：唤醒后 30 秒内由 `wake_asr.py` 直接发出 `intent: 'approach'`，汇入当前轮次或单飞 `localApproachJob`。
 
 - **轮次级去重**：`callerJobs` 按 `turnId` 合并并发调用；`#startCallerApproach()` 使用 `approach-<sha256(sessionId, 'caller-turn:' + turnId)>` 作为 `clientRequestId` 并缓存 Promise，避免不同入口并发请求 Dashboard 产生 409 冲突。
@@ -90,15 +90,15 @@ flowchart LR
 
 ## 7. 构建时 `overlays/` 补丁说明
 
-[`sync-edge.ps1`](../../deploy/audio-agent-edge/sync-edge.ps1) 打包时会先复制基础 `bundle/`，再按顺序执行 `git apply` 应用 [`overlays/`](../../deploy/audio-agent-edge/overlays) 中的 7 个补丁，最后覆盖仓库维护的 M1 核心文件（并将上游 `server/src/client/client-action-port.mjs` 的工具动作默认超时从 5s 放宽至 28s）：
+[`sync-edge.ps1`](../../deploy/audio-agent-edge/sync-edge.ps1) 从 `bundle/` 复制运行时、M1 工具、配置和资源到打包目录，按下表顺序应用 [`overlays/`](../../deploy/audio-agent-edge/overlays) 中的补丁。Gateway 的工具动作默认超时为 28 秒，定义见 [`client-action-port.mjs`](../../deploy/audio-agent-edge/bundle/server/src/client/client-action-port.mjs)。
 
-| 补丁文件 | 目标文件 | 实现改动与目的 |
+| 补丁文件 | 目标文件 | 发布包行为 |
 | --- | --- | --- |
 | [`m1-main-approach-lifecycle.patch`](../../deploy/audio-agent-edge/overlays/m1-main-approach-lifecycle.patch) | `main.mjs` | 接入 `publishApproachEvent` 与 `ApproachIntentBridge`，把靠近终态与转写兜底接到 Gateway 事件流 |
 | [`wake-latency.patch`](../../deploy/audio-agent-edge/overlays/wake-latency.patch) | `wake-word.mjs`、`wake_asr.py`、`server/.../realtime-session-runtime.mjs` | 禁止把纯唤醒词回放给云端模型（`replayMs=0`）、为同句命令估算尾段回放时长，并在休眠期预热云端 Realtime WS 连接 |
 | [`local-approach-command.patch`](../../deploy/audio-agent-edge/overlays/local-approach-command.patch) | `native-wake-word.mjs`、`wake-word.mjs`、`wake_asr.py`、`main.mjs` | 在本地 ASR 中识别“过来”肯定句，唤醒后 30 秒内直通 `robotTools.approachVisibleCaller()` |
 | [`local-approach-audio-feed.patch`](../../deploy/audio-agent-edge/overlays/local-approach-audio-feed.patch) | `wake-word.mjs` | 唤醒后 30 秒且未播报期间，把 PCM 并行送入本地唤醒运行时，使上述本地靠近意图生效 |
-| [`wake-word-name.patch`](../../deploy/audio-agent-edge/overlays/wake-word-name.patch) | `wake-word.mjs`、`wake_asr.py` | 将唤醒词从混合中英文 `你好M1` 切换为纯中文 `你好小麦` 及对应拼音串 |
+| [`wake-word-name.patch`](../../deploy/audio-agent-edge/overlays/wake-word-name.patch) | `wake-word.mjs`、`wake_asr.py` | 唤醒词为 `你好小麦`，本地检测使用对应拼音串 |
 | [`local-wake-output-preconnect.patch`](../../deploy/audio-agent-edge/overlays/local-wake-output-preconnect.patch) | `main.mjs` | 唤醒时触发 `output.preconnect('wake')`，休眠时释放空闲输出预连接 |
 | [`local-wake-expression-loading.patch`](../../deploy/audio-agent-edge/overlays/local-wake-expression-loading.patch) | `main.mjs` | 把音频输出预连接/连接中状态送入 `ExpressionBridge` 呈现加载表情 |
 

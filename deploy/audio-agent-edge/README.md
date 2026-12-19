@@ -45,5 +45,3 @@ bash /userdata/developer/audio-agent/scripts/edge-service.sh status
 bash /userdata/developer/audio-agent/scripts/edge-service.sh stop
 bash /userdata/developer/audio-agent/scripts/edge-service.sh start
 ```
-
-更多历史发布版本、诊断及旧链路说明保留在[原始端侧笔记](../../docs/history/service-notes/audio-agent-edge-2026-12-06.md)。
