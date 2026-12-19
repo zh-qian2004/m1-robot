@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from expression_control import ExpressionController, EMOTIONS
 
 LOG = logging.getLogger('vision_service.expression')
+CHAT_COMPLETIONS_PROTOCOL = 'openai_chat_completions'
 DESCRIPTIONS = {
     'neutral': '平静、中性、事实说明', 'warm': '温和友好、普通问候与感谢',
     'happy': '开心、高兴、积极反馈', 'excited': '强烈兴奋、庆祝、热烈祝贺',
@@ -36,6 +37,12 @@ class ExpressionService:
         self.latest = None
         self.target_key = None
         self.failure = None
+
+    def _timeout(self):
+        return max(0.2, min(5.0, float(self.config.get('timeout_seconds', 1.2))))
+
+    def _max_age(self):
+        return max(self._timeout(), min(6.0, float(self.config.get('max_age_seconds', 1.5))))
 
     def start(self):
         self.controller.start()
@@ -97,19 +104,67 @@ class ExpressionService:
         if not credential:
             raise RuntimeError('Decision credential missing')
         if self.connection is None:
-            self.connection = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=1.2,
+            self.connection = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=self._timeout(),
                 context=ssl.create_default_context(cafile=self.config.get("ca_file")))
-        payload = {'model': 'decision-model-preview', 'state': {'user_text': user, 'assistant_text': assistant},
-                   'questions': {
-                       'emotion': {'type': 'choice', 'instructions': '判断机器人回复适合表达的屏幕情绪。用户明确要求某表情时优先满足；普通交流结合语境，不复制用户情绪。sad、angry、reject 仅用于明确的表情请求或角色扮演，证据不足选 neutral。', 'criteria': DESCRIPTIONS},
-                       'intensity': {'type': 'score', 'instructions': '机器人情绪表达强度', 'criteria': ['轻微、克制', '中等、明显', '强烈、热烈']}}}
-        self.connection.request('POST', url.path, json.dumps(payload, ensure_ascii=False).encode(),
+        protocol = self.config.get('protocol', 'systemone')
+        payload = (self._chat_completions_payload(user, assistant)
+                   if protocol == CHAT_COMPLETIONS_PROTOCOL else
+                   {'model': 'decision-model-preview',
+                    'state': {'user_text': user, 'assistant_text': assistant},
+                    'questions': {
+                        'emotion': {'type': 'choice', 'instructions': '判断机器人回复适合表达的屏幕情绪。用户明确要求某表情时优先满足；普通交流结合语境，不复制用户情绪。sad、angry、reject 仅用于明确的表情请求或角色扮演，证据不足选 neutral。', 'criteria': DESCRIPTIONS},
+                        'intensity': {'type': 'score', 'instructions': '机器人情绪表达强度', 'criteria': ['轻微、克制', '中等、明显', '强烈、热烈']}}})
+        path = url.path + (('?' + url.query) if url.query else '')
+        self.connection.request('POST', path, json.dumps(payload, ensure_ascii=False).encode(),
                                 {'Authorization': 'Bearer '+credential, 'Content-Type': 'application/json'})
         response = self.connection.getresponse()
         data = response.read(65536)
         if response.status != 200:
             raise RuntimeError('Decision HTTP '+str(response.status))
-        return json.loads(data)
+        result = json.loads(data)
+        return (self._parse_chat_completions(result)
+                if protocol == CHAT_COMPLETIONS_PROTOCOL else result)
+
+    def _chat_completions_payload(self, user, assistant):
+        criteria = '; '.join(name+': '+description for name, description in DESCRIPTIONS.items())
+        return {
+            'model': self.config.get('model', 'qwen3.8-flash'),
+            'messages': [
+                {'role': 'system', 'content': (
+                    '你负责选择机器人屏幕表情。只返回一个 JSON 对象，字段必须为 emotion、intensity、confidence。'
+                    'emotion 必须从给定类别选择；intensity 和 confidence 必须是 0 到 1 的数字。'
+                    '用户明确要求某表情时优先满足；普通交流结合机器人回复语境，不复制用户情绪。'
+                    'sad、angry、reject 仅用于明确的表情请求或角色扮演，证据不足选 neutral。类别：'+criteria)},
+                {'role': 'user', 'content': json.dumps({
+                    'user_text': user, 'assistant_text': assistant,
+                }, ensure_ascii=False)},
+            ],
+            'response_format': {'type': 'json_object'},
+            'temperature': 0,
+            'max_tokens': 80,
+            'enable_thinking': False,
+        }
+
+    @staticmethod
+    def _parse_chat_completions(result):
+        try:
+            content = result['choices'][0]['message']['content']
+            decision = json.loads(content)
+            emotion = decision['emotion'].strip().lower()
+            intensity = decision['intensity']
+            confidence = decision['confidence']
+        except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError) as error:
+            raise ValueError('Invalid decision response') from error
+        if emotion not in EMOTIONS:
+            raise ValueError('Unknown emotion')
+        for name, value in (('intensity', intensity), ('confidence', confidence)):
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                raise ValueError('Invalid decision '+name)
+        # Preserve the legacy decision shape consumed by the bounded worker.
+        return {'answers': {
+            'emotion': {'choice': emotion, 'confidence': float(confidence)},
+            'intensity': {'score': float(intensity)*2},
+        }}
 
     def _run(self):
         while not self.stopped.is_set():
@@ -120,7 +175,7 @@ class ExpressionService:
             if not job:
                 continue
             key, user, text, queued = job
-            if time.monotonic()-queued > 1.5:
+            if time.monotonic()-queued > self._max_age():
                 continue
             started = time.monotonic()
             try:
@@ -137,7 +192,7 @@ class ExpressionService:
                 with c.lock:
                     if (not self.stopped.is_set() and key == self.target_key and (c.session_id, c.turn_id) == key[:2]
                             and c.state not in ('offline', 'sleeping', 'listening')
-                            and c.clock() < c.lease_until and time.monotonic()-queued <= 1.5):
+                            and c.clock() < c.lease_until and time.monotonic()-queued <= self._max_age()):
                         c.emotion = emotion if confidence >= .5 else 'neutral'
                         c.intensity = intensity
                         c.emotion_until = c.clock()+6
@@ -153,5 +208,6 @@ class ExpressionService:
                     self.connection.close()
                 self.connection = None
                 with self.lock:
+                    self.latest = None
                     self.failure = str(error)
                 LOG.warning('decision failed: %s', error)

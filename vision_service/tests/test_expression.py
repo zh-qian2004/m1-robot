@@ -1,7 +1,9 @@
 import sys
 import time
 import unittest
+import json
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 from expression_service import ExpressionService
 
@@ -44,6 +46,7 @@ class ExpressionTests(unittest.TestCase):
         finally:self.s.stop()
 
     def test_failure_does_not_stop_state_worker(self):
+        self.s.latest = {'emotion': 'happy'}
         def decide(*_):raise RuntimeError('test offline')
         self.s._decide=decide
         self.s.start()
@@ -52,5 +55,56 @@ class ExpressionTests(unittest.TestCase):
             deadline=time.monotonic()+1
             while self.s.failure is None and time.monotonic()<deadline:time.sleep(.01)
             self.assertEqual(self.s.failure,'test offline')
+            self.assertIsNone(self.s.latest)
             self.assertTrue(self.s.controller.thread.is_alive())
         finally:self.s.stop()
+
+    def test_openai_chat_completions_adapter(self):
+        response_body = json.dumps({
+            'choices': [{'message': {'content': json.dumps({
+                'emotion': 'warm', 'intensity': .6, 'confidence': .95,
+            })}}],
+        }).encode()
+
+        class Response:
+            status = 200
+            def read(self, _limit):
+                return response_body
+
+        class Connection:
+            def __init__(self, host, port, timeout, context):
+                self.host, self.port, self.timeout, self.context = host, port, timeout, context
+                self.request_args = None
+            def request(self, *args):
+                self.request_args = args
+            def getresponse(self):
+                return Response()
+
+        service = ExpressionService(lambda _i: None, {
+            'protocol': 'openai_chat_completions',
+            'endpoint': 'https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions',
+            'model': 'qwen3.8-flash',
+            'timeout_seconds': 2.5,
+            'max_age_seconds': 3,
+        })
+        connection = Connection('', 0, 0, None)
+        with mock.patch.object(service, '_key', return_value='test-key'), \
+                mock.patch('expression_service.http.client.HTTPSConnection', return_value=connection):
+            result = service._decide('谢谢', '不客气，很高兴帮到你。')
+
+        method, path, raw, headers = connection.request_args
+        payload = json.loads(raw)
+        self.assertEqual(method, 'POST')
+        self.assertEqual(path, '/compatible-mode/v1/chat/completions')
+        self.assertEqual(headers['Authorization'], 'Bearer test-key')
+        self.assertEqual(payload['model'], 'qwen3.8-flash')
+        self.assertEqual(payload['response_format'], {'type': 'json_object'})
+        self.assertFalse(payload['enable_thinking'])
+        self.assertEqual(result['answers']['emotion'], {'choice': 'warm', 'confidence': .95})
+        self.assertEqual(result['answers']['intensity']['score'], 1.2)
+
+    def test_openai_chat_completions_rejects_invalid_decision(self):
+        with self.assertRaisesRegex(ValueError, 'Invalid decision intensity'):
+            self.s._parse_chat_completions({'choices': [{'message': {'content': json.dumps({
+                'emotion': 'happy', 'intensity': 2, 'confidence': .9,
+            })}}]})

@@ -46,7 +46,11 @@
     }
   },
   "expression": {
-    "endpoint": "https://llm-bxl8z8toxw4sq5z5.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+    "protocol": "openai_chat_completions",
+    "endpoint": "https://llm-bxl8z8toxw4sq5z5.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+    "model": "qwen3.8-flash",
+    "timeout_seconds": 2.5,
+    "max_age_seconds": 3.0,
     "credential_file": "/userdata/vision_service/config/decision.env",
     "ca_file": "/userdata/vision_service/config/decision-ca.pem"
   }
