@@ -2111,4 +2111,25 @@ async function initialize() {
   connectWebSocket();
 }
 
-initialize();
+if (globalThis.__M1_DASHBOARD_TEST_MODE__ === true) {
+  globalThis.M1DashboardTestHooks = Object.freeze({
+    containRect,
+    detectionCanvasBox,
+    visionResultUsable,
+    visionProcessorSummary,
+    visionFrequency,
+    soundLocalizationView,
+    renderSoundLocalization,
+    updateSoundCalibration,
+    motionView,
+    registerMotionDefinitions,
+    volumeView,
+    applyVolumeStatus,
+    loadVolume,
+    saveVolume,
+    saveVolumeDb,
+    initVolumeControls,
+  });
+} else {
+  initialize();
+}

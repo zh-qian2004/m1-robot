@@ -2,30 +2,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
+const { loadDashboardApp } = require('./support/dashboard_app_harness.cjs');
 
 const root = path.resolve(__dirname, '..');
-const source = fs.readFileSync(path.join(root, 'static/app.js'), 'utf8');
-const fragment = source.slice(source.indexOf('const soundLocalizationView ='), source.indexOf('function headTrackingExplanation('));
 
 function harness(fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ collecting: true }) })) {
-  const elements = new Map();
-  const element = id => {
-    if (!elements.has(id)) elements.set(id, { textContent: '', disabled: false, hidden: true,
-      dataset: {}, value: 0, className: '', querySelector: () => element(id + '-label') });
-    return elements.get(id);
-  };
-  const context = vm.createContext({
-    $: element, text: (id, value) => { element(id).textContent = value; },
-    number: (value, digits, suffix = '') => Number(value).toFixed(digits) + suffix,
-    age: value => Math.round(value * 1000) + ' ms',
-    fetch: fetchImpl, AbortController, setTimeout, clearTimeout,
-  });
-  vm.runInContext(fragment, context);
-  return { elements, element, context, render: (data, connected = true) => {
-    context.data = data;
-    context.connected = connected;
-    vm.runInContext('renderSoundLocalization(data, connected)', context);
+  const result = loadDashboardApp({ fetchImpl });
+  return { ...result, render: (data, connected = true) => {
+    result.hooks.renderSoundLocalization(data, connected);
   } };
 }
 
@@ -106,8 +90,8 @@ test('a second click cannot create another calibration request while one is pend
   let calls = 0;
   const h = harness(() => { calls += 1; return new Promise(done => { resolve = done; }); });
   h.render(base());
-  const first = vm.runInContext('updateSoundCalibration("start", {label:"left",azimuth_deg:45,duration_seconds:4})', h.context);
-  const second = vm.runInContext('updateSoundCalibration("start", {label:"front",azimuth_deg:0,duration_seconds:4})', h.context);
+  const first = h.hooks.updateSoundCalibration('start', { label: 'left', azimuth_deg: 45, duration_seconds: 4 });
+  const second = h.hooks.updateSoundCalibration('start', { label: 'front', azimuth_deg: 0, duration_seconds: 4 });
   assert.equal(calls, 1);
   assert.equal(h.element('sound-calibration-right').disabled, true);
   resolve({ ok: true, status: 200, json: async () => ({ collecting: true, label: 'left' }) });
@@ -120,7 +104,7 @@ test('server calibration errors are visible and the user can retry', async () =>
   const h = harness(async () => ({ ok: false, status: 409,
     json: async () => ({ error: { message: '采样人声不足' } }) }));
   h.render(base());
-  await vm.runInContext('updateSoundCalibration("start", {label:"left",azimuth_deg:45,duration_seconds:4})', h.context);
+  await h.hooks.updateSoundCalibration('start', { label: 'left', azimuth_deg: 45, duration_seconds: 4 });
   assert.match(h.element('sound-localization-error').textContent, /采样人声不足/);
   assert.equal(h.element('sound-calibration-left').disabled, false);
 });

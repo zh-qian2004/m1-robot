@@ -2,12 +2,12 @@
 import copy
 import unittest
 
-import test_approach_perception as helpers
+import m1_perception_test_fixtures as helpers
 
 
 class SensorHistoryTest(unittest.TestCase):
     def test_slow_poll_keeps_original_scan_and_head_evidence(self):
-        provider, source, clock = helpers.ApproachPerceptionTest().build()
+        provider, source, clock = helpers.build_approach()
         heads, scans = [], []
         for index in range(16):
             source.set_frame(8.5+index/10)
@@ -41,7 +41,7 @@ class SensorHistoryTest(unittest.TestCase):
             provider.fusion._head_pose(transforms, 9.4, 9.82, 10.)
 
     def test_poll_period_counts_work_and_static_profiles_skip_tf(self):
-        provider, source, clock = helpers.ApproachPerceptionTest().build()
+        provider, source, clock = helpers.build_approach()
         source.set_frame(10.)
         provider.profile["transforms"]["use_runtime_tf"] = True
         provider.poll_once()

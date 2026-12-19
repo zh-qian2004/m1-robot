@@ -7,6 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from m1_perception_test_fixtures import ROBOT_D, person_fusion_fixture as fixture
 from person_fusion import FusionUnavailable, PersonFusion, _project
 
 try:
@@ -20,7 +21,6 @@ except Exception as error:
 # transport-readonly-smoke.json; numeric projection evidence, not a claim that
 # the source's physical extrinsic/mapping calibration has been verified.
 ROBOT_K = [1210.62855722,0.,1322.01108907,0.,1210.54641084,727.53463809,0.,0.,1.]
-ROBOT_D = [.72029869,.08618949,.00011812,-.00001445,.00069521,1.07003633,.25068573,.00906227]
 
 
 def decimal_rational_projection(point, k, d):
@@ -36,42 +36,6 @@ def decimal_rational_projection(point, k, d):
         xd = x*radial+2*p*x*y+q*(r+2*x*x)
         yd = y*radial+p*(r+2*y*y)+2*q*x*y
         return float(k[0]*xd+k[2]),float(k[4]*yd+k[5])
-
-
-def fixture():
-    camera = {"calibrated": True, "calibration_id": "synthetic-camera", "frame_id": "optical",
-              "width": 640, "height": 480, "K": [400, 0, 320, 0, 400, 240, 0, 0, 1],
-              "D": [], "distortion_model": "none",
-              "image_mapping": {"verified": True, "evidence_id": "synthetic-pairs", "source_width": 640,
-                                "source_height": 480, "camera_width": 640, "camera_height": 480,
-                                "camera_calibration_id": "synthetic-camera", "affine": [1, 0, 0, 0, 1, 0]}}
-    transforms = {"verified": True, "calibration_id": "synthetic-extrinsics", "base_frame": "base_link",
-                  "camera_frame": "optical", "lidar_frame": "laser", "mic_frame": "mic_array",
-                  "static_during_window": True,
-                  "head_reference":{"verified":True,"evidence_id":"synthetic-fixed-head",
-                      "transform_calibration_id":"synthetic-extrinsics","yaw_deg":0.,"pitch_deg":0.,
-                      "yaw_tolerance_deg":2.,"pitch_tolerance_deg":2.,"max_age_ms":300.,"max_sample_gap_ms":150.},
-                  "head_pose_samples":[{"yaw_deg":0.,"pitch_deg":0.,"received_mono":9.6+index/10,"sequence":index+1}
-                                       for index in range(5)],
-                  "T_camera_from_base": [[0, -1, 0, 0], [0, 0, -1, 1], [1, 0, 0, 0], [0, 0, 0, 1]],
-                  "T_base_from_lidar": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .4], [0, 0, 0, 1]],
-                  "T_base_from_mic": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]]}
-    frame = {"tracking_epoch": "epoch-a", "source_frame_sequence": 10, "source_width": 640, "source_height": 480,
-             "source_capture_mono": 9.9, "source_timestamp_kind": "capture_monotonic", "source_time_uncertainty_ms": 2,
-             "tracks": [{"label": "person", "track_id": 1, "tracking_epoch": "epoch-a", "track_state": "confirmed",
-                         "missed_frames": 0, "confidence": .9, "bbox_normalized": {"x1": .46, "y1": .2, "x2": .54, "y2": .98}}]}
-    scan = {"frame_id": "laser", "stamp_mono": 9.9, "timestamp_kind": "capture_monotonic", "time_uncertainty_ms": 2,
-            "angle_min": -.6, "angle_increment": .01, "range_min": .05, "range_max": 10,
-            "ranges": [2.0 if 54 <= index <= 66 else 5.0 for index in range(121)]}
-    old = copy.deepcopy(scan)
-    old["stamp_mono"] = 9.8
-    scan["history"] = [old]
-    sound = {"valid": True, "calibrated": True, "utterance_id": "utterance-a", "azimuth_deg": 0,
-             "frame": "mic_array", "stamp_mono": 9.9, "timestamp_kind": "capture_monotonic", "time_uncertainty_ms": 10}
-    config = {"range_association_profile": {"verified": True, "evidence_id": "synthetic-range-validation",
-                                            "camera_calibration_id": "synthetic-camera",
-                                            "transform_calibration_id": "synthetic-extrinsics"}}
-    return [config, frame, scan, camera, transforms, sound]
 
 
 class PersonFusionTest(unittest.TestCase):

@@ -5,13 +5,13 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-import test_approach_perception as fixtures
+import m1_perception_test_fixtures as fixtures
 from person_fusion import _bearing_interval
 
 
 class VisualAimTest(unittest.TestCase):
     def build(self):
-        provider, source, clock, search = fixtures.ApproachPerceptionTest().visual_search_fixture(
+        provider, source, clock, search = fixtures.visual_search_fixture(
             "calibrated_visual_centering")
         return provider, source, clock, search
 

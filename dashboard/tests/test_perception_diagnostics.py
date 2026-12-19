@@ -6,10 +6,13 @@ import threading
 import unittest
 from unittest import mock
 
-from test_approach_perception import ApproachPerception, Clock, Sources, make_profile
-from test_approach_api import AVAILABLE, REASON
-if AVAILABLE:
+from m1_perception_test_fixtures import ApproachPerception, Clock, Sources, make_profile
+
+try:
     import main
+    AVAILABLE, REASON = True, ""
+except ImportError as error:
+    AVAILABLE, REASON = False, str(error)
 
 
 class PerceptionDiagnosticsTest(unittest.TestCase):
